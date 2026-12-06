@@ -1,6 +1,7 @@
 // Griglia virtualizzata con intestazioni per mese: nel DOM esistono solo le
 // celle visibili, quindi resta fluida anche con centinaia di migliaia di foto.
 import { type GridItem, media, fmtMonth, h } from "./api";
+import { icon } from "./icons";
 
 interface Row { y: number; h: number; header?: string; start: number; end: number }
 
@@ -184,10 +185,10 @@ export class Grid {
       if (!this.selection.has(id)) { this.selection.clear(); this.selection.add(id); this.render(); this.onSelect(); }
       e.dataTransfer?.setData("text/plain", `${this.selection.size} foto`);
     });
-    if (kind === "video") cell.append(h("span", { class: "badge br" }, "▶"));
+    if (kind === "video") cell.append(h("span", { class: "badge br" }, icon("play", 15)));
     if (kind === "raw") cell.append(h("span", { class: "badge tr" }, "RAW"));
-    if (live) cell.append(h("span", { class: "badge tl" }, "LIVE"));
-    if (fav) cell.append(h("span", { class: "badge bl heart" }, "♥"));
+    if (live) cell.append(h("span", { class: "badge tl" }, icon("live", 15)));
+    if (fav) cell.append(h("span", { class: "badge bl heart" }, icon("heartFill", 15)));
     cell.addEventListener("click", (e) => this.click(e, this.items.findIndex((x) => x[0] === id)));
     cell.addEventListener("dblclick", () => this.onOpen(this.items.findIndex((x) => x[0] === id)));
     cell.addEventListener("contextmenu", (e) => {

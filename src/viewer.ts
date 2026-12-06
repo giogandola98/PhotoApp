@@ -1,6 +1,7 @@
 // Visualizzatore a schermo intero: foto/video/Live Photo, pannello info,
 // editing di base (WebGL) e apertura in editor RAW esterni.
 import { api, media, h, fmtFull, fmtDuration, formatBytes, type AssetDetail, type Editor } from "./api";
+import { icon } from "./icons";
 import { GlRenderer, DEFAULT_ADJ, SLIDERS, parseAdj, isIdentity, type Adjustments } from "./editor";
 
 export class Viewer {
@@ -23,21 +24,21 @@ export class Viewer {
 
   constructor() {
     this.title = h("div", { class: "v-title" });
-    this.favBtn = h("button", { class: "icon-btn", title: "Preferito (F)", onclick: () => this.toggleFav() }, "♡");
+    this.favBtn = h("button", { class: "icon-btn", title: "Preferito (F)", onclick: () => this.toggleFav() }, icon("heart"));
     const top = h("div", { class: "v-top", "data-tauri-drag-region": "" },
-      h("button", { class: "icon-btn", title: "Indietro (Esc)", onclick: () => this.close() }, "‹ Indietro"),
+      h("button", { class: "icon-btn back", title: "Indietro (Esc)", onclick: () => this.close() }, icon("back"), "Libreria"),
       this.title,
       h("div", { class: "v-actions" },
         this.favBtn,
-        h("button", { class: "icon-btn", title: "Info (I)", onclick: () => this.setMode(this.mode === "info" ? "none" : "info") }, "ⓘ"),
+        h("button", { class: "icon-btn", title: "Info (I)", onclick: () => this.setMode(this.mode === "info" ? "none" : "info") }, icon("info")),
         h("button", { class: "btn", title: "Modifica (E)", onclick: () => this.setMode(this.mode === "edit" ? "none" : "edit") }, "Modifica"),
-        h("button", { class: "icon-btn", title: "Elimina", onclick: () => this.trash() }, "🗑"),
+        h("button", { class: "icon-btn", title: "Elimina", onclick: () => this.trash() }, icon("trash")),
       ),
     );
     this.stage = h("div", { class: "v-stage" });
     this.side = h("div", { class: "v-side" });
-    const prev = h("button", { class: "v-nav left", onclick: () => this.go(-1) }, "‹");
-    const next = h("button", { class: "v-nav right", onclick: () => this.go(1) }, "›");
+    const prev = h("button", { class: "v-nav left", onclick: () => this.go(-1) }, icon("back", 26));
+    const next = h("button", { class: "v-nav right", onclick: () => this.go(1) }, icon("back", 26));
     this.el = h("div", { class: "viewer hidden" }, top, h("div", { class: "v-body" }, h("div", { class: "v-main" }, this.stage, prev, next), this.side));
     window.addEventListener("keydown", (e) => this.onKey(e));
     api.externalEditors().then((e) => (this.editors = e)).catch(() => {});
@@ -79,7 +80,7 @@ export class Viewer {
       h("div", { class: "v-date" }, fmtFull(a.taken_at)),
       h("div", { class: "v-sub" }, `${this.index + 1} di ${this.ids.length} · ${a.filename}`),
     );
-    this.favBtn.textContent = a.favorite ? "♥" : "♡";
+    this.favBtn.replaceChildren(icon(a.favorite ? "heartFill" : "heart"));
     this.favBtn.classList.toggle("on", a.favorite);
     this.stage.replaceChildren(h("div", { class: "spinner" }));
 
@@ -111,7 +112,7 @@ export class Viewer {
   }
 
   private addLive(videoId: number) {
-    const badge = h("button", { class: "live-badge", title: "Tieni premuto per riprodurre" }, "◎ LIVE");
+    const badge = h("button", { class: "live-badge", title: "Tieni premuto per riprodurre" }, icon("live", 14), "LIVE");
     let video: HTMLVideoElement | null = null;
     const play = () => {
       video = h("video", { src: media.video(videoId), autoplay: true, muted: false, playsInline: true, class: "live-video" });
@@ -188,9 +189,9 @@ export class Viewer {
     panel.append(
       h("h4", {}, "Geometria"),
       h("div", { class: "side-actions" },
-        h("button", { class: "btn", onclick: () => { this.adj.rot = (this.adj.rot + 270) % 360; this.gl?.render(this.adj); } }, "⟲ Ruota"),
-        h("button", { class: "btn", onclick: () => { this.adj.rot = (this.adj.rot + 90) % 360; this.gl?.render(this.adj); } }, "⟳ Ruota"),
-        h("button", { class: "btn", onclick: () => { this.adj.flip = !this.adj.flip; this.gl?.render(this.adj); } }, "⇋ Rifletti"),
+        h("button", { class: "btn", onclick: () => { this.adj.rot = (this.adj.rot + 270) % 360; this.gl?.render(this.adj); } }, icon("rotL", 15), "Ruota"),
+        h("button", { class: "btn", onclick: () => { this.adj.rot = (this.adj.rot + 90) % 360; this.gl?.render(this.adj); } }, icon("rotR", 15), "Ruota"),
+        h("button", { class: "btn", onclick: () => { this.adj.flip = !this.adj.flip; this.gl?.render(this.adj); } }, icon("flip", 15), "Rifletti"),
       ),
       h("div", { class: "side-actions" },
         h("button", { class: "btn", onclick: () => { this.adj = { ...DEFAULT_ADJ }; this.renderSide(); this.gl?.render(this.adj); } }, "Ripristina originale"),
@@ -241,7 +242,7 @@ export class Viewer {
     if (!a) return;
     a.favorite = !a.favorite;
     await api.setFavorite([a.id], a.favorite);
-    this.favBtn.textContent = a.favorite ? "♥" : "♡";
+    this.favBtn.replaceChildren(icon(a.favorite ? "heartFill" : "heart"));
     this.favBtn.classList.toggle("on", a.favorite);
     this.changed = true;
   }

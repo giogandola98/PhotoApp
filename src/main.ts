@@ -2,6 +2,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { api, h, formatBytes, type Album, type FilterName, type GridItem, type LibraryInfo, type Progress } from "./api";
 import { Grid } from "./grid";
+import { icon, type IconName } from "./icons";
 import { Viewer } from "./viewer";
 import { PhotoMap } from "./map";
 
@@ -11,15 +12,15 @@ type View =
   | { kind: "map" }
   | { kind: "ids"; ids: number[]; title: string };
 
-const FILTERS: { filter: FilterName; label: string; icon: string }[] = [
-  { filter: "all", label: "Libreria", icon: "▦" },
-  { filter: "favorites", label: "Preferiti", icon: "♥" },
-  { filter: "videos", label: "Video", icon: "▶" },
-  { filter: "raw", label: "RAW", icon: "◧" },
+const FILTERS: { filter: FilterName; label: string; icon: IconName }[] = [
+  { filter: "all", label: "Libreria", icon: "library" },
+  { filter: "favorites", label: "Preferiti", icon: "heart" },
+  { filter: "videos", label: "Video", icon: "video" },
+  { filter: "raw", label: "RAW", icon: "raw" },
 ];
-const OTHER: { filter: FilterName; label: string; icon: string }[] = [
-  { filter: "hidden", label: "Nascosti", icon: "◌" },
-  { filter: "trash", label: "Eliminati di recente", icon: "🗑" },
+const OTHER: { filter: FilterName; label: string; icon: IconName }[] = [
+  { filter: "hidden", label: "Nascosti", icon: "hidden" },
+  { filter: "trash", label: "Eliminati di recente", icon: "trash" },
 ];
 
 class App {
@@ -125,7 +126,7 @@ class App {
     // Come in Apple Foto: dal più vecchio al più recente, si parte dal fondo.
     const chronological = this.view.kind !== "album" && !(this.view.kind === "filter" && this.view.filter === "trash");
     if (chronological) items.reverse();
-    this.grid.setItems(items, { headers: this.view.kind !== "album" || items.length > 0, keepScroll, scrollToEnd: chronological && !keepScroll });
+    this.grid.setItems(items, { headers: this.view.kind !== "album", keepScroll, scrollToEnd: chronological && !keepScroll });
     if (!items.length) this.content.replaceChildren(this.grid.el, this.emptyState());
     this.renderToolbar();
     api.libraryInfo().then((i) => { this.info = i; this.renderSidebarFooter(); });
@@ -143,20 +144,20 @@ class App {
 
   // ---------- Barra laterale ----------
 
-  private navItem(label: string, icon: string, active: boolean, onclick: () => void, extra?: HTMLElement) {
-    return h("button", { class: `nav-item${active ? " active" : ""}`, onclick }, h("span", { class: "nav-icon" }, icon), h("span", { class: "nav-label" }, label), extra ?? null);
+  private navItem(label: string, ic: IconName, active: boolean, onclick: () => void, extra?: HTMLElement) {
+    return h("button", { class: `nav-item${active ? " active" : ""}`, onclick }, h("span", { class: "nav-icon" }, icon(ic)), h("span", { class: "nav-label" }, label), extra ?? null);
   }
 
   private renderSidebar() {
     const v = this.view;
     const lib = h("div", { class: "nav-section" }, h("div", { class: "nav-title" }, "Foto"));
     for (const f of FILTERS) lib.append(this.navItem(f.label, f.icon, this.sameView(v, { kind: "filter", filter: f.filter }), () => this.go({ kind: "filter", filter: f.filter })));
-    lib.append(this.navItem("Mappa", "🌍", v.kind === "map", () => this.go({ kind: "map" })));
+    lib.append(this.navItem("Mappa", "globe", v.kind === "map", () => this.go({ kind: "map" })));
     const other = h("div", { class: "nav-section" }, h("div", { class: "nav-title" }, "Altro"));
     for (const f of OTHER) other.append(this.navItem(f.label, f.icon, this.sameView(v, { kind: "filter", filter: f.filter }), () => this.go({ kind: "filter", filter: f.filter })));
 
     const albums = h("div", { class: "nav-section" },
-      h("div", { class: "nav-title" }, "Album", h("button", { class: "nav-add", title: "Nuovo album", onclick: () => this.newAlbum() }, "+")));
+      h("div", { class: "nav-title" }, "Album", h("button", { class: "nav-add", title: "Nuovo album", onclick: () => this.newAlbum() }, icon("plus", 15))));
     const children = new Map<number | null, Album[]>();
     const ids = new Set(this.albums.map((a) => a.id));
     for (const a of this.albums) {
@@ -168,7 +169,7 @@ class App {
     const addLevel = (parent: number | null, depth: number) => {
       const list = children.get(parent) ?? [];
       for (const a of list) {
-        const item = this.navItem(a.name, a.is_folder ? "▸" : "▣", v.kind === "album" && v.id === a.id,
+        const item = this.navItem(a.name, a.is_folder ? "folder" : "album", v.kind === "album" && v.id === a.id,
           () => (a.is_folder ? null : this.go({ kind: "album", id: a.id })),
           a.is_folder ? undefined : h("span", { class: "nav-count" }, String(a.count)));
         item.style.paddingLeft = `${10 + depth * 14}px`;
@@ -233,14 +234,14 @@ class App {
       const inTrash = this.view.kind === "filter" && this.view.filter === "trash";
       actions.append(
         h("button", { class: "btn", onclick: (e: MouseEvent) => { e.stopPropagation(); this.albumPicker(e, sel); } }, "Aggiungi ad album"),
-        h("button", { class: "icon-btn", title: "Preferito", onclick: async () => { await api.setFavorite(sel, true); this.refresh(true); } }, "♥"),
+        h("button", { class: "icon-btn", title: "Aggiungi ai preferiti", onclick: async () => { await api.setFavorite(sel, true); this.refresh(true); } }, icon("heart")),
         inTrash
           ? h("button", { class: "btn", onclick: async () => { await api.trash(sel, true); this.refresh(true); } }, "Ripristina")
-          : h("button", { class: "icon-btn", title: "Elimina", onclick: async () => { await api.trash(sel); this.refresh(true); } }, "🗑"),
+          : h("button", { class: "icon-btn", title: "Elimina", onclick: async () => { await api.trash(sel); this.refresh(true); } }, icon("trash")),
       );
     }
     actions.append(
-      h("button", { class: "btn primary", disabled: this.importing, onclick: (e: MouseEvent) => { e.stopPropagation(); this.importMenu(e); } }, this.importing ? "Importazione…" : "Importa"),
+      h("button", { class: "btn primary", disabled: this.importing, onclick: (e: MouseEvent) => { e.stopPropagation(); this.importMenu(e); } }, icon("import", 16), this.importing ? "Importazione…" : "Importa"),
     );
     this.toolbar.replaceChildren(
       h("div", { class: "tb-title", "data-tauri-drag-region": "" }, h("h2", { "data-tauri-drag-region": "" }, this.viewTitle()), h("span", { class: "muted" }, count)),

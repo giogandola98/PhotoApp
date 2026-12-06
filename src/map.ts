@@ -3,10 +3,13 @@
 import * as maplibregl from "maplibre-gl";
 import type { GeoJSONSource, GeoJSONFeature } from "maplibre-gl";
 import type { FeatureCollection, Point } from "geojson";
+// MapLibre 6 carica il worker da un file separato: va indicato al bundler.
+import workerUrl from "maplibre-gl/dist/maplibre-gl-worker.mjs?url";
 import "maplibre-gl/dist/maplibre-gl.css";
 import { api, media, h, type MapPoint } from "./api";
 
 const STYLE = "https://tiles.openfreemap.org/styles/liberty";
+maplibregl.setWorkerUrl(workerUrl);
 
 export class PhotoMap {
   readonly el: HTMLDivElement;

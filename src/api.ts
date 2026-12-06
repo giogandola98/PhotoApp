@@ -86,8 +86,9 @@ export function dateOf(ts: number): Date {
 }
 const monthFmt = new Intl.DateTimeFormat("it-IT", { month: "long", year: "numeric", timeZone: "UTC" });
 const fullFmt = new Intl.DateTimeFormat("it-IT", { weekday: "long", day: "numeric", month: "long", year: "numeric", hour: "2-digit", minute: "2-digit", timeZone: "UTC" });
-export const fmtMonth = (ts: number) => monthFmt.format(dateOf(ts));
-export const fmtFull = (ts: number) => fullFmt.format(dateOf(ts));
+const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
+export const fmtMonth = (ts: number) => cap(monthFmt.format(dateOf(ts)));
+export const fmtFull = (ts: number) => cap(fullFmt.format(dateOf(ts)));
 export function fmtDuration(ms: number): string {
   const s = Math.round(ms / 1000);
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
