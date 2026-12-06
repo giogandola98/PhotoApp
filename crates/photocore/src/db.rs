@@ -111,6 +111,7 @@ pub struct GridItem(
     pub &'static str, // kind
     pub bool,        // favorite
     pub bool,        // live photo
+    pub u32,         // versione delle regolazioni (per invalidare le miniature)
 );
 
 #[derive(Debug, Clone, Serialize)]
@@ -197,6 +198,15 @@ impl Db {
             "INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', '1')",
             [],
         )?;
+        // Migrazioni leggere: colonne aggiunte dopo la prima versione.
+        let has_col = |c: &str| -> bool {
+            conn.prepare("SELECT 1 FROM pragma_table_info('assets') WHERE name=?1")
+                .and_then(|mut st| st.exists([c]))
+                .unwrap_or(false)
+        };
+        if !has_col("adj_ver") {
+            conn.execute_batch("ALTER TABLE assets ADD COLUMN adj_ver INTEGER NOT NULL DEFAULT 0")?;
+        }
         Ok(Self { conn })
     }
 
@@ -280,7 +290,7 @@ impl Db {
 
     pub fn grid(&self, filter: Filter) -> Result<Vec<GridItem>> {
         let base = "SELECT a.id, a.taken_at, COALESCE(a.width,0), COALESCE(a.height,0), a.kind,
-                           a.favorite, a.live_video_id IS NOT NULL FROM assets a";
+                           a.favorite, a.live_video_id IS NOT NULL, a.adj_ver FROM assets a";
         let (sql, arg): (String, Option<i64>) = match filter {
             Filter::All => (format!("{base} WHERE a.trashed_at IS NULL AND a.hidden=0 AND a.is_component=0 ORDER BY a.taken_at DESC, a.id DESC"), None),
             Filter::Favorites => (format!("{base} WHERE a.trashed_at IS NULL AND a.favorite=1 AND a.is_component=0 ORDER BY a.taken_at DESC"), None),
@@ -293,7 +303,7 @@ impl Db {
         let mut stmt = self.conn.prepare_cached(&sql)?;
         let map = |r: &rusqlite::Row| -> rusqlite::Result<GridItem> {
             let kind: String = r.get(4)?;
-            Ok(GridItem(r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, kind_static(&kind), r.get(5)?, r.get(6)?))
+            Ok(GridItem(r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, kind_static(&kind), r.get(5)?, r.get(6)?, r.get(7)?))
         };
         let rows = match arg {
             Some(id) => stmt.query_map([id], map)?.collect::<rusqlite::Result<Vec<_>>>()?,
@@ -381,7 +391,10 @@ impl Db {
     }
 
     pub fn set_adjustments(&self, id: i64, json: Option<&str>) -> Result<()> {
-        self.conn.execute("UPDATE assets SET adjustments=?2 WHERE id=?1", params![id, json])?;
+        self.conn.execute(
+            "UPDATE assets SET adjustments=?2, adj_ver=adj_ver+1 WHERE id=?1",
+            params![id, json],
+        )?;
         Ok(())
     }
 

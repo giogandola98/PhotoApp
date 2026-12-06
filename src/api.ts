@@ -2,8 +2,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
-/** [id, takenAt, width, height, kind, favorite, live] */
-export type GridItem = [number, number, number, number, "image" | "raw" | "video", boolean, boolean];
+/** [id, takenAt, width, height, kind, favorite, live, adjVersion] */
+export type GridItem = [number, number, number, number, "image" | "raw" | "video", boolean, boolean, number];
 export type MapPoint = [number, number, number]; // id, lat, lon
 
 export interface Stats {
@@ -57,6 +57,7 @@ export const api = {
   importApple: (path?: string | null) => invoke<AppleReport>("import_apple", { path: path ?? null }),
   cancelImport: () => invoke<void>("cancel_import"),
   export: (ids: number[], dest: string) => invoke<number>("export", { ids, dest }),
+  exportEdited: (ids: number[], dest: string) => invoke<number>("export_edited", { ids, dest }),
   verify: () => invoke<string[]>("verify"),
   externalEditors: () => invoke<Editor[]>("external_editors"),
   openInEditor: (id: number, editor: string) => invoke<void>("open_in_editor", { id, editor }),
@@ -68,7 +69,7 @@ export const api = {
 const isWindows = navigator.userAgent.includes("Windows");
 const base = isWindows ? "http://media.localhost/" : "media://localhost/";
 export const media = {
-  thumb: (id: number) => `${base}thumb/${id}`,
+  thumb: (id: number, ver = 0) => `${base}thumb/${id}${ver ? `?v=${ver}` : ""}`,
   view: (id: number) => `${base}view/${id}`,
   video: (id: number) => `${base}video/${id}`,
 };

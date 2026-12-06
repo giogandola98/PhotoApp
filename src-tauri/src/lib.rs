@@ -244,6 +244,15 @@ async fn export(state: State<'_, AppState>, ids: Vec<i64>, dest: String) -> R<us
 }
 
 #[tauri::command]
+async fn export_edited(state: State<'_, AppState>, ids: Vec<i64>, dest: String) -> R<usize> {
+    let lib = state.lib()?;
+    tauri::async_runtime::spawn_blocking(move || lib.export_edited(&ids, &PathBuf::from(dest)))
+        .await
+        .map_err(e)?
+        .map_err(|err| format!("{err:#}"))
+}
+
+#[tauri::command]
 async fn verify(state: State<'_, AppState>) -> R<Vec<String>> {
     let lib = state.lib()?;
     tauri::async_runtime::spawn_blocking(move || lib.verify_all()).await.map_err(e)?.map_err(e)
@@ -291,7 +300,7 @@ pub fn run() {
             library_info, default_library_path, apple_library_path, open_library, grid, map_points,
             asset, albums, create_album, rename_album, delete_album, add_to_album, remove_from_album,
             set_favorite, set_hidden, trash, set_adjustments, set_location, import_folder,
-            import_apple, cancel_import, export, verify, external_editors, open_in_editor
+            import_apple, cancel_import, export, export_edited, verify, external_editors, open_in_editor
         ])
         .run(tauri::generate_context!())
         .expect("errore all'avvio di PhotoApp");

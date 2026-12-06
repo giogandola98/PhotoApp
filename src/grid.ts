@@ -157,7 +157,7 @@ export class Grid {
       }
       for (let i = r.start; i < r.end; i++) {
         const it = this.items[i];
-        const key = `c${it[0]}`;
+        const key = `c${it[0]}.${it[7]}`;
         keep.add(key);
         let n = this.nodes.get(key);
         if (!n) {
@@ -175,8 +175,8 @@ export class Grid {
   }
 
   private makeCell(it: GridItem, index: number): HTMLElement {
-    const [id, , , , kind, fav, live] = it;
-    const img = h("img", { src: media.thumb(id), loading: "lazy", decoding: "async", draggable: false });
+    const [id, , , , kind, fav, live, ver] = it;
+    const img = h("img", { src: media.thumb(id, ver), loading: "lazy", decoding: "async", draggable: false });
     img.addEventListener("error", () => img.classList.add("broken"), { once: true });
     img.addEventListener("load", () => img.classList.add("loaded"), { once: true });
     const cell = h("div", { class: "cell", "data-index": String(index), draggable: "true" }, img);

@@ -9,6 +9,7 @@
 //! ```
 
 use crate::db::{AssetDetail, Db};
+use crate::edits::{self, Adjustments};
 use crate::meta::Kind;
 use crate::store::{BlobStore, Codec};
 use crate::thumbs;
@@ -89,18 +90,75 @@ impl Library {
         }
     }
 
-    /// Percorso della miniatura, generandola se manca.
+    /// Percorso della miniatura, generandola se manca. Se la foto ha
+    /// regolazioni, la miniatura le riflette.
     pub fn thumbnail(&self, id: i64) -> Result<PathBuf> {
         let a = self.asset(id)?;
         let (hash, ext, kind, orientation) = Self::display(&a);
-        let dest = self.thumb_path(&hash);
-        if dest.exists() {
-            return Ok(dest);
+        let base = self.thumb_path(&hash);
+        if !base.exists() {
+            let m = self.materialize(&hash, &ext)?;
+            let img = thumbs::render(&m.path, kind, &ext, orientation, thumbs::THUMB_SIZE)?;
+            thumbs::save_jpeg(&img, &base, 80)?;
         }
-        let m = self.materialize(&hash, &ext)?;
-        let img = thumbs::render(&m.path, kind, &ext, orientation, thumbs::THUMB_SIZE)?;
-        thumbs::save_jpeg(&img, &dest, 80)?;
+        let Some((json, adj)) = a.adjustments.as_deref().and_then(|j| Adjustments::parse(j).map(|x| (j, x))) else {
+            return Ok(base);
+        };
+        let dest = base.with_file_name(format!("{hash}-{}.jpg", edits::version(json)));
+        if !dest.exists() {
+            let img = image::open(&base)?;
+            let out = image::DynamicImage::ImageRgb8(edits::apply(&img, &adj));
+            thumbs::save_jpeg(&out, &dest, 80)?;
+        }
         Ok(dest)
+    }
+
+    /// Immagine a piena risoluzione da usare come base per l'export delle
+    /// modifiche (i RAW vengono sviluppati dal file originale).
+    fn full_image(&self, a: &AssetDetail) -> Result<image::DynamicImage> {
+        let (hash, ext, kind, orientation) = Self::display(a);
+        let m = self.materialize(&hash, &ext)?;
+        if kind == Kind::Raw {
+            if let Ok(mut img) = thumbs::develop_raw(&m.path) {
+                img.apply_orientation(
+                    orientation
+                        .and_then(|o| image::metadata::Orientation::from_exif(o as u8))
+                        .unwrap_or(image::metadata::Orientation::NoTransforms),
+                );
+                return Ok(img);
+            }
+        }
+        thumbs::render(&m.path, kind, &ext, orientation, u32::MAX)
+    }
+
+    /// Esporta le foto con le modifiche applicate (JPEG alta qualità).
+    /// Le foto senza modifiche vengono esportate come originali identici.
+    pub fn export_edited(&self, ids: &[i64], dest: &Path) -> Result<usize> {
+        std::fs::create_dir_all(dest)?;
+        let mut n = 0;
+        for &id in ids {
+            let a = self.asset(id)?;
+            let adj = a.adjustments.as_deref().and_then(Adjustments::parse);
+            let stem = Path::new(&a.filename).file_stem().and_then(|s| s.to_str()).unwrap_or("foto").to_string();
+            match adj {
+                Some(adj) if a.kind != "video" => {
+                    let img = self.full_image(&a)?;
+                    let out = image::DynamicImage::ImageRgb8(edits::apply(&img, &adj));
+                    let mut target = dest.join(format!("{stem}.jpg"));
+                    let mut i = 1;
+                    while target.exists() {
+                        target = dest.join(format!("{stem} ({i}).jpg"));
+                        i += 1;
+                    }
+                    thumbs::save_jpeg(&out, &target, 95)?;
+                }
+                _ => {
+                    self.export(&[id], dest)?;
+                }
+            }
+            n += 1;
+        }
+        Ok(n)
     }
 
     /// Anteprima grande per il visualizzatore. `None` se il webview può

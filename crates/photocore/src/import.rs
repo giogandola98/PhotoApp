@@ -200,6 +200,10 @@ pub fn scan_folder(root: &Path) -> Vec<PathBuf> {
         .follow_links(false)
         .into_iter()
         .filter_entry(|e| {
+            // La cartella scelta dall'utente si importa sempre, anche se nascosta.
+            if e.depth() == 0 {
+                return true;
+            }
             let name = e.file_name().to_string_lossy();
             // Salta file nascosti e pacchetti di librerie (vanno importati col loro importer).
             !name.starts_with('.') && !name.ends_with(".photoslibrary") && !name.ends_with(".photoapp")

@@ -307,6 +307,7 @@ class App {
         ? ["Mostra", async () => { await api.setHidden(sel, false); this.refresh(true); }]
         : ["Nascondi", async () => { await api.setHidden(sel, true); this.refresh(true); }],
       ["Esporta originali…", () => this.exportSel(sel)],
+      ["Esporta con le modifiche (JPEG)…", () => this.exportSel(sel, true)],
       "-",
       v.kind === "filter" && v.filter === "trash"
         ? ["Ripristina", async () => { await api.trash(sel, true); this.refresh(true); }]
@@ -335,11 +336,15 @@ class App {
     return id;
   }
 
-  private async exportSel(ids: number[]) {
-    const dir = await open({ directory: true, title: "Esporta gli originali in…" });
+  private async exportSel(ids: number[], edited = false) {
+    const dir = await open({ directory: true, title: edited ? "Esporta le foto modificate in…" : "Esporta gli originali in…" });
     if (typeof dir !== "string") return;
-    const n = await api.export(ids, dir);
-    dialog.alert("Esportazione completata", `${n} originali esportati, identici bit per bit a quelli importati.`);
+    try {
+      const n = edited ? await api.exportEdited(ids, dir) : await api.export(ids, dir);
+      dialog.alert("Esportazione completata", edited
+        ? `${n} elementi esportati. Le foto modificate sono JPEG a piena risoluzione; le altre sono gli originali identici.`
+        : `${n} originali esportati, identici bit per bit a quelli importati.`);
+    } catch (e) { dialog.alert("Esportazione non riuscita", String(e)); }
   }
 
   // ---------- Import ----------

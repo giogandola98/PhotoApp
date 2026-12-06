@@ -3086,6 +3086,7 @@ dependencies = [
  "rayon",
  "rusqlite",
  "serde",
+ "serde_json",
  "tempfile",
  "walkdir",
  "zstd",
