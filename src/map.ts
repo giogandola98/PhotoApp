@@ -1,0 +1,129 @@
+// Mappa a globo (MapLibre) con le foto raggruppate: ogni gruppo mostra la
+// miniatura di una sua foto e il numero di elementi, come in Apple Foto.
+import * as maplibregl from "maplibre-gl";
+import type { GeoJSONSource, GeoJSONFeature } from "maplibre-gl";
+import type { FeatureCollection, Point } from "geojson";
+import "maplibre-gl/dist/maplibre-gl.css";
+import { api, media, h, type MapPoint } from "./api";
+
+const STYLE = "https://tiles.openfreemap.org/styles/liberty";
+
+export class PhotoMap {
+  readonly el: HTMLDivElement;
+  private map?: maplibregl.Map;
+  private markers = new Map<string, maplibregl.Marker>();
+  private points: MapPoint[] = [];
+  onOpenIds: (ids: number[], title: string) => void = () => {};
+
+  constructor() {
+    this.el = h("div", { class: "map" });
+  }
+
+  async show() {
+    this.points = await api.mapPoints();
+    if (!this.map) this.create();
+    else this.updateData();
+    requestAnimationFrame(() => this.map?.resize());
+  }
+
+  private create() {
+    const map = new maplibregl.Map({
+      container: this.el,
+      style: STYLE,
+      center: [12.5, 42],
+      zoom: 1.6,
+      attributionControl: { compact: true },
+    });
+    this.map = map;
+    map.addControl(new maplibregl.NavigationControl({ visualizePitch: true }), "top-right");
+    map.on("style.load", () => {
+      map.setProjection({ type: "globe" });
+      map.addSource("photos", {
+        type: "geojson",
+        data: this.geojson(),
+        cluster: true,
+        clusterRadius: 70,
+        clusterMaxZoom: 18,
+      });
+      // Layer invisibile: serve solo per interrogare i cluster renderizzati.
+      map.addLayer({ id: "photos-hit", type: "circle", source: "photos", paint: { "circle-radius": 1, "circle-opacity": 0 } });
+      this.fitAll();
+    });
+    map.on("render", () => this.syncMarkers());
+  }
+
+  private geojson(): FeatureCollection {
+    return {
+      type: "FeatureCollection",
+      features: this.points.map(([id, lat, lon]) => ({
+        type: "Feature",
+        geometry: { type: "Point", coordinates: [lon, lat] },
+        properties: { id },
+      })),
+    };
+  }
+
+  private updateData() {
+    const src = this.map?.getSource("photos") as GeoJSONSource | undefined;
+    src?.setData(this.geojson());
+  }
+
+  private fitAll() {
+    if (!this.map || !this.points.length) return;
+    const b = new maplibregl.LngLatBounds();
+    for (const [, lat, lon] of this.points) b.extend([lon, lat]);
+    this.map.fitBounds(b, { padding: 80, maxZoom: 12, duration: 0 });
+  }
+
+  private syncMarkers() {
+    const map = this.map;
+    if (!map || !map.getSource("photos") || !map.isSourceLoaded("photos")) return;
+    const feats = map.querySourceFeatures("photos");
+    const keep = new Set<string>();
+    for (const f of feats) {
+      const p = f.properties as Record<string, number>;
+      const key = p.cluster ? `c${p.cluster_id}` : `p${p.id}`;
+      if (keep.has(key)) continue;
+      keep.add(key);
+      if (this.markers.has(key)) continue;
+      const coords = (f.geometry as Point).coordinates as [number, number];
+      const marker = new maplibregl.Marker({ element: this.makeMarker(f, p), anchor: "bottom" }).setLngLat(coords).addTo(map);
+      this.markers.set(key, marker);
+    }
+    for (const [k, m] of this.markers) if (!keep.has(k)) { m.remove(); this.markers.delete(k); }
+  }
+
+  private makeMarker(f: GeoJSONFeature, p: Record<string, number>): HTMLElement {
+    const img = h("img", { draggable: false });
+    const el = h("div", { class: "pin" }, img);
+    const src = this.map!.getSource("photos") as GeoJSONSource;
+    if (p.cluster) {
+      el.append(h("span", { class: "pin-count" }, String(p.point_count)));
+      src.getClusterLeaves(p.cluster_id, 1, 0).then((leaves) => {
+        const id = leaves[0]?.properties?.id;
+        if (id) img.src = media.thumb(id);
+      }).catch(() => {});
+      el.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        const map = this.map!;
+        const zoom = await src.getClusterExpansionZoom(p.cluster_id);
+        const target = (f.geometry as Point).coordinates as [number, number];
+        if (zoom <= map.getMaxZoom() && map.getZoom() < 17) {
+          map.easeTo({ center: target, zoom: Math.min(zoom + 0.5, 18) });
+        } else {
+          const leaves = await src.getClusterLeaves(p.cluster_id, 10000, 0);
+          this.onOpenIds(leaves.map((l) => l.properties!.id as number), "Luogo");
+        }
+      });
+      el.addEventListener("dblclick", async (e) => {
+        e.stopPropagation();
+        const leaves = await src.getClusterLeaves(p.cluster_id, 10000, 0);
+        this.onOpenIds(leaves.map((l) => l.properties!.id as number), "Luogo");
+      });
+    } else {
+      img.src = media.thumb(p.id);
+      el.addEventListener("click", (e) => { e.stopPropagation(); this.onOpenIds([p.id], "Luogo"); });
+    }
+    return el;
+  }
+}

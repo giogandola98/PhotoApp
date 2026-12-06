@@ -1,0 +1,403 @@
+import { open } from "@tauri-apps/plugin-dialog";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { api, h, formatBytes, type Album, type FilterName, type GridItem, type LibraryInfo, type Progress } from "./api";
+import { Grid } from "./grid";
+import { Viewer } from "./viewer";
+import { PhotoMap } from "./map";
+
+type View =
+  | { kind: "filter"; filter: FilterName }
+  | { kind: "album"; id: number }
+  | { kind: "map" }
+  | { kind: "ids"; ids: number[]; title: string };
+
+const FILTERS: { filter: FilterName; label: string; icon: string }[] = [
+  { filter: "all", label: "Libreria", icon: "▦" },
+  { filter: "favorites", label: "Preferiti", icon: "♥" },
+  { filter: "videos", label: "Video", icon: "▶" },
+  { filter: "raw", label: "RAW", icon: "◧" },
+];
+const OTHER: { filter: FilterName; label: string; icon: string }[] = [
+  { filter: "hidden", label: "Nascosti", icon: "◌" },
+  { filter: "trash", label: "Eliminati di recente", icon: "🗑" },
+];
+
+class App {
+  private root = document.getElementById("app")!;
+  private sidebar = h("nav", { class: "sidebar" });
+  private toolbar = h("header", { class: "toolbar", "data-tauri-drag-region": "" });
+  private content = h("main", { class: "content" });
+  private grid = new Grid();
+  private map = new PhotoMap();
+  private viewer = new Viewer();
+  private view: View = { kind: "filter", filter: "all" };
+  private albums: Album[] = [];
+  private info: LibraryInfo | null = null;
+  private importing = false;
+
+  async start() {
+    this.root.append(h("div", { class: "shell" }, this.sidebar, h("div", { class: "main" }, this.toolbar, this.content)), this.viewer.el);
+    this.grid.onOpen = (i) => this.viewer.open(this.grid.ids(), i);
+    this.grid.onSelect = () => this.renderToolbar();
+    this.grid.onContext = (e) => this.contextMenu(e);
+    this.viewer.onClose = (changed) => { if (changed) this.refresh(true); this.grid.el.focus(); };
+    this.viewer.onShowOnMap = () => this.go({ kind: "map" });
+    this.map.onOpenIds = (ids, title) => this.go({ kind: "ids", ids, title });
+    document.addEventListener("click", () => document.querySelector(".menu")?.remove());
+    this.setupDragDrop();
+
+    this.info = await api.libraryInfo();
+    if (!this.info) return this.welcome();
+    await this.loadAlbums();
+    this.go(this.view);
+  }
+
+  // ---------- Schermata iniziale ----------
+
+  private async welcome() {
+    const def = await api.defaultLibraryPath();
+    const apple = await api.appleLibraryPath();
+    const pathInput = h("input", { class: "path-input", value: def, spellcheck: false });
+    const create = async () => {
+      try {
+        this.info = await api.openLibrary(pathInput.value);
+        await this.loadAlbums();
+        this.go({ kind: "filter", filter: "all" });
+        if (apple && confirm("Vuoi importare adesso la libreria di Apple Foto?")) this.importApple(apple);
+      } catch (e) { alert(e); }
+    };
+    this.sidebar.replaceChildren();
+    this.toolbar.replaceChildren();
+    this.content.replaceChildren(
+      h("div", { class: "welcome" },
+        h("img", { src: "/icon.svg", class: "welcome-icon" }),
+        h("h1", {}, "Benvenuto in PhotoApp"),
+        h("p", {}, "La libreria è una cartella che contiene catalogo e originali compressi senza perdita. Può stare anche su un disco esterno."),
+        h("label", { class: "field" }, "Posizione della libreria", h("div", { class: "row" }, pathInput,
+          h("button", { class: "btn", onclick: async () => {
+            const dir = await open({ directory: true, title: "Scegli dove creare la libreria" });
+            if (typeof dir === "string") pathInput.value = `${dir}/PhotoApp.photoapp`;
+          } }, "Scegli…"))),
+        h("div", { class: "row" },
+          h("button", { class: "btn primary", onclick: create }, "Crea libreria"),
+          h("button", { class: "btn", onclick: async () => {
+            const dir = await open({ directory: true, title: "Apri una libreria .photoapp" });
+            if (typeof dir === "string") { pathInput.value = dir; create(); }
+          } }, "Apri esistente…")),
+      ),
+    );
+  }
+
+  // ---------- Navigazione ----------
+
+  private async loadAlbums() {
+    this.albums = await api.albums();
+    this.info = await api.libraryInfo();
+    this.renderSidebar();
+  }
+
+  private sameView(a: View, b: View) {
+    return a.kind === b.kind && (a.kind !== "filter" || a.filter === (b as typeof a).filter) && (a.kind !== "album" || a.id === (b as typeof a).id);
+  }
+
+  async go(v: View) {
+    this.view = v;
+    this.renderSidebar();
+    if (v.kind === "map") {
+      this.content.replaceChildren(this.map.el);
+      this.renderToolbar();
+      await this.map.show();
+      return;
+    }
+    this.content.replaceChildren(this.grid.el);
+    await this.refresh(false);
+    this.grid.el.focus();
+  }
+
+  private async refresh(keepScroll: boolean) {
+    if (this.view.kind === "map") { await this.map.show(); return; }
+    let items: GridItem[];
+    if (this.view.kind === "album") items = await api.grid("all", this.view.id);
+    else if (this.view.kind === "ids") {
+      const set = new Set(this.view.ids);
+      items = (await api.grid("all")).filter((x) => set.has(x[0]));
+    } else items = await api.grid(this.view.filter);
+    // Come in Apple Foto: dal più vecchio al più recente, si parte dal fondo.
+    const chronological = this.view.kind !== "album" && !(this.view.kind === "filter" && this.view.filter === "trash");
+    if (chronological) items.reverse();
+    this.grid.setItems(items, { headers: this.view.kind !== "album" || items.length > 0, keepScroll, scrollToEnd: chronological && !keepScroll });
+    if (!items.length) this.content.replaceChildren(this.grid.el, this.emptyState());
+    this.renderToolbar();
+    api.libraryInfo().then((i) => { this.info = i; this.renderSidebarFooter(); });
+  }
+
+  private emptyState() {
+    const msg = this.view.kind === "filter" && this.view.filter === "all"
+      ? h("div", { class: "empty" }, h("h2", {}, "La libreria è vuota"), h("p", {}, "Importa una cartella, trascinala qui, oppure importa la libreria di Apple Foto."),
+          h("div", { class: "row" },
+            h("button", { class: "btn primary", onclick: () => this.importFolder() }, "Importa cartella…"),
+            h("button", { class: "btn", onclick: () => this.importApple() }, "Importa da Apple Foto…")))
+      : h("div", { class: "empty" }, h("p", {}, "Nessun elemento"));
+    return msg;
+  }
+
+  // ---------- Barra laterale ----------
+
+  private navItem(label: string, icon: string, active: boolean, onclick: () => void, extra?: HTMLElement) {
+    return h("button", { class: `nav-item${active ? " active" : ""}`, onclick }, h("span", { class: "nav-icon" }, icon), h("span", { class: "nav-label" }, label), extra ?? null);
+  }
+
+  private renderSidebar() {
+    const v = this.view;
+    const lib = h("div", { class: "nav-section" }, h("div", { class: "nav-title" }, "Foto"));
+    for (const f of FILTERS) lib.append(this.navItem(f.label, f.icon, this.sameView(v, { kind: "filter", filter: f.filter }), () => this.go({ kind: "filter", filter: f.filter })));
+    lib.append(this.navItem("Mappa", "🌍", v.kind === "map", () => this.go({ kind: "map" })));
+    const other = h("div", { class: "nav-section" }, h("div", { class: "nav-title" }, "Altro"));
+    for (const f of OTHER) other.append(this.navItem(f.label, f.icon, this.sameView(v, { kind: "filter", filter: f.filter }), () => this.go({ kind: "filter", filter: f.filter })));
+
+    const albums = h("div", { class: "nav-section" },
+      h("div", { class: "nav-title" }, "Album", h("button", { class: "nav-add", title: "Nuovo album", onclick: () => this.newAlbum() }, "+")));
+    const children = new Map<number | null, Album[]>();
+    const ids = new Set(this.albums.map((a) => a.id));
+    for (const a of this.albums) {
+      // Un album il cui genitore non esiste più va al primo livello.
+      const k = a.parent_id !== null && ids.has(a.parent_id) ? a.parent_id : null;
+      if (!children.has(k)) children.set(k, []);
+      children.get(k)!.push(a);
+    }
+    const addLevel = (parent: number | null, depth: number) => {
+      const list = children.get(parent) ?? [];
+      for (const a of list) {
+        const item = this.navItem(a.name, a.is_folder ? "▸" : "▣", v.kind === "album" && v.id === a.id,
+          () => (a.is_folder ? null : this.go({ kind: "album", id: a.id })),
+          a.is_folder ? undefined : h("span", { class: "nav-count" }, String(a.count)));
+        item.style.paddingLeft = `${10 + depth * 14}px`;
+        item.addEventListener("contextmenu", (e) => { e.preventDefault(); this.albumMenu(e, a); });
+        // Drop di foto dalla griglia sull'album.
+        item.addEventListener("dragover", (e) => { if (!a.is_folder) { e.preventDefault(); item.classList.add("drop"); } });
+        item.addEventListener("dragleave", () => item.classList.remove("drop"));
+        item.addEventListener("drop", async (e) => {
+          e.preventDefault(); item.classList.remove("drop");
+          const sel = this.grid.selectedIds();
+          if (sel.length) { await api.addToAlbum(a.id, sel); this.loadAlbums(); }
+        });
+        albums.append(item);
+        addLevel(a.id, depth + 1);
+      }
+    };
+    addLevel(null, 0);
+
+    this.sidebar.replaceChildren(h("div", { class: "sidebar-drag", "data-tauri-drag-region": "" }), h("div", { class: "nav-scroll" }, lib, albums, other), h("div", { class: "sidebar-footer" }));
+    this.renderSidebarFooter();
+  }
+
+  private renderSidebarFooter() {
+    const f = this.sidebar.querySelector(".sidebar-footer");
+    if (!f || !this.info) return;
+    const s = this.info.stats;
+    const saved = s.orig_bytes - s.stored_bytes;
+    f.replaceChildren(
+      h("div", {}, `${s.assets.toLocaleString("it-IT")} elementi · ${formatBytes(s.stored_bytes)}`),
+      saved > 0 ? h("div", { class: "muted" }, `Risparmiati ${formatBytes(saved)} (${Math.round((100 * saved) / s.orig_bytes)}%)`) : "",
+      h("button", { class: "link", title: this.info.path, onclick: () => this.switchLibrary() }, "Cambia libreria…"),
+    );
+  }
+
+  private async switchLibrary() {
+    const dir = await open({ directory: true, title: "Apri o crea una libreria .photoapp" });
+    if (typeof dir !== "string") return;
+    try {
+      this.info = await api.openLibrary(dir);
+      await this.loadAlbums();
+      this.go({ kind: "filter", filter: "all" });
+    } catch (e) { alert(e); }
+  }
+
+  // ---------- Toolbar ----------
+
+  private viewTitle(): string {
+    const v = this.view;
+    if (v.kind === "map") return "Mappa";
+    if (v.kind === "ids") return v.title;
+    if (v.kind === "album") return this.albums.find((a) => a.id === v.id)?.name ?? "Album";
+    return [...FILTERS, ...OTHER].find((f) => f.filter === v.filter)!.label;
+  }
+
+  private renderToolbar() {
+    const sel = this.grid.selectedIds();
+    const count = this.view.kind === "map" ? "" : sel.length ? `${sel.length} selezionati` : `${this.grid.length.toLocaleString("it-IT")} elementi`;
+    const zoom = h("input", { type: "range", min: "70", max: "480", value: String(this.grid.targetSize), class: "zoom", title: "Dimensione miniature" });
+    zoom.addEventListener("input", () => this.grid.setSize(parseFloat(zoom.value)));
+    const actions = h("div", { class: "tb-actions" });
+    if (sel.length && this.view.kind !== "map") {
+      const inTrash = this.view.kind === "filter" && this.view.filter === "trash";
+      actions.append(
+        h("button", { class: "btn", onclick: (e: MouseEvent) => { e.stopPropagation(); this.albumPicker(e, sel); } }, "Aggiungi ad album"),
+        h("button", { class: "icon-btn", title: "Preferito", onclick: async () => { await api.setFavorite(sel, true); this.refresh(true); } }, "♥"),
+        inTrash
+          ? h("button", { class: "btn", onclick: async () => { await api.trash(sel, true); this.refresh(true); } }, "Ripristina")
+          : h("button", { class: "icon-btn", title: "Elimina", onclick: async () => { await api.trash(sel); this.refresh(true); } }, "🗑"),
+      );
+    }
+    actions.append(
+      h("button", { class: "btn primary", disabled: this.importing, onclick: (e: MouseEvent) => { e.stopPropagation(); this.importMenu(e); } }, this.importing ? "Importazione…" : "Importa"),
+    );
+    this.toolbar.replaceChildren(
+      h("div", { class: "tb-title", "data-tauri-drag-region": "" }, h("h2", { "data-tauri-drag-region": "" }, this.viewTitle()), h("span", { class: "muted" }, count)),
+      this.view.kind === "map" ? "" : zoom,
+      actions,
+    );
+  }
+
+  // ---------- Menu ----------
+
+  private menu(e: MouseEvent, entries: ([string, () => void] | "-")[]) {
+    document.querySelector(".menu")?.remove();
+    const m = h("div", { class: "menu" });
+    for (const en of entries) {
+      if (en === "-") { m.append(h("div", { class: "menu-sep" })); continue; }
+      m.append(h("button", { class: "menu-item", onclick: () => { m.remove(); en[1](); } }, en[0]));
+    }
+    document.body.append(m);
+    const r = m.getBoundingClientRect();
+    m.style.left = `${Math.min(e.clientX, innerWidth - r.width - 8)}px`;
+    m.style.top = `${Math.min(e.clientY, innerHeight - r.height - 8)}px`;
+  }
+
+  private importMenu(e: MouseEvent) {
+    this.menu(e, [
+      ["Cartella o disco…", () => this.importFolder()],
+      ["Libreria di Apple Foto…", () => this.importApple()],
+    ]);
+  }
+
+  private albumPicker(e: MouseEvent, ids: number[]) {
+    const entries: ([string, () => void] | "-")[] = this.albums.filter((a) => !a.is_folder).map((a) => [a.name, async () => { await api.addToAlbum(a.id, ids); this.loadAlbums(); }] as [string, () => void]);
+    if (entries.length) entries.push("-");
+    entries.push(["Nuovo album…", async () => { const id = await this.newAlbum(); if (id) { await api.addToAlbum(id, ids); this.loadAlbums(); } }]);
+    this.menu(e, entries);
+  }
+
+  private contextMenu(e: MouseEvent) {
+    const sel = this.grid.selectedIds();
+    const v = this.view;
+    const entries: ([string, () => void] | "-")[] = [
+      ["Apri", () => this.viewer.open(this.grid.ids(), this.grid.ids().indexOf(sel[0]))],
+      ["Aggiungi ad album…", () => this.albumPicker(e, sel)],
+    ];
+    if (v.kind === "album") entries.push(["Rimuovi dall'album", async () => { await api.removeFromAlbum(v.id, sel); this.loadAlbums(); this.refresh(true); }]);
+    entries.push(
+      "-",
+      ["Aggiungi ai preferiti", async () => { await api.setFavorite(sel, true); this.refresh(true); }],
+      ["Togli dai preferiti", async () => { await api.setFavorite(sel, false); this.refresh(true); }],
+      v.kind === "filter" && v.filter === "hidden"
+        ? ["Mostra", async () => { await api.setHidden(sel, false); this.refresh(true); }]
+        : ["Nascondi", async () => { await api.setHidden(sel, true); this.refresh(true); }],
+      ["Esporta originali…", () => this.exportSel(sel)],
+      "-",
+      v.kind === "filter" && v.filter === "trash"
+        ? ["Ripristina", async () => { await api.trash(sel, true); this.refresh(true); }]
+        : ["Elimina", async () => { await api.trash(sel); this.refresh(true); }],
+    );
+    this.menu(e, entries);
+  }
+
+  private albumMenu(e: MouseEvent, a: Album) {
+    this.menu(e, [
+      ["Rinomina…", async () => { const n = prompt("Nuovo nome", a.name); if (n) { await api.renameAlbum(a.id, n); this.loadAlbums(); } }],
+      ["Elimina album", async () => {
+        if (!confirm(`Eliminare l'album «${a.name}»? Le foto restano nella libreria.`)) return;
+        await api.deleteAlbum(a.id);
+        if (this.view.kind === "album" && this.view.id === a.id) this.go({ kind: "filter", filter: "all" });
+        this.loadAlbums();
+      }],
+    ]);
+  }
+
+  private async newAlbum(): Promise<number | null> {
+    const name = prompt("Nome del nuovo album");
+    if (!name) return null;
+    const id = await api.createAlbum(name);
+    await this.loadAlbums();
+    return id;
+  }
+
+  private async exportSel(ids: number[]) {
+    const dir = await open({ directory: true, title: "Esporta gli originali in…" });
+    if (typeof dir !== "string") return;
+    const n = await api.export(ids, dir);
+    alert(`${n} originali esportati, identici a quelli importati.`);
+  }
+
+  // ---------- Import ----------
+
+  private setupDragDrop() {
+    getCurrentWebview().onDragDropEvent(async (ev) => {
+      if (ev.payload.type !== "drop" || !this.info) return;
+      for (const p of ev.payload.paths) {
+        if (p.endsWith(".photoslibrary")) await this.importApple(p);
+        else await this.runImport(() => api.importFolder(p));
+      }
+    }).catch(() => {});
+  }
+
+  private async importFolder() {
+    const dir = await open({ directory: true, title: "Scegli la cartella da importare" });
+    if (typeof dir === "string") await this.runImport(() => api.importFolder(dir));
+  }
+
+  private async importApple(path?: string) {
+    let p = path ?? (await api.appleLibraryPath());
+    if (!p) {
+      const dir = await open({ directory: true, title: "Scegli la libreria Apple Foto (.photoslibrary)" });
+      if (typeof dir !== "string") return;
+      p = dir;
+    }
+    const report = await this.runImport(() => api.importApple(p));
+    if (report) {
+      const r = report as Awaited<ReturnType<typeof api.importApple>>;
+      let msg = `Import da Apple Foto completato.\n\nAlbum: ${r.albums}\nLive Photo: ${r.live_photos}\nFoto modificate: ${r.edited}`;
+      if (r.missing_originals) {
+        msg += `\n\n${r.missing_originals} originali non sono sul disco (probabilmente in iCloud con "Ottimizza spazio"). ` +
+          `In Foto → Impostazioni → iCloud scegli "Scarica originali su questo Mac" e ripeti l'import: verranno aggiunti solo i mancanti.`;
+      }
+      alert(msg);
+    }
+  }
+
+  private async runImport<T>(fn: () => Promise<T>): Promise<T | null> {
+    if (this.importing) return null;
+    this.importing = true;
+    this.renderToolbar();
+    const bar = h("div", { class: "bar-fill" });
+    const label = h("div", { class: "imp-label" }, "Preparazione…");
+    const detail = h("div", { class: "muted imp-detail" });
+    const panel = h("div", { class: "import-panel" }, label, h("div", { class: "bar" }, bar), detail,
+      h("button", { class: "btn", onclick: () => api.cancelImport() }, "Interrompi"));
+    document.body.append(panel);
+    let lastRefresh = 0;
+    const un = await api.onImportProgress((p: Progress) => {
+      const pct = p.total ? (100 * p.done) / p.total : 0;
+      bar.style.width = `${pct}%`;
+      label.textContent = `${p.phase} ${p.total ? `${p.done.toLocaleString("it-IT")} / ${p.total.toLocaleString("it-IT")}` : ""}`;
+      const saved = p.bytes_in ? Math.round(100 * (1 - p.bytes_stored / p.bytes_in)) : 0;
+      detail.textContent = `${p.imported} nuovi · ${p.duplicates} già presenti · ${p.failed} errori · ${formatBytes(p.bytes_in)} → ${formatBytes(p.bytes_stored)}${saved > 0 ? ` (−${saved}%)` : ""}`;
+      // Aggiorna la griglia ogni tanto durante l'import.
+      if (Date.now() - lastRefresh > 4000 && this.view.kind !== "map") { lastRefresh = Date.now(); this.refresh(true); }
+    });
+    try {
+      return await fn();
+    } catch (e) {
+      alert(`Import non riuscito:\n${e}`);
+      return null;
+    } finally {
+      un();
+      panel.remove();
+      this.importing = false;
+      await this.loadAlbums();
+      await this.refresh(true);
+    }
+  }
+}
+
+new App().start();
