@@ -17,6 +17,9 @@ pub enum Codec {
     Raw,
     /// Compressione zstd generica (lossless).
     Zstd,
+    /// JPEG ricompresso in JPEG XL con dati di ricostruzione: il JPEG
+    /// originale si riottiene identico bit per bit (~20% più piccolo).
+    JxlJpeg,
 }
 
 impl Codec {
@@ -24,12 +27,14 @@ impl Codec {
         match self {
             Codec::Raw => "raw",
             Codec::Zstd => "zstd",
+            Codec::JxlJpeg => "jxl",
         }
     }
     pub fn parse(s: &str) -> Result<Self> {
         Ok(match s {
             "raw" => Codec::Raw,
             "zstd" => Codec::Zstd,
+            "jxl" => Codec::JxlJpeg,
             other => bail!("codec sconosciuto: {other}"),
         })
     }
@@ -55,6 +60,43 @@ pub fn zstd_worth_trying(ext: &str) -> bool {
             | "pef" | "raf" | "cr2" | "crw" | "srw" | "3fr" | "iiq" | "erf" | "kdc"
             | "dcr" | "mrw" | "raw" | "rwl" | "x3f" | "bmp" | "psd"
     )
+}
+
+/// Riconosce il codec di un blob già scritto dai primi byte.
+fn detect_codec(path: &Path) -> Result<Codec> {
+    let mut head = [0u8; 12];
+    let n = File::open(path)?.read(&mut head)?;
+    let h = &head[..n];
+    Ok(if h.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]) {
+        Codec::Zstd
+    } else if h.starts_with(&[0, 0, 0, 0x0C, b'J', b'X', b'L', b' ']) || h.starts_with(&[0xFF, 0x0A]) {
+        Codec::JxlJpeg
+    } else {
+        Codec::Raw
+    })
+}
+
+fn is_jpeg(data: &[u8], ext: &str) -> bool {
+    matches!(ext, "jpg" | "jpeg" | "jpe" | "jfif") && data.starts_with(&[0xFF, 0xD8, 0xFF])
+}
+
+/// JPEG -> JPEG XL con dati di ricostruzione. `None` se non supportato
+/// (es. JPEG CMYK o aritmetici): in quel caso si tiene l'originale.
+fn jxl_from_jpeg(data: &[u8]) -> Option<Vec<u8>> {
+    let mut enc = jpegxl_rs::encoder_builder()
+        .use_container(true)
+        .uses_original_profile(true)
+        .build()
+        .ok()?;
+    enc.encode_jpeg(data).ok()
+}
+
+fn jpeg_from_jxl(data: &[u8]) -> Result<Vec<u8>> {
+    let dec = jpegxl_rs::decoder_builder().build().map_err(|e| anyhow::anyhow!("jxl: {e}"))?;
+    match dec.reconstruct(data).map_err(|e| anyhow::anyhow!("jxl: {e}"))? {
+        (_, jpegxl_rs::decode::Data::Jpeg(j)) => Ok(j),
+        _ => bail!("il file JPEG XL non contiene i dati di ricostruzione JPEG"),
+    }
 }
 
 /// Risparmio minimo (frazione) perché valga la pena tenere la versione compressa.
@@ -88,13 +130,23 @@ impl BlobStore {
         let dest = self.path_for(&hash);
         if dest.exists() {
             let stored_size = fs::metadata(&dest)?.len();
-            let codec = if stored_size == orig_size { Codec::Raw } else { Codec::Zstd };
+            let codec = detect_codec(&dest)?;
             return Ok(StoredBlob { hash, codec, orig_size, stored_size, new: false });
         }
 
         let mut codec = Codec::Raw;
         let mut compressed = None;
-        if zstd_worth_trying(ext) {
+        if is_jpeg(data, ext) {
+            if let Some(c) = jxl_from_jpeg(data) {
+                if (c.len() as f64) < (orig_size as f64) * (1.0 - MIN_SAVING) {
+                    // Verifica bit-exact prima di accettare.
+                    if jpeg_from_jxl(&c).map(|b| Self::hash_bytes(&b) == hash).unwrap_or(false) {
+                        codec = Codec::JxlJpeg;
+                        compressed = Some(c);
+                    }
+                }
+            }
+        } else if zstd_worth_trying(ext) {
             let c = zstd::bulk::compress(data, ZSTD_LEVEL)?;
             if (c.len() as f64) < (orig_size as f64) * (1.0 - MIN_SAVING) {
                 // Verifica bit-exact prima di accettare.
@@ -148,6 +200,7 @@ impl BlobStore {
         match codec {
             Codec::Raw => Ok(raw),
             Codec::Zstd => Ok(zstd::stream::decode_all(&raw[..])?),
+            Codec::JxlJpeg => jpeg_from_jxl(&raw),
         }
     }
 
@@ -190,6 +243,25 @@ mod tests {
         assert!(!b.new);
         assert_eq!(store.read(&a.hash, a.codec).unwrap(), data);
         assert!(store.verify(&a.hash, a.codec).unwrap());
+    }
+
+    #[test]
+    fn jpeg_to_jxl_is_bit_exact() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BlobStore::new(dir.path()).unwrap();
+        // JPEG di prova con contenuto realistico (gradienti + rumore).
+        let img = image::RgbImage::from_fn(640, 480, |x, y| {
+            let n = ((x * 7919 + y * 104729) % 97) as u8;
+            image::Rgb([(x / 3) as u8 ^ n, (y / 2) as u8, ((x + y) / 4) as u8])
+        });
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 90).encode_image(&img).unwrap();
+        let a = store.put_bytes(&jpeg, "jpg").unwrap();
+        assert_eq!(a.codec, Codec::JxlJpeg, "il JPEG dovrebbe essere ricompresso");
+        assert!(a.stored_size < a.orig_size);
+        assert_eq!(store.read(&a.hash, a.codec).unwrap(), jpeg);
+        // Rilevamento del codec su un blob già presente.
+        assert_eq!(store.put_bytes(&jpeg, "jpg").unwrap().codec, Codec::JxlJpeg);
     }
 
     #[test]

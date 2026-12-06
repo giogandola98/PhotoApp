@@ -6,7 +6,7 @@ use std::sync::atomic::AtomicBool;
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
-        eprintln!("uso: photoctl <libreria.photoapp> import <cartella> | apple [path] | stats | verify");
+        eprintln!("uso: photoctl <libreria.photoapp> import <cartella> | apple [path] | export <cartella> | stats | verify");
         std::process::exit(2);
     }
     let lib = Library::open(PathBuf::from(&args[1]))?;
@@ -27,6 +27,11 @@ fn main() -> anyhow::Result<()> {
             eprintln!();
             println!("album {}  live {}  modificate {}  originali mancanti {}", r.albums, r.live_photos, r.edited, r.missing_originals);
             for e in &r.progress.errors { eprintln!("  ! {e}"); }
+        }
+        "export" => {
+            let ids: Vec<i64> = { let db = lib.db(); let mut st = db.conn.prepare("SELECT id FROM assets")?; let v = st.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?; v };
+            let n = lib.export(&ids, &PathBuf::from(&args[3]))?;
+            println!("esportati {n}");
         }
         "verify" => {
             let bad = lib.verify_all()?;
