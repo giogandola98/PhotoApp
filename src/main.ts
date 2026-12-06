@@ -298,11 +298,22 @@ class App {
       [`${loadTheme() === t ? "✓ " : "   "}${THEME_LABELS[t]}`, () => { applyTheme(t); this.renderSidebarFooter(); }] as [string, () => void]));
   }
 
-  private importMenu(e: MouseEvent) {
-    this.menu(e, [
-      ["Cartella o disco…", () => this.importFolder()],
-      ["Libreria di Apple Foto…", () => this.importApple()],
-    ]);
+  private async importMenu(e: MouseEvent) {
+    const def = await api.appleLibraryPath();
+    const entries: ([string, () => void] | "-")[] = [["Cartella o disco…", () => this.importFolder()], "-"];
+    if (def) entries.push([`Apple Foto: ${def.split(/[\\/]/).pop()}`, () => this.importApple(def)]);
+    entries.push([def ? "Altra libreria di Apple Foto…" : "Libreria di Apple Foto…", () => this.importApple(undefined, true)]);
+    this.menu(e, entries);
+  }
+
+  /** Fa scegliere una libreria .photoslibrary ovunque (anche su un disco esterno). */
+  private async pickAppleLibrary(): Promise<string | null> {
+    const mac = navigator.userAgent.includes("Mac");
+    // Su macOS la libreria è un "pacchetto": si sceglie come un file.
+    const sel = mac
+      ? await open({ title: "Scegli la libreria di Apple Foto", filters: [{ name: "Libreria Foto", extensions: ["photoslibrary"] }] })
+      : await open({ directory: true, title: "Scegli la libreria di Apple Foto (.photoslibrary)" });
+    return typeof sel === "string" ? sel : null;
   }
 
   private albumPicker(e: MouseEvent, ids: number[]) {
@@ -385,13 +396,10 @@ class App {
     if (typeof dir === "string") await this.runImport(() => api.importFolder(dir));
   }
 
-  private async importApple(path?: string) {
-    let p = path ?? (await api.appleLibraryPath());
-    if (!p) {
-      const dir = await open({ directory: true, title: "Scegli la libreria Apple Foto (.photoslibrary)" });
-      if (typeof dir !== "string") return;
-      p = dir;
-    }
+  private async importApple(path?: string, choose = false) {
+    let p = path ?? (choose ? null : await api.appleLibraryPath());
+    if (!p) p = await this.pickAppleLibrary();
+    if (!p) return;
     const report = await this.runImport(() => api.importApple(p));
     if (report) {
       const r = report as Awaited<ReturnType<typeof api.importApple>>;
