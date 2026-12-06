@@ -2,6 +2,7 @@
 // editing di base (WebGL) e apertura in editor RAW esterni.
 import { api, media, h, fmtFull, fmtDuration, formatBytes, type AssetDetail, type Editor } from "./api";
 import { icon } from "./icons";
+import { dialog } from "./dialog";
 import { GlRenderer, DEFAULT_ADJ, SLIDERS, parseAdj, isIdentity, type Adjustments } from "./editor";
 
 export class Viewer {
@@ -204,7 +205,7 @@ export class Viewer {
     if (this.editors.length) {
       const ext = h("div", { class: "side-actions" });
       for (const ed of this.editors) {
-        ext.append(h("button", { class: "btn", onclick: () => api.openInEditor(a.id, ed.id).catch(alert) }, `Apri in ${ed.name}`));
+        ext.append(h("button", { class: "btn", onclick: () => api.openInEditor(a.id, ed.id).catch((e) => dialog.alert(`Impossibile aprire ${ed.name}`, String(e))) }, `Apri in ${ed.name}`));
       }
       panel.append(h("h4", {}, "Editor esterni"), ext);
     } else if (a.kind === "raw") {
@@ -226,10 +227,10 @@ export class Viewer {
   private async editLocation() {
     const a = this.cur!;
     const cur = a.lat != null ? `${a.lat}, ${a.lon}` : "";
-    const v = prompt("Coordinate (lat, lon) — lascia vuoto per rimuovere:", cur);
+    const v = await dialog.prompt("Posizione", cur, { message: "Coordinate «lat, lon» (es. 45.4642, 9.1900). Lascia vuoto per rimuoverla.", placeholder: "45.4642, 9.1900", ok: "Salva" });
     if (v === null) return;
     const m = v.trim().match(/^(-?\d+(?:\.\d+)?)\s*[,; ]\s*(-?\d+(?:\.\d+)?)$/);
-    if (v.trim() && !m) { alert("Formato non valido. Esempio: 45.4642, 9.1900"); return; }
+    if (v.trim() && !m) { await dialog.alert("Formato non valido", "Esempio: 45.4642, 9.1900"); return; }
     const lat = m ? parseFloat(m[1]) : null, lon = m ? parseFloat(m[2]) : null;
     await api.setLocation([a.id], lat, lon);
     a.lat = lat; a.lon = lon;

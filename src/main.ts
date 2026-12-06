@@ -3,6 +3,10 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { api, h, formatBytes, type Album, type FilterName, type GridItem, type LibraryInfo, type Progress } from "./api";
 import { Grid } from "./grid";
 import { icon, type IconName } from "./icons";
+import { dialog } from "./dialog";
+import { applyTheme, loadTheme, themePicker, THEME_LABELS, type Theme } from "./theme";
+
+applyTheme(loadTheme());
 import { Viewer } from "./viewer";
 import { PhotoMap } from "./map";
 
@@ -64,8 +68,8 @@ class App {
         this.info = await api.openLibrary(pathInput.value);
         await this.loadAlbums();
         this.go({ kind: "filter", filter: "all" });
-        if (apple && confirm("Vuoi importare adesso la libreria di Apple Foto?")) this.importApple(apple);
-      } catch (e) { alert(e); }
+        if (apple && await dialog.confirm("Importare la libreria di Apple Foto?", "È stata trovata nella cartella Immagini. Verrà solo letta, mai modificata.", "Importa")) this.importApple(apple);
+      } catch (e) { dialog.alert("Impossibile aprire la libreria", String(e)); }
     };
     this.sidebar.replaceChildren();
     this.toolbar.replaceChildren();
@@ -74,6 +78,7 @@ class App {
         h("img", { src: "/icon.svg", class: "welcome-icon" }),
         h("h1", {}, "Benvenuto in PhotoApp"),
         h("p", {}, "La libreria è una cartella che contiene catalogo e originali compressi senza perdita. Può stare anche su un disco esterno."),
+        h("div", { class: "field" }, "Aspetto", themePicker()),
         h("label", { class: "field" }, "Posizione della libreria", h("div", { class: "row" }, pathInput,
           h("button", { class: "btn", onclick: async () => {
             const dir = await open({ directory: true, title: "Scegli dove creare la libreria" });
@@ -200,7 +205,9 @@ class App {
     f.replaceChildren(
       h("div", {}, `${s.assets.toLocaleString("it-IT")} elementi · ${formatBytes(s.stored_bytes)}`),
       saved > 0 ? h("div", { class: "muted" }, `Risparmiati ${formatBytes(saved)} (${Math.round((100 * saved) / s.orig_bytes)}%)`) : "",
-      h("button", { class: "link", title: this.info.path, onclick: () => this.switchLibrary() }, "Cambia libreria…"),
+      h("div", { class: "row footer-links" },
+        h("button", { class: "link", title: this.info.path, onclick: () => this.switchLibrary() }, "Cambia libreria…"),
+        h("button", { class: "link", onclick: (e: MouseEvent) => { e.stopPropagation(); this.themeMenu(e); } }, `Aspetto: ${THEME_LABELS[loadTheme()]}`)),
     );
   }
 
@@ -211,7 +218,7 @@ class App {
       this.info = await api.openLibrary(dir);
       await this.loadAlbums();
       this.go({ kind: "filter", filter: "all" });
-    } catch (e) { alert(e); }
+    } catch (e) { dialog.alert("Impossibile aprire la libreria", String(e)); }
   }
 
   // ---------- Toolbar ----------
@@ -265,6 +272,11 @@ class App {
     m.style.top = `${Math.min(e.clientY, innerHeight - r.height - 8)}px`;
   }
 
+  private themeMenu(e: MouseEvent) {
+    this.menu(e, (["dark", "light", "system"] as Theme[]).map((t) =>
+      [`${loadTheme() === t ? "✓ " : "   "}${THEME_LABELS[t]}`, () => { applyTheme(t); this.renderSidebarFooter(); }] as [string, () => void]));
+  }
+
   private importMenu(e: MouseEvent) {
     this.menu(e, [
       ["Cartella o disco…", () => this.importFolder()],
@@ -305,9 +317,9 @@ class App {
 
   private albumMenu(e: MouseEvent, a: Album) {
     this.menu(e, [
-      ["Rinomina…", async () => { const n = prompt("Nuovo nome", a.name); if (n) { await api.renameAlbum(a.id, n); this.loadAlbums(); } }],
+      ["Rinomina…", async () => { const n = await dialog.prompt("Rinomina album", a.name, { ok: "Rinomina" }); if (n?.trim()) { await api.renameAlbum(a.id, n.trim()); this.loadAlbums(); } }],
       ["Elimina album", async () => {
-        if (!confirm(`Eliminare l'album «${a.name}»? Le foto restano nella libreria.`)) return;
+        if (!(await dialog.confirm(`Eliminare l'album «${a.name}»?`, "Le foto restano nella libreria: si elimina solo l'album.", "Elimina", true))) return;
         await api.deleteAlbum(a.id);
         if (this.view.kind === "album" && this.view.id === a.id) this.go({ kind: "filter", filter: "all" });
         this.loadAlbums();
@@ -316,7 +328,7 @@ class App {
   }
 
   private async newAlbum(): Promise<number | null> {
-    const name = prompt("Nome del nuovo album");
+    const name = (await dialog.prompt("Nuovo album", "", { placeholder: "Nome dell'album", ok: "Crea" }))?.trim();
     if (!name) return null;
     const id = await api.createAlbum(name);
     await this.loadAlbums();
@@ -327,7 +339,7 @@ class App {
     const dir = await open({ directory: true, title: "Esporta gli originali in…" });
     if (typeof dir !== "string") return;
     const n = await api.export(ids, dir);
-    alert(`${n} originali esportati, identici a quelli importati.`);
+    dialog.alert("Esportazione completata", `${n} originali esportati, identici bit per bit a quelli importati.`);
   }
 
   // ---------- Import ----------
@@ -357,12 +369,12 @@ class App {
     const report = await this.runImport(() => api.importApple(p));
     if (report) {
       const r = report as Awaited<ReturnType<typeof api.importApple>>;
-      let msg = `Import da Apple Foto completato.\n\nAlbum: ${r.albums}\nLive Photo: ${r.live_photos}\nFoto modificate: ${r.edited}`;
+      let msg = `Album: ${r.albums} · Live Photo: ${r.live_photos} · Foto modificate: ${r.edited}`;
       if (r.missing_originals) {
         msg += `\n\n${r.missing_originals} originali non sono sul disco (probabilmente in iCloud con "Ottimizza spazio"). ` +
           `In Foto → Impostazioni → iCloud scegli "Scarica originali su questo Mac" e ripeti l'import: verranno aggiunti solo i mancanti.`;
       }
-      alert(msg);
+      dialog.alert("Import da Apple Foto completato", msg);
     }
   }
 
@@ -389,7 +401,7 @@ class App {
     try {
       return await fn();
     } catch (e) {
-      alert(`Import non riuscito:\n${e}`);
+      dialog.alert("Import non riuscito", String(e));
       return null;
     } finally {
       un();
