@@ -59,37 +59,42 @@ class App {
 
   // ---------- Schermata iniziale ----------
 
-  private async welcome() {
+  /** Primo avvio, oppure `switching`: cambio di libreria da quella aperta. */
+  private async welcome(switching = false) {
     const def = await api.defaultLibraryPath();
-    const apple = await api.appleLibraryPath();
+    const apple = switching ? null : await api.appleLibraryPath();
     const pathInput = h("input", { class: "path-input", value: def, spellcheck: false });
-    const create = async () => {
+    const create = async (mustExist = false) => {
       try {
-        this.info = await api.openLibrary(pathInput.value);
+        this.info = await api.openLibrary(pathInput.value, !mustExist);
+        this.grid.clearSelection();
         await this.loadAlbums();
         this.go({ kind: "filter", filter: "all" });
         if (apple && await dialog.confirm("Importare la libreria di Apple Foto?", "È stata trovata nella cartella Immagini. Verrà solo letta, mai modificata.", "Importa")) this.importApple(apple);
       } catch (e) { dialog.alert("Impossibile aprire la libreria", String(e)); }
     };
-    this.sidebar.replaceChildren();
+    const back = this.view;
+    if (!switching) this.sidebar.replaceChildren();
     this.toolbar.replaceChildren();
     this.content.replaceChildren(
       h("div", { class: "welcome" },
         h("img", { src: "/icon.svg", class: "welcome-icon" }),
-        h("h1", {}, "Benvenuto in PhotoApp"),
+        h("h1", {}, switching ? "Cambia libreria" : "Benvenuto in PhotoApp"),
         h("p", {}, "La libreria è una cartella che contiene catalogo e originali compressi senza perdita. Può stare anche su un disco esterno."),
-        h("div", { class: "field" }, "Aspetto", themePicker()),
+        switching ? h("p", { class: "muted" }, `Libreria attuale: ${this.info?.path ?? ""}`) : null,
+        switching ? null : h("div", { class: "field" }, "Aspetto", themePicker()),
         h("label", { class: "field" }, "Posizione della libreria", h("div", { class: "row" }, pathInput,
           h("button", { class: "btn", onclick: async () => {
             const dir = await open({ directory: true, title: "Scegli dove creare la libreria" });
             if (typeof dir === "string") pathInput.value = `${dir}/PhotoApp.photoapp`;
           } }, "Scegli…"))),
         h("div", { class: "row" },
-          h("button", { class: "btn primary", onclick: create }, "Crea libreria"),
+          h("button", { class: "btn primary", onclick: () => create() }, "Crea libreria"),
           h("button", { class: "btn", onclick: async () => {
             const dir = await open({ directory: true, title: "Apri una libreria .photoapp" });
-            if (typeof dir === "string") { pathInput.value = dir; create(); }
-          } }, "Apri esistente…")),
+            if (typeof dir === "string") { pathInput.value = dir; create(true); }
+          } }, "Apri esistente…"),
+          switching ? h("button", { class: "btn", onclick: () => { this.renderSidebar(); this.go(back); } }, "Annulla") : null),
       ),
     );
   }
@@ -218,16 +223,10 @@ class App {
     );
   }
 
-  private async switchLibrary() {
-    const dir = await open({ directory: true, title: "Apri o crea una libreria .photoapp" });
-    if (typeof dir !== "string") return;
-    try {
-      this.info = await api.openLibrary(dir);
-      this.grid.clearSelection();
-      await this.loadAlbums();
-      this.go({ kind: "filter", filter: "all" });
-    } catch (e) { dialog.alert("Impossibile aprire la libreria", String(e)); }
+  private switchLibrary() {
+    this.welcome(true);
   }
+
 
   // ---------- Toolbar ----------
 

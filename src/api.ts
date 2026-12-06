@@ -38,7 +38,8 @@ export const api = {
   libraryInfo: () => invoke<LibraryInfo | null>("library_info").then(withLib),
   defaultLibraryPath: () => invoke<string>("default_library_path"),
   appleLibraryPath: () => invoke<string | null>("apple_library_path"),
-  openLibrary: (path: string) => invoke<LibraryInfo>("open_library", { path }).then(withLib),
+  /** `create=false`: errore se il percorso non è già una libreria. */
+  openLibrary: (path: string, create = true) => invoke<LibraryInfo>("open_library", { path, create }).then(withLib),
   grid: (filter: FilterName, album?: number) => invoke<GridItem[]>("grid", { filter, album: album ?? null }),
   mapPoints: () => invoke<MapPoint[]>("map_points"),
   asset: (id: number) => invoke<AssetDetail>("asset", { id }),

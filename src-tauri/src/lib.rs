@@ -87,10 +87,19 @@ fn apple_library_path() -> Option<String> {
 
 /// Apre (o crea) una libreria. Può stare ovunque, anche su un disco esterno.
 #[tauri::command]
-async fn open_library(app: AppHandle, state: State<'_, AppState>, path: String) -> R<LibraryInfo> {
-    let mut p = PathBuf::from(&path);
-    if p.extension().is_none() && !p.join("library.db").exists() {
-        p.set_extension("photoapp");
+async fn open_library(app: AppHandle, state: State<'_, AppState>, path: String, create: Option<bool>) -> R<LibraryInfo> {
+    let mut p = PathBuf::from(path.trim());
+    if !p.join("library.db").exists() {
+        if !create.unwrap_or(true) {
+            return Err(format!("«{}» non è una libreria PhotoApp. Per crearne una nuova usa «Crea libreria».", p.display()));
+        }
+        // Una cartella già piena (non vuota) non diventa una libreria: la si crea dentro.
+        let non_empty = p.is_dir() && std::fs::read_dir(&p).map(|mut d| d.next().is_some()).unwrap_or(false);
+        if non_empty && p.extension().map_or(true, |e| e != "photoapp") {
+            p = p.join("PhotoApp.photoapp");
+        } else if p.extension().is_none() {
+            p.set_extension("photoapp");
+        }
     }
     let lib = Library::open(&p).map_err(e)?;
     let stats = lib.db().stats().map_err(e)?;
