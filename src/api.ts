@@ -23,7 +23,7 @@ export interface AssetDetail {
   lat: number | null; lon: number | null; make: string | null; model: string | null; lens: string | null;
   duration_ms: number | null; favorite: boolean; codec: string; orig_size: number; stored_size: number;
   live_video_id: number | null; edited_hash: string | null; edited_ext: string | null;
-  orientation: number | null; adjustments: string | null; albums: number[];
+  orientation: number | null; adjustments: string | null;
 }
 export interface Progress {
   phase: string; total: number; done: number; imported: number; duplicates: number; failed: number;
@@ -35,6 +35,7 @@ export interface Editor { id: string; name: string; path: string }
 export type FilterName = "all" | "favorites" | "videos" | "raw" | "hidden" | "trash";
 
 export const api = {
+  gridIds: (ids: number[]) => invoke<GridItem[]>("grid_ids", { ids }),
   libraryInfo: () => invoke<LibraryInfo | null>("library_info").then(withLib),
   defaultLibraryPath: () => invoke<string>("default_library_path"),
   appleLibraryPath: () => invoke<string | null>("apple_library_path"),
@@ -87,6 +88,9 @@ export const media = {
     libToken = x.toString(36);
   },
 };
+
+/** Numero intero con separatori delle migliaia. */
+export const fmtInt = (n: number) => n.toLocaleString("it-IT");
 
 export function formatBytes(n: number): string {
   const u = ["B", "KB", "MB", "GB", "TB"];

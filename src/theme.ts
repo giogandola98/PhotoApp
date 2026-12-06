@@ -24,6 +24,8 @@ media.addEventListener("change", () => {
   if (loadTheme() === "system") applyTheme("system");
 });
 
+export const THEMES: readonly Theme[] = ["dark", "light", "system"];
+
 export const THEME_LABELS: Record<Theme, string> = { dark: "Scuro", light: "Chiaro", system: "Automatico" };
 
 /** Tre riquadri per scegliere il tema (usati nella schermata di benvenuto). */
@@ -32,7 +34,7 @@ export function themePicker(): HTMLElement {
   const render = () => {
     const cur = loadTheme();
     wrap.replaceChildren(
-      ...(["dark", "light", "system"] as Theme[]).map((t) =>
+      ...THEMES.map((t) =>
         h("button", { class: `theme-opt${cur === t ? " on" : ""}`, onclick: () => { applyTheme(t); render(); } },
           h("span", { class: `theme-swatch ${t}` }, h("i")), THEME_LABELS[t])),
     );

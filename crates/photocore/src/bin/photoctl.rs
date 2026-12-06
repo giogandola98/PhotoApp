@@ -1,14 +1,18 @@
-//! CLI di servizio: `photoctl <libreria> import <cartella> | apple [libreria.photoslibrary] | stats | verify`
+//! CLI di servizio: `photoctl <libreria> import <cartella> | apple [libreria.photoslibrary] | export <cartella> | stats | verify`
 use photocore::{applephotos, import, Library};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
-    if args.len() < 3 {
+    let usage = || -> ! {
         eprintln!("uso: photoctl <libreria.photoapp> import <cartella> | apple [path] | export <cartella> | stats | verify");
-        std::process::exit(2);
+        std::process::exit(2)
+    };
+    if args.len() < 3 {
+        usage();
     }
+    let arg3 = || args.get(3).map(PathBuf::from).unwrap_or_else(|| usage());
     let lib = Library::open(PathBuf::from(&args[1]))?;
     let cancel = AtomicBool::new(false);
     let t = std::time::Instant::now();
@@ -17,20 +21,20 @@ fn main() -> anyhow::Result<()> {
     };
     match args[2].as_str() {
         "import" => {
-            let p = import::import_folder(&lib, &PathBuf::from(&args[3]), &cancel, &mut show)?;
+            let p = import::import_folder(&lib, &arg3(), &cancel, &mut show)?;
             eprintln!();
             for e in &p.errors { eprintln!("  ! {e}"); }
         }
         "apple" => {
-            let src = args.get(3).map(PathBuf::from).or_else(applephotos::default_library).expect("libreria Apple Foto non trovata");
+            let src = args.get(3).map(PathBuf::from).or_else(applephotos::default_library).ok_or_else(|| anyhow::anyhow!("libreria Apple Foto non trovata"))?;
             let r = applephotos::import_apple_photos(&lib, &src, &cancel, &mut show)?;
             eprintln!();
             println!("album {}  live {}  modificate {}  originali mancanti {}", r.albums, r.live_photos, r.edited, r.missing_originals);
             for e in &r.progress.errors { eprintln!("  ! {e}"); }
         }
         "export" => {
-            let ids: Vec<i64> = { let db = lib.db(); let mut st = db.conn.prepare("SELECT id FROM assets")?; let v = st.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?; v };
-            let n = lib.export(&ids, &PathBuf::from(&args[3]))?;
+            let ids = lib.reader().all_asset_ids()?;
+            let n = lib.export(&ids, &arg3())?;
             println!("esportati {n}");
         }
         "verify" => {
@@ -38,7 +42,8 @@ fn main() -> anyhow::Result<()> {
             println!("blob corrotti: {}", bad.len());
             for b in bad { println!("  {b}"); }
         }
-        _ => {}
+        "stats" => {}
+        _ => usage(),
     }
     let s = lib.db().stats()?;
     println!(

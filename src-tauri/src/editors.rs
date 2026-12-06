@@ -59,10 +59,17 @@ fn working_copy(lib: &Library, id: i64) -> anyhow::Result<PathBuf> {
     if !dest.exists() {
         // Copia atomica e verificata: un'interruzione non lascia un file troncato.
         let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
-        let h = lib.store.copy_to(&a.hash, Codec::parse(&a.codec)?, &mut std::io::BufWriter::new(tmp.as_file_mut()))?;
+        let h = {
+            let mut w = std::io::BufWriter::new(tmp.as_file_mut());
+            let h = lib.store.copy_to(&a.hash, Codec::parse(&a.codec)?, &mut w)?;
+            // Lo svuotamento del buffer può fallire (es. disco pieno): va controllato.
+            std::io::Write::flush(&mut w)?;
+            h
+        };
         if h != a.hash {
             anyhow::bail!("copia di lavoro non corrispondente all'originale");
         }
+        tmp.as_file().sync_all()?;
         tmp.persist(&dest)?;
     }
     Ok(dest)

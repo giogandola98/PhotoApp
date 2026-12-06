@@ -51,42 +51,67 @@ fn luma(p: [f32; 3]) -> f32 {
     0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2]
 }
 
+/// Parametri ricavati dalle regolazioni, calcolati una volta per immagine.
+struct Params {
+    wb_gain: [f32; 3],
+    shadows: f32,
+    highlights: f32,
+    whites: f32,
+    blacks: f32,
+    contrast_k: f32,
+    k1: f32,
+    vib: f32,
+    vig: f32,
+}
+
+impl Params {
+    fn new(a: &Adjustments) -> Self {
+        let (temp, tint) = (a.temp / 100.0, a.tint / 100.0);
+        let gain = a.exposure.exp2();
+        let contrast = a.contrast / 100.0;
+        Params {
+            wb_gain: [(1.0 + temp * 0.25) * gain, (1.0 - tint * 0.2) * gain, (1.0 - temp * 0.25) * gain],
+            shadows: a.shadows / 100.0,
+            highlights: a.highlights / 100.0,
+            whites: a.whites / 100.0,
+            blacks: a.blacks / 100.0,
+            contrast_k: 1.0 + contrast * if contrast > 0.0 { 0.6 } else { 0.5 },
+            k1: 1.0 + a.saturation / 100.0,
+            vib: a.vibrance / 100.0,
+            vig: a.vignette / 100.0,
+        }
+    }
+}
+
 /// Colore di un pixel; `u, v` in [0,1] servono per la vignettatura.
-fn pixel(rgb: [u8; 3], u: f32, v: f32, a: &Adjustments, lut: &[f32; 256]) -> [u8; 3] {
-    let (temp, tint) = (a.temp / 100.0, a.tint / 100.0);
-    let wb = [1.0 + temp * 0.25, 1.0 - tint * 0.2, 1.0 - temp * 0.25];
-    let gain = a.exposure.exp2();
+fn pixel(rgb: [u8; 3], u: f32, v: f32, k: &Params, lut: &[f32; 256]) -> [u8; 3] {
     let mut p = [0f32; 3];
     for i in 0..3 {
-        p[i] = to_srgb(lut[rgb[i] as usize] * wb[i] * gain);
+        p[i] = to_srgb(lut[rgb[i] as usize] * k.wb_gain[i]);
     }
     let l = luma(p);
     let sh = 1.0 - smoothstep(0.0, 0.5, l);
     let hi = smoothstep(0.5, 1.0, l);
     let bl = 1.0 - smoothstep(0.0, 0.2, l);
     let wh = smoothstep(0.75, 1.0, l);
-    let (shadows, highlights, whites, blacks) = (a.shadows / 100.0, a.highlights / 100.0, a.whites / 100.0, a.blacks / 100.0);
-    let contrast = a.contrast / 100.0;
     for c in p.iter_mut() {
-        *c *= 1.0 + sh * shadows * 0.8;
-        *c += if highlights < 0.0 { *c * hi * highlights * 0.5 } else { (1.0 - *c) * hi * highlights * 0.4 };
-        *c += if whites > 0.0 { (1.0 - *c) * wh * whites * 0.6 } else { *c * wh * whites * 0.4 };
-        *c += bl * blacks * 0.08;
-        *c = (*c - 0.5) * (1.0 + contrast * if contrast > 0.0 { 0.6 } else { 0.5 }) + 0.5;
+        *c *= 1.0 + sh * k.shadows * 0.8;
+        *c += if k.highlights < 0.0 { *c * hi * k.highlights * 0.5 } else { (1.0 - *c) * hi * k.highlights * 0.4 };
+        *c += if k.whites > 0.0 { (1.0 - *c) * wh * k.whites * 0.6 } else { *c * wh * k.whites * 0.4 };
+        *c += bl * k.blacks * 0.08;
+        *c = (*c - 0.5) * k.contrast_k + 0.5;
     }
     let g = luma(p);
     let s = p.iter().cloned().fold(f32::MIN, f32::max) - p.iter().cloned().fold(f32::MAX, f32::min);
-    let (sat, vib, vig) = (a.saturation / 100.0, a.vibrance / 100.0, a.vignette / 100.0);
-    let k1 = 1.0 + sat;
-    let k2 = 1.0 + vib * (1.0 - s);
+    let k2 = 1.0 + k.vib * (1.0 - s);
     let (du, dv) = (u - 0.5, v - 0.5);
     let vv = smoothstep(0.8, 0.2, (du * du + dv * dv).sqrt() * 1.2);
     let mut out = [0u8; 3];
     for i in 0..3 {
-        let mut c = g + (p[i] - g) * k1;
+        let mut c = g + (p[i] - g) * k.k1;
         c = g + (c - g) * k2;
-        c *= 1.0 + (vv - 1.0) * (-vig).max(0.0);
-        c += (1.0 - c) * (1.0 - vv) * vig.max(0.0) * 0.6;
+        c *= 1.0 + (vv - 1.0) * (-k.vig).max(0.0);
+        c += (1.0 - c) * (1.0 - vv) * k.vig.max(0.0) * 0.6;
         out[i] = (c.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
     }
     out
@@ -103,6 +128,7 @@ pub fn apply(img: &DynamicImage, a: &Adjustments) -> RgbImage {
     for (i, v) in lut.iter_mut().enumerate() {
         *v = to_lin(i as f32 / 255.0);
     }
+    let params = Params::new(a);
     let mut out = RgbImage::new(ow, oh);
     out.par_chunks_mut(ow as usize * 3).enumerate().for_each(|(y, row)| {
         for x in 0..ow as usize {
@@ -121,7 +147,7 @@ pub fn apply(img: &DynamicImage, a: &Adjustments) -> RgbImage {
             let sx = ((su * w as f32) as u32).min(w - 1);
             let sy = ((sv * h as f32) as u32).min(h - 1);
             let px = src.get_pixel(sx, sy).0;
-            let o = pixel(px, su, sv, a, &lut);
+            let o = pixel(px, su, sv, &params, &lut);
             row[x * 3..x * 3 + 3].copy_from_slice(&o);
         }
     });

@@ -197,12 +197,12 @@ export class Viewer {
       const val = h("span", { class: "val" }, String(this.adj[s.key]));
       const input = h("input", { type: "range", min: String(s.min), max: String(s.max), step: String(s.step), value: String(this.adj[s.key]) });
       input.addEventListener("input", () => {
-        (this.adj[s.key] as number) = parseFloat(input.value);
+        this.adj[s.key] = parseFloat(input.value);
         val.textContent = input.value;
         this.redraw();
       });
       input.addEventListener("dblclick", () => {
-        (this.adj[s.key] as number) = DEFAULT_ADJ[s.key] as number;
+        this.adj[s.key] = DEFAULT_ADJ[s.key];
         input.value = String(DEFAULT_ADJ[s.key]);
         val.textContent = input.value;
         this.gl?.render(this.adj);

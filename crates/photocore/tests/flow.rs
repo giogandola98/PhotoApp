@@ -25,6 +25,9 @@ fn import_edit_export() {
     lib.db().add_to_album(al, &[id]).unwrap();
     assert_eq!(lib.db().stats().unwrap().assets, 1);
 
+    // Vista per id (gruppo sulla mappa).
+    assert_eq!(lib.reader().grid_ids(&[id, 9999]).unwrap().len(), 1);
+
     let base = lib.thumbnail(id).unwrap();
     lib.db().set_adjustments(id, Some(r#"{"exposure":1,"rot":90}"#)).unwrap();
     let edited = lib.thumbnail(id).unwrap();

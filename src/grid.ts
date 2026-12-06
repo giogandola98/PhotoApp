@@ -7,7 +7,9 @@ interface Row { y: number; h: number; header?: string; start: number; end: numbe
 
 const HEADER_H = 52;
 const GAP = 2;
-const OVERSCAN = 600;
+const OVERSCAN = 600;          // px renderizzati oltre l'area visibile
+export const MIN_THUMB = 70;
+export const MAX_THUMB = 480;
 
 function monthKey(ts: number): number {
   const d = new Date(ts * 1000);
@@ -26,6 +28,8 @@ export class Grid {
   private raf = 0;
   private lastClicked = -1;
   private months = new Int32Array(0);
+  private indexById = new Map<number, number>();
+  private idList: number[] = [];
   private lastWidth = -1;
   private zoomRaf = 0;
   private zoomFactor = 1;
@@ -34,6 +38,8 @@ export class Grid {
   onOpen: (index: number) => void = () => {};
   onSelect: () => void = () => {};
   onContext: (ev: MouseEvent, index: number) => void = () => {};
+  /** Clic sul cuore di una miniatura. */
+  onFavorite: (id: number, value: boolean) => void = () => {};
 
   constructor() {
     this.inner = h("div", { class: "grid-inner" });
@@ -63,8 +69,7 @@ export class Grid {
   }
 
   get length() { return this.items.length; }
-  item(i: number) { return this.items[i]; }
-  ids() { return this.items.map((x) => x[0]); }
+  ids() { return this.idList; }
   selectedIds() { return [...this.selection]; }
 
   setItems(items: GridItem[], opts: { headers?: boolean; keepScroll?: boolean; scrollToEnd?: boolean } = {}) {
@@ -75,6 +80,8 @@ export class Grid {
     this.months = new Int32Array(items.length);
     for (let i = 0; i < items.length; i++) this.months[i] = monthKey(items[i][1]);
     const ids = new Map(items.map((x, i) => [x[0], i]));
+    this.indexById = ids;
+    this.idList = items.map((x) => x[0]);
     for (const id of [...this.selection]) if (!ids.has(id)) this.selection.delete(id);
     // Indice dell'ultimo elemento cliccato nella nuova lista (o nessuno).
     this.lastClicked = opts.keepScroll && lastId !== undefined ? ids.get(lastId) ?? -1 : -1;
@@ -89,7 +96,7 @@ export class Grid {
 
   setSize(px: number) {
     const anchor = this.firstVisibleIndex();
-    this.targetSize = Math.max(70, Math.min(480, px));
+    this.targetSize = Math.max(MIN_THUMB, Math.min(MAX_THUMB, px));
     this.layout();
     this.scrollToIndex(anchor, false);
     this.render();
@@ -210,15 +217,31 @@ export class Grid {
       if (!this.selection.has(id)) { this.selection.clear(); this.selection.add(id); this.render(); this.onSelect(); }
       e.dataTransfer?.setData("text/plain", `${this.selection.size} foto`);
     });
-    if (kind === "video") cell.append(h("span", { class: "badge br" }, icon("play", 15)));
+    if (kind === "video") cell.append(h("span", { class: "badge bl" }, icon("play", 15)));
     if (kind === "raw") cell.append(h("span", { class: "badge tr" }, "RAW"));
     if (live) cell.append(h("span", { class: "badge tl" }, icon("live", 15)));
-    if (fav) cell.append(h("span", { class: "badge bl heart" }, icon("heartFill", 15)));
-    cell.addEventListener("click", (e) => this.click(e, this.items.findIndex((x) => x[0] === id)));
-    cell.addEventListener("dblclick", () => this.onOpen(this.items.findIndex((x) => x[0] === id)));
+    // Cuore in basso a destra: pieno se preferito, altrimenti visibile al passaggio del mouse.
+    let isFav = fav;
+    const heart = h("button", { class: `fav-btn${isFav ? " on" : ""}`, title: isFav ? "Togli dai preferiti" : "Aggiungi ai preferiti" }, icon(isFav ? "heartFill" : "heart", 17));
+    heart.addEventListener("mousedown", (e) => e.stopPropagation());
+    heart.addEventListener("dblclick", (e) => e.stopPropagation());
+    heart.addEventListener("click", (e) => {
+      e.stopPropagation();
+      isFav = !isFav;
+      heart.classList.toggle("on", isFav);
+      heart.title = isFav ? "Togli dai preferiti" : "Aggiungi ai preferiti";
+      heart.replaceChildren(icon(isFav ? "heartFill" : "heart", 17));
+      this.onFavorite(id, isFav);
+    });
+    cell.append(heart);
+    // L'indice si cerca al momento: le celle sopravvivono ai cambi di lista.
+    const at = () => this.indexById.get(id) ?? -1;
+    cell.addEventListener("click", (e) => { const i = at(); if (i >= 0) this.click(e, i); });
+    cell.addEventListener("dblclick", () => { const i = at(); if (i >= 0) this.onOpen(i); });
     cell.addEventListener("contextmenu", (e) => {
       e.preventDefault();
-      const i = this.items.findIndex((x) => x[0] === id);
+      const i = at();
+      if (i < 0) return;
       if (!this.selection.has(id)) { this.selection.clear(); this.selection.add(id); this.render(); this.onSelect(); }
       this.onContext(e, i);
     });

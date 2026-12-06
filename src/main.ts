@@ -1,14 +1,19 @@
 import { open } from "@tauri-apps/plugin-dialog";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { api, h, formatBytes, type Album, type FilterName, type GridItem, type LibraryInfo, type Progress } from "./api";
-import { Grid } from "./grid";
+import { api, h, formatBytes, fmtInt, type Album, type FilterName, type GridItem, type LibraryInfo, type Progress } from "./api";
+import { Grid, MIN_THUMB, MAX_THUMB } from "./grid";
 import { icon, type IconName } from "./icons";
 import { dialog } from "./dialog";
-import { applyTheme, loadTheme, themePicker, THEME_LABELS, type Theme } from "./theme";
+import { applyTheme, loadTheme, themePicker, THEMES, THEME_LABELS } from "./theme";
+import { Viewer } from "./viewer";
+// La mappa (MapLibre, ~1 MB) si carica solo quando serve.
+import type { PhotoMap } from "./map";
 
 applyTheme(loadTheme());
-import { Viewer } from "./viewer";
-import { PhotoMap } from "./map";
+
+type MenuEntry = [string, () => void] | "-";
+/** Ogni quanto aggiornare la griglia durante un import (ms). */
+const IMPORT_REFRESH_MS = 4000;
 
 type View =
   | { kind: "filter"; filter: FilterName }
@@ -33,7 +38,7 @@ class App {
   private toolbar = h("header", { class: "toolbar", "data-tauri-drag-region": "" });
   private content = h("main", { class: "content" });
   private grid = new Grid();
-  private map = new PhotoMap();
+  private mapP?: Promise<PhotoMap>;
   private viewer = new Viewer();
   private view: View = { kind: "filter", filter: "all" };
   private albums: Album[] = [];
@@ -44,10 +49,11 @@ class App {
     this.root.append(h("div", { class: "shell" }, this.sidebar, h("div", { class: "main" }, this.toolbar, this.content)), this.viewer.el);
     this.grid.onOpen = (i) => this.viewer.open(this.grid.ids(), i);
     this.grid.onSelect = () => this.renderToolbar();
-    this.grid.onContext = (e) => this.contextMenu(e);
-    this.viewer.onClose = (changed) => { if (changed) this.refresh(true); this.grid.el.focus(); };
-    this.viewer.onShowOnMap = async (lat, lon) => { await this.go({ kind: "map" }); this.map.flyTo(lat, lon); };
-    this.map.onOpenIds = (ids, title) => this.go({ kind: "ids", ids, title });
+    this.grid.onContext = (e, i) => this.contextMenu(e, i);
+    this.grid.onFavorite = (id, v) => this.act(() => api.setFavorite([id], v));
+    this.viewer.onClose = (changed) => { if (changed) this.act(async () => {}); this.grid.el.focus(); };
+    this.viewer.onShowOnMap = async (lat, lon) => { await this.go({ kind: "map" }); (await this.getMap()).flyTo(lat, lon); };
+    this.buildToolbar();
     document.addEventListener("click", () => document.querySelector(".menu")?.remove());
     this.setupDragDrop();
 
@@ -101,9 +107,17 @@ class App {
 
   // ---------- Navigazione ----------
 
+  private getMap(): Promise<PhotoMap> {
+    this.mapP ??= import("./map").then(({ PhotoMap }) => {
+      const m = new PhotoMap();
+      m.onOpenIds = (ids, title) => this.go({ kind: "ids", ids, title });
+      return m;
+    });
+    return this.mapP;
+  }
+
   private async loadAlbums() {
-    this.albums = await api.albums();
-    this.info = await api.libraryInfo();
+    [this.albums, this.info] = await Promise.all([api.albums(), api.libraryInfo()]);
     this.renderSidebar();
   }
 
@@ -116,9 +130,11 @@ class App {
     this.view = v;
     this.renderSidebar();
     if (v.kind === "map") {
-      this.content.replaceChildren(this.map.el);
       this.renderToolbar();
-      await this.map.show();
+      const map = await this.getMap();
+      if (this.view !== v) return;
+      this.content.replaceChildren(map.el);
+      await map.show();
       return;
     }
     this.content.replaceChildren(this.grid.el);
@@ -129,16 +145,14 @@ class App {
   private refreshSeq = 0;
   private async refresh(keepScroll: boolean) {
     const view = this.view;
-    if (view.kind === "map") { await this.map.show(); return; }
+    if (view.kind === "map") { await (await this.getMap()).show(); return; }
     // Solo la risposta più recente conta: click rapidi o aggiornamenti durante
     // l'import non devono mostrare la vista sbagliata.
     const seq = ++this.refreshSeq;
     let items: GridItem[];
     if (view.kind === "album") items = await api.grid("all", view.id);
-    else if (view.kind === "ids") {
-      const set = new Set(view.ids);
-      items = (await api.grid("all")).filter((x) => set.has(x[0]));
-    } else items = await api.grid(view.filter);
+    else if (view.kind === "ids") items = await api.gridIds(view.ids);
+    else items = await api.grid(view.filter);
     if (seq !== this.refreshSeq || view !== this.view) return;
     // Come in Apple Foto: dal più vecchio al più recente, si parte dal fondo.
     const chronological = view.kind !== "album" && !(view.kind === "filter" && view.filter === "trash");
@@ -146,7 +160,6 @@ class App {
     this.grid.setItems(items, { headers: view.kind !== "album", keepScroll, scrollToEnd: chronological && !keepScroll });
     this.content.replaceChildren(this.grid.el, ...(items.length ? [] : [this.emptyState()]));
     this.renderToolbar();
-    api.libraryInfo().then((i) => { this.info = i; this.renderSidebarFooter(); });
   }
 
   private emptyState() {
@@ -197,7 +210,7 @@ class App {
         item.addEventListener("drop", async (e) => {
           e.preventDefault(); item.classList.remove("drop");
           const sel = this.grid.selectedIds();
-          if (sel.length) { await api.addToAlbum(a.id, sel); this.loadAlbums(); }
+          if (sel.length) await this.act(() => api.addToAlbum(a.id, sel), true);
         });
         albums.append(item);
         addLevel(a.id, depth + 1);
@@ -215,7 +228,7 @@ class App {
     const s = this.info.stats;
     const saved = s.orig_bytes - s.stored_bytes;
     f.replaceChildren(
-      h("div", {}, `${s.assets.toLocaleString("it-IT")} elementi · ${formatBytes(s.stored_bytes)}`),
+      h("div", {}, `${fmtInt(s.assets)} elementi · ${formatBytes(s.stored_bytes)}`),
       saved > 0 ? h("div", { class: "muted" }, `Risparmiati ${formatBytes(saved)} (${Math.round((100 * saved) / s.orig_bytes)}%)`) : "",
       h("div", { class: "row footer-links" },
         h("button", { class: "link", title: this.info.path, onclick: () => this.switchLibrary() }, "Cambia libreria…"),
@@ -235,51 +248,73 @@ class App {
     if (v.kind === "map") return "Mappa";
     if (v.kind === "ids") return v.title;
     if (v.kind === "album") return this.albums.find((a) => a.id === v.id)?.name ?? "Album";
-    return [...FILTERS, ...OTHER].find((f) => f.filter === v.filter)!.label;
+    return [...FILTERS, ...OTHER].find((f) => f.filter === v.filter)?.label ?? "Foto";
   }
 
-  private zoomInput = (() => {
-    const z = h("input", { type: "range", min: "70", max: "480", class: "zoom", title: "Dimensione miniature" });
-    z.addEventListener("input", () => this.grid.setSize(parseFloat(z.value)));
-    return z;
-  })();
-
-  /** Esegue un'azione sulla libreria, segnala gli errori e aggiorna la vista. */
-  private async act(fn: () => Promise<unknown>) {
+  /**
+   * Esegue un'azione sulla libreria: segnala gli errori, aggiorna la vista e
+   * (se `albums`) la barra laterale. Le statistiche si rileggono comunque.
+   */
+  private async act(fn: () => Promise<unknown>, albums = false) {
     try { await fn(); } catch (e) { dialog.alert("Operazione non riuscita", String(e)); }
+    if (albums) await this.loadAlbums();
+    else api.libraryInfo().then((i) => { this.info = i; this.renderSidebarFooter(); }).catch(() => {});
     await this.refresh(true);
   }
 
+  private sel() { return this.grid.selectedIds(); }
+  private favorite(v: boolean) { const s = this.sel(); return this.act(() => api.setFavorite(s, v)); }
+  private hide(v: boolean) { const s = this.sel(); return this.act(() => api.setHidden(s, v)); }
+  private trashSel(restore: boolean) { const s = this.sel(); return this.act(() => api.trash(s, restore)); }
+  private get inTrash() { return this.view.kind === "filter" && this.view.filter === "trash"; }
+
+  // Elementi della barra creati una volta sola: cambiare selezione aggiorna
+  // solo testi e pulsanti, senza ricostruire tutto (e senza interrompere il
+  // trascinamento del cursore dello zoom).
+  private tbTitle = h("h2", { "data-tauri-drag-region": "" });
+  private tbCount = h("span", { class: "muted" });
+  private tbActions = h("div", { class: "tb-actions" });
+  private tbKey = "";
+  private zoomInput = h("input", { type: "range", min: String(MIN_THUMB), max: String(MAX_THUMB), class: "zoom", title: "Dimensione miniature" });
+
+  private buildToolbar() {
+    this.zoomInput.addEventListener("input", () => this.grid.setSize(parseFloat(this.zoomInput.value)));
+    this.toolbar.replaceChildren(
+      h("div", { class: "tb-title", "data-tauri-drag-region": "" }, this.tbTitle, this.tbCount),
+      this.zoomInput,
+      this.tbActions,
+    );
+  }
+
   private renderToolbar() {
-    const sel = this.grid.selectedIds();
-    const count = this.view.kind === "map" ? "" : sel.length ? `${sel.length} selezionati` : `${this.grid.length.toLocaleString("it-IT")} elementi`;
-    // Il cursore è sempre lo stesso elemento: rifare la barra non interrompe un trascinamento.
-    const zoom = this.zoomInput;
-    if (document.activeElement !== zoom) zoom.value = String(this.grid.targetSize);
-    const actions = h("div", { class: "tb-actions" });
-    if (sel.length && this.view.kind !== "map") {
-      const inTrash = this.view.kind === "filter" && this.view.filter === "trash";
-      actions.append(
-        h("button", { class: "btn", onclick: (e: MouseEvent) => { e.stopPropagation(); this.albumPicker(e, sel); } }, "Aggiungi ad album"),
-        h("button", { class: "icon-btn", title: "Aggiungi ai preferiti", onclick: () => this.act(() => api.setFavorite(sel, true)) }, icon("heart")),
-        inTrash
-          ? h("button", { class: "btn", onclick: () => this.act(() => api.trash(sel, true)) }, "Ripristina")
-          : h("button", { class: "icon-btn", title: "Elimina", onclick: () => this.act(() => api.trash(sel)) }, icon("trash")),
+    if (!this.toolbar.contains(this.tbTitle)) this.buildToolbar();
+    const n = this.grid.selectedIds().length;
+    const isMap = this.view.kind === "map";
+    this.tbTitle.textContent = this.viewTitle();
+    this.tbCount.textContent = isMap ? "" : n ? `${fmtInt(n)} selezionati` : `${fmtInt(this.grid.length)} elementi`;
+    this.zoomInput.hidden = isMap;
+    if (document.activeElement !== this.zoomInput) this.zoomInput.value = String(this.grid.targetSize);
+    const key = `${isMap}|${n > 0}|${this.inTrash}|${this.importing}`;
+    if (key === this.tbKey) return;
+    this.tbKey = key;
+    this.tbActions.replaceChildren();
+    if (n && !isMap) {
+      this.tbActions.append(
+        h("button", { class: "btn", onclick: (e: MouseEvent) => { e.stopPropagation(); this.albumPicker(e, this.sel()); } }, "Aggiungi ad album"),
+        h("button", { class: "icon-btn", title: "Aggiungi ai preferiti", onclick: () => this.favorite(true) }, icon("heart")),
+        this.inTrash
+          ? h("button", { class: "btn", onclick: () => this.trashSel(true) }, "Ripristina")
+          : h("button", { class: "icon-btn", title: "Elimina", onclick: () => this.trashSel(false) }, icon("trash")),
       );
     }
-    actions.append(
+    this.tbActions.append(
       h("button", { class: "btn primary", disabled: this.importing, onclick: (e: MouseEvent) => { e.stopPropagation(); this.importMenu(e); } }, icon("import", 16), this.importing ? "Importazione…" : "Importa"),
-    );
-    this.toolbar.replaceChildren(
-      h("div", { class: "tb-title", "data-tauri-drag-region": "" }, h("h2", { "data-tauri-drag-region": "" }, this.viewTitle()), h("span", { class: "muted" }, count)),
-      this.view.kind === "map" ? "" : zoom,
-      actions,
     );
   }
 
   // ---------- Menu ----------
 
-  private menu(e: MouseEvent, entries: ([string, () => void] | "-")[]) {
+  private menu(e: MouseEvent, entries: MenuEntry[]) {
     document.querySelector(".menu")?.remove();
     const m = h("div", { class: "menu" });
     for (const en of entries) {
@@ -293,16 +328,35 @@ class App {
   }
 
   private themeMenu(e: MouseEvent) {
-    this.menu(e, (["dark", "light", "system"] as Theme[]).map((t) =>
-      [`${loadTheme() === t ? "✓ " : "   "}${THEME_LABELS[t]}`, () => { applyTheme(t); this.renderSidebarFooter(); }] as [string, () => void]));
+    this.menu(e, THEMES.map((t): MenuEntry =>
+      [`${loadTheme() === t ? "✓ " : "   "}${THEME_LABELS[t]}`, () => { applyTheme(t); this.renderSidebarFooter(); }]));
   }
 
   private async importMenu(e: MouseEvent) {
     const def = await api.appleLibraryPath();
-    const entries: ([string, () => void] | "-")[] = [["Cartella o disco…", () => this.importFolder()], "-"];
+    const entries: MenuEntry[] = [["Cartella o disco…", () => this.importFolder()], "-"];
     if (def) entries.push([`Apple Foto: ${def.split(/[\\/]/).pop()}`, () => this.importApple(def)]);
     entries.push([def ? "Altra libreria di Apple Foto…" : "Libreria di Apple Foto…", () => this.importApple(undefined, true)]);
+    entries.push("-", ["Verifica integrità della libreria…", () => this.verify()]);
     this.menu(e, entries);
+  }
+
+  /** Ricontrolla che ogni originale sia ancora identico a quello importato. */
+  private async verify() {
+    if (this.importing) return;
+    const wait = h("div", { class: "import-panel" }, h("div", { class: "imp-label" }, "Verifica degli originali in corso…"));
+    document.body.append(wait);
+    try {
+      const bad = await api.verify();
+      dialog.alert(bad.length ? "Attenzione: originali danneggiati" : "Libreria integra",
+        bad.length
+          ? `${bad.length} originali non corrispondono più a quelli importati (disco danneggiato?). Codici: ${bad.slice(0, 5).join(", ")}${bad.length > 5 ? "…" : ""}`
+          : "Tutti gli originali sono identici bit per bit a quelli importati.");
+    } catch (e) {
+      dialog.alert("Verifica non riuscita", String(e));
+    } finally {
+      wait.remove();
+    }
   }
 
   /** Fa scegliere una libreria .photoslibrary ovunque (anche su un disco esterno). */
@@ -316,45 +370,42 @@ class App {
   }
 
   private albumPicker(e: MouseEvent, ids: number[]) {
-    const entries: ([string, () => void] | "-")[] = this.albums.filter((a) => !a.is_folder).map((a) => [a.name, async () => { await api.addToAlbum(a.id, ids); this.loadAlbums(); }] as [string, () => void]);
+    const entries: MenuEntry[] = this.albums.filter((a) => !a.is_folder).map((a): MenuEntry => [a.name, () => this.act(() => api.addToAlbum(a.id, ids), true)]);
     if (entries.length) entries.push("-");
-    entries.push(["Nuovo album…", async () => { const id = await this.newAlbum(); if (id) { await api.addToAlbum(id, ids); this.loadAlbums(); } }]);
+    entries.push(["Nuovo album…", async () => { const id = await this.newAlbum(); if (id) await this.act(() => api.addToAlbum(id, ids), true); }]);
     this.menu(e, entries);
   }
 
-  private contextMenu(e: MouseEvent) {
-    const sel = this.grid.selectedIds();
+  private contextMenu(e: MouseEvent, index: number) {
+    const sel = this.sel();
     const v = this.view;
-    const entries: ([string, () => void] | "-")[] = [
-      ["Apri", () => this.viewer.open(this.grid.ids(), this.grid.ids().indexOf(sel[0]))],
+    const entries: MenuEntry[] = [
+      // Apre l'elemento cliccato, non il primo della selezione.
+      ["Apri", () => this.viewer.open(this.grid.ids(), index)],
       ["Aggiungi ad album…", () => this.albumPicker(e, sel)],
     ];
-    if (v.kind === "album") entries.push(["Rimuovi dall'album", async () => { await api.removeFromAlbum(v.id, sel); this.loadAlbums(); this.refresh(true); }]);
+    if (v.kind === "album") entries.push(["Rimuovi dall'album", () => this.act(() => api.removeFromAlbum(v.id, sel), true)]);
     entries.push(
       "-",
-      ["Aggiungi ai preferiti", async () => { await api.setFavorite(sel, true); this.refresh(true); }],
-      ["Togli dai preferiti", async () => { await api.setFavorite(sel, false); this.refresh(true); }],
-      v.kind === "filter" && v.filter === "hidden"
-        ? ["Mostra", async () => { await api.setHidden(sel, false); this.refresh(true); }]
-        : ["Nascondi", async () => { await api.setHidden(sel, true); this.refresh(true); }],
+      v.kind === "filter" && v.filter === "hidden" ? ["Mostra", () => this.hide(false)] : ["Nascondi", () => this.hide(true)],
       ["Esporta originali…", () => this.exportSel(sel)],
       ["Esporta con le modifiche (JPEG)…", () => this.exportSel(sel, true)],
       "-",
-      v.kind === "filter" && v.filter === "trash"
-        ? ["Ripristina", async () => { await api.trash(sel, true); this.refresh(true); }]
-        : ["Elimina", async () => { await api.trash(sel); this.refresh(true); }],
+      this.inTrash ? ["Ripristina", () => this.trashSel(true)] : ["Elimina", () => this.trashSel(false)],
     );
     this.menu(e, entries);
   }
 
   private albumMenu(e: MouseEvent, a: Album) {
     this.menu(e, [
-      ["Rinomina…", async () => { const n = await dialog.prompt("Rinomina album", a.name, { ok: "Rinomina" }); if (n?.trim()) { await api.renameAlbum(a.id, n.trim()); this.loadAlbums(); } }],
+      ["Rinomina…", async () => {
+        const n = (await dialog.prompt("Rinomina album", a.name, { ok: "Rinomina" }))?.trim();
+        if (n) await this.act(() => api.renameAlbum(a.id, n), true);
+      }],
       ["Elimina album", async () => {
         if (!(await dialog.confirm(`Eliminare l'album «${a.name}»?`, "Le foto restano nella libreria: si elimina solo l'album.", "Elimina", true))) return;
-        await api.deleteAlbum(a.id);
-        if (this.view.kind === "album" && this.view.id === a.id) this.go({ kind: "filter", filter: "all" });
-        this.loadAlbums();
+        if (this.view.kind === "album" && this.view.id === a.id) this.view = { kind: "filter", filter: "all" };
+        await this.act(() => api.deleteAlbum(a.id), true);
       }],
     ]);
   }
@@ -362,9 +413,14 @@ class App {
   private async newAlbum(): Promise<number | null> {
     const name = (await dialog.prompt("Nuovo album", "", { placeholder: "Nome dell'album", ok: "Crea" }))?.trim();
     if (!name) return null;
-    const id = await api.createAlbum(name);
-    await this.loadAlbums();
-    return id;
+    try {
+      const id = await api.createAlbum(name);
+      await this.loadAlbums();
+      return id;
+    } catch (e) {
+      dialog.alert("Impossibile creare l'album", String(e));
+      return null;
+    }
   }
 
   private async exportSel(ids: number[], edited = false) {
@@ -401,7 +457,7 @@ class App {
     if (!p) return;
     const report = await this.runImport(() => api.importApple(p));
     if (report) {
-      const r = report as Awaited<ReturnType<typeof api.importApple>>;
+      const r = report;
       let msg = `Album: ${r.albums} · Live Photo: ${r.live_photos} · Foto modificate: ${r.edited}`;
       if (r.missing_originals) {
         msg += `\n\n${r.missing_originals} originali non sono sul disco (probabilmente in iCloud con "Ottimizza spazio"). ` +
@@ -409,6 +465,14 @@ class App {
       }
       dialog.alert("Import da Apple Foto completato", msg);
     }
+  }
+
+  /** Se qualche file non è stato importato, dice quali e perché. */
+  private reportImportErrors(res: unknown) {
+    const p = (res as { progress?: Progress } | null)?.progress ?? (res as Progress | null);
+    if (!p || !p.failed) return;
+    const list = p.errors.slice(0, 8).join("\n");
+    dialog.alert(`${fmtInt(p.failed)} file non importati`, `${list}${p.errors.length > 8 ? "\n…" : ""}`);
   }
 
   private async runImport<T>(fn: () => Promise<T>): Promise<T | null> {
@@ -428,16 +492,18 @@ class App {
     un = await api.onImportProgress((p: Progress) => {
       const pct = p.total ? (100 * p.done) / p.total : 0;
       bar.style.width = `${pct}%`;
-      label.textContent = `${p.phase} ${p.total ? `${p.done.toLocaleString("it-IT")} / ${p.total.toLocaleString("it-IT")}` : ""}`;
+      label.textContent = `${p.phase} ${p.total ? `${fmtInt(p.done)} / ${fmtInt(p.total)}` : ""}`;
       const saved = p.bytes_in ? Math.round(100 * (1 - p.bytes_stored / p.bytes_in)) : 0;
       detail.textContent = `${p.imported} nuovi · ${p.duplicates} già presenti · ${p.failed} errori · ${formatBytes(p.bytes_in)} → ${formatBytes(p.bytes_stored)}${saved > 0 ? ` (−${saved}%)` : ""}`;
       // Aggiorna la griglia ogni tanto durante l'import.
-      if (!refreshing && Date.now() - lastRefresh > 4000 && this.view.kind !== "map") {
+      if (!refreshing && Date.now() - lastRefresh > IMPORT_REFRESH_MS && this.view.kind !== "map") {
         refreshing = true;
         this.refresh(true).finally(() => { refreshing = false; lastRefresh = Date.now(); });
       }
     });
-      return await fn();
+      const res = await fn();
+      this.reportImportErrors(res);
+      return res;
     } catch (e) {
       dialog.alert("Import non riuscito", String(e));
       return null;

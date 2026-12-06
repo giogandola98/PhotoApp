@@ -21,13 +21,25 @@ pub struct AppState {
 
 type R<T> = Result<T, String>;
 
-fn e<E: std::fmt::Debug>(err: E) -> String {
-    format!("{err:?}")
+/// Messaggio d'errore leggibile (con le cause, senza dettagli di debug).
+fn e<E: std::fmt::Display>(err: E) -> String {
+    format!("{err:#}")
+}
+
+/// Esegue lavoro bloccante (disco, decodifica) fuori dal runtime async.
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> anyhow::Result<T> + Send + 'static) -> R<T> {
+    tauri::async_runtime::spawn_blocking(f).await.map_err(e)?.map_err(e)
 }
 
 impl AppState {
+    fn lib_opt(&self) -> Option<Arc<Library>> {
+        self.lib.read().unwrap_or_else(|p| p.into_inner()).clone()
+    }
     pub fn lib(&self) -> R<Arc<Library>> {
-        self.lib.read().unwrap().clone().ok_or_else(|| "Nessuna libreria aperta".to_string())
+        self.lib_opt().ok_or_else(|| "Nessuna libreria aperta".to_string())
+    }
+    fn set_lib(&self, lib: Library) {
+        *self.lib.write().unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(lib));
     }
 }
 
@@ -49,13 +61,18 @@ fn load_config(app: &AppHandle) -> Config {
 
 fn save_config(app: &AppHandle, cfg: &Config) {
     if let Some(p) = config_path(app) {
-        let _ = std::fs::create_dir_all(p.parent().unwrap());
-        let _ = std::fs::write(p, serde_json::to_vec_pretty(cfg).unwrap());
+        let res = p
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|_| std::fs::write(&p, serde_json::to_vec_pretty(cfg).unwrap_or_default()));
+        if let Err(err) = res {
+            eprintln!("impossibile salvare la configurazione: {err}");
+        }
     }
 }
 
 fn now() -> i64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
 
 #[derive(Serialize)]
@@ -66,7 +83,7 @@ struct LibraryInfo {
 
 #[tauri::command]
 fn library_info(state: State<'_, AppState>) -> R<Option<LibraryInfo>> {
-    let Some(lib) = state.lib.read().unwrap().clone() else { return Ok(None) };
+    let Some(lib) = state.lib_opt() else { return Ok(None) };
     let stats = lib.reader().stats().map_err(e)?;
     Ok(Some(LibraryInfo { path: lib.root.display().to_string(), stats }))
 }
@@ -95,7 +112,7 @@ async fn open_library(app: AppHandle, state: State<'_, AppState>, path: String, 
         }
         // Una cartella già piena (non vuota) non diventa una libreria: la si crea dentro.
         let non_empty = p.is_dir() && std::fs::read_dir(&p).map(|mut d| d.next().is_some()).unwrap_or(false);
-        if non_empty && p.extension().map_or(true, |e| e != "photoapp") {
+        if non_empty && p.extension().is_none_or(|e| e != "photoapp") {
             p = p.join("PhotoApp.photoapp");
         } else if p.extension().is_none() {
             p.set_extension("photoapp");
@@ -103,7 +120,7 @@ async fn open_library(app: AppHandle, state: State<'_, AppState>, path: String, 
     }
     let lib = Library::open(&p).map_err(e)?;
     let stats = lib.db().stats().map_err(e)?;
-    *state.lib.write().unwrap() = Some(Arc::new(lib));
+    state.set_lib(lib);
     save_config(&app, &Config { library: Some(p.clone()) });
     Ok(LibraryInfo { path: p.display().to_string(), stats })
 }
@@ -124,13 +141,19 @@ fn parse_filter(filter: &str, album: Option<i64>) -> Filter {
 async fn grid(state: State<'_, AppState>, filter: String, album: Option<i64>) -> R<Vec<GridItem>> {
     let lib = state.lib()?;
     let f = parse_filter(&filter, album);
-    tauri::async_runtime::spawn_blocking(move || lib.reader().grid(f)).await.map_err(e)?.map_err(e)
+    blocking(move || lib.reader().grid(f)).await
+}
+
+#[tauri::command]
+async fn grid_ids(state: State<'_, AppState>, ids: Vec<i64>) -> R<Vec<GridItem>> {
+    let lib = state.lib()?;
+    blocking(move || lib.reader().grid_ids(&ids)).await
 }
 
 #[tauri::command]
 async fn map_points(state: State<'_, AppState>) -> R<Vec<MapPoint>> {
     let lib = state.lib()?;
-    tauri::async_runtime::spawn_blocking(move || lib.reader().map_points()).await.map_err(e)?.map_err(e)
+    blocking(move || lib.reader().map_points()).await
 }
 
 #[tauri::command]
@@ -244,25 +267,19 @@ fn cancel_import(state: State<'_, AppState>) {
 #[tauri::command]
 async fn export(state: State<'_, AppState>, ids: Vec<i64>, dest: String) -> R<usize> {
     let lib = state.lib()?;
-    tauri::async_runtime::spawn_blocking(move || lib.export(&ids, &PathBuf::from(dest)))
-        .await
-        .map_err(e)?
-        .map_err(e)
+    blocking(move || lib.export(&ids, &PathBuf::from(dest))).await
 }
 
 #[tauri::command]
 async fn export_edited(state: State<'_, AppState>, ids: Vec<i64>, dest: String) -> R<usize> {
     let lib = state.lib()?;
-    tauri::async_runtime::spawn_blocking(move || lib.export_edited(&ids, &PathBuf::from(dest)))
-        .await
-        .map_err(e)?
-        .map_err(|err| format!("{err:#}"))
+    blocking(move || lib.export_edited(&ids, &PathBuf::from(dest))).await
 }
 
 #[tauri::command]
 async fn verify(state: State<'_, AppState>) -> R<Vec<String>> {
     let lib = state.lib()?;
-    tauri::async_runtime::spawn_blocking(move || lib.verify_all()).await.map_err(e)?.map_err(e)
+    blocking(move || lib.verify_all()).await
 }
 
 #[tauri::command]
@@ -273,10 +290,7 @@ fn external_editors() -> Vec<editors::Editor> {
 #[tauri::command]
 async fn open_in_editor(state: State<'_, AppState>, id: i64, editor: String) -> R<()> {
     let lib = state.lib()?;
-    tauri::async_runtime::spawn_blocking(move || editors::open(&lib, id, &editor))
-        .await
-        .map_err(e)?
-        .map_err(|err| format!("{err:#}"))
+    blocking(move || editors::open(&lib, id, &editor)).await
 }
 
 fn media_pool() -> &'static rayon::ThreadPool {
@@ -312,14 +326,14 @@ pub fn run() {
             if let Some(path) = load_config(app.handle()).library {
                 if path.join("library.db").exists() {
                     if let Ok(lib) = Library::open(&path) {
-                        *app.state::<AppState>().lib.write().unwrap() = Some(Arc::new(lib));
+                        app.state::<AppState>().set_lib(lib);
                     }
                 }
             }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            library_info, default_library_path, apple_library_path, open_library, grid, map_points,
+            library_info, default_library_path, apple_library_path, open_library, grid, grid_ids, map_points,
             asset, albums, create_album, rename_album, delete_album, add_to_album, remove_from_album,
             set_favorite, set_hidden, trash, set_adjustments, set_location, import_folder,
             import_apple, cancel_import, export, export_edited, verify, external_editors, open_in_editor

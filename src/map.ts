@@ -9,6 +9,8 @@ import "maplibre-gl/dist/maplibre-gl.css";
 import { api, media, h, type MapPoint } from "./api";
 
 const STYLE = "https://tiles.openfreemap.org/styles/liberty";
+const CLUSTER_MAX_ZOOM = 17;   // oltre, i gruppi si aprono come elenco di foto
+const MAX_MARKERS = 300;       // segnaposto con miniatura al massimo sullo schermo
 maplibregl.setWorkerUrl(workerUrl);
 
 export class PhotoMap {
@@ -23,9 +25,12 @@ export class PhotoMap {
   }
 
   async show() {
-    this.points = await api.mapPoints();
+    const pts = await api.mapPoints();
+    // Ricostruisce i dati solo se sono cambiati.
+    const changed = pts.length !== this.points.length || pts.some((p, i) => p[0] !== this.points[i][0] || p[1] !== this.points[i][1] || p[2] !== this.points[i][2]);
+    this.points = pts;
     if (!this.map) this.create();
-    else this.updateData();
+    else if (changed) this.updateData();
     requestAnimationFrame(() => this.map?.resize());
   }
 
@@ -46,7 +51,7 @@ export class PhotoMap {
         data: this.geojson(),
         cluster: true,
         clusterRadius: 70,
-        clusterMaxZoom: 17,
+        clusterMaxZoom: CLUSTER_MAX_ZOOM,
       });
       // Layer invisibile: serve solo per interrogare i cluster renderizzati.
       map.addLayer({ id: "photos-hit", type: "circle", source: "photos", paint: { "circle-radius": 1, "circle-opacity": 0 } });
@@ -98,7 +103,7 @@ export class PhotoMap {
     const feats = map.queryRenderedFeatures({ layers: ["photos-hit"] });
     const keep = new Set<string>();
     for (const f of feats) {
-      if (keep.size >= 300) break;
+      if (keep.size >= MAX_MARKERS) break;
       const p = f.properties as Record<string, number>;
       const key = p.cluster ? `c${p.cluster_id}:${p.point_count}` : `p${p.id}`;
       if (keep.has(key)) continue;
@@ -121,23 +126,24 @@ export class PhotoMap {
         const id = leaves[0]?.properties?.id;
         if (id) img.src = media.thumb(id);
       }).catch(() => {});
+      // Tutte le foto del gruppo, mostrate nella griglia.
+      const openCluster = async () => {
+        const leaves = await src.getClusterLeaves(p.cluster_id, Math.max(1, p.point_count), 0);
+        this.onOpenIds(leaves.map((l) => Number(l.properties?.id)).filter(Number.isFinite), "Luogo");
+      };
       el.addEventListener("click", async (e) => {
         e.stopPropagation();
-        const map = this.map!;
+        const map = this.map;
+        if (!map) return;
         const zoom = await src.getClusterExpansionZoom(p.cluster_id);
         const target = (f.geometry as Point).coordinates as [number, number];
-        if (zoom <= map.getMaxZoom() && map.getZoom() < 17) {
-          map.easeTo({ center: target, zoom: Math.min(zoom + 0.5, 18) });
+        if (zoom <= map.getMaxZoom() && map.getZoom() < CLUSTER_MAX_ZOOM) {
+          map.easeTo({ center: target, zoom: Math.min(zoom + 0.5, CLUSTER_MAX_ZOOM + 1) });
         } else {
-          const leaves = await src.getClusterLeaves(p.cluster_id, 10000, 0);
-          this.onOpenIds(leaves.map((l) => l.properties!.id as number), "Luogo");
+          openCluster();
         }
       });
-      el.addEventListener("dblclick", async (e) => {
-        e.stopPropagation();
-        const leaves = await src.getClusterLeaves(p.cluster_id, 10000, 0);
-        this.onOpenIds(leaves.map((l) => l.properties!.id as number), "Luogo");
-      });
+      el.addEventListener("dblclick", (e) => { e.stopPropagation(); openCluster(); });
     } else {
       img.src = media.thumb(p.id);
       el.addEventListener("click", (e) => { e.stopPropagation(); this.onOpenIds([p.id], "Luogo"); });

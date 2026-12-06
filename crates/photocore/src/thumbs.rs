@@ -19,7 +19,7 @@ pub fn browser_native(ext: &str) -> bool {
     matches!(ext, "jpg" | "jpeg" | "png" | "webp" | "gif")
 }
 
-fn orientation_from_exif(o: Option<u16>) -> image::metadata::Orientation {
+pub(crate) fn orientation_from_exif(o: Option<u16>) -> image::metadata::Orientation {
     o.and_then(|v| image::metadata::Orientation::from_exif(v as u8))
         .unwrap_or(image::metadata::Orientation::NoTransforms)
 }

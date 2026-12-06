@@ -22,7 +22,10 @@ export const DEFAULT_ADJ: Adjustments = {
   temp: 0, tint: 0, saturation: 0, vibrance: 0, vignette: 0, rot: 0, flip: false,
 };
 
-export const SLIDERS: { key: keyof Adjustments; label: string; min: number; max: number; step: number; group: string }[] = [
+/** Regolazioni numeriche (tutte tranne il ribaltamento). */
+export type NumericKey = Exclude<keyof Adjustments, "flip">;
+
+export const SLIDERS: { key: NumericKey; label: string; min: number; max: number; step: number; group: string }[] = [
   { key: "exposure", label: "Esposizione", min: -3, max: 3, step: 0.01, group: "Luce" },
   { key: "contrast", label: "Contrasto", min: -100, max: 100, step: 1, group: "Luce" },
   { key: "highlights", label: "Alte luci", min: -100, max: 100, step: 1, group: "Luce" },
@@ -36,9 +39,20 @@ export const SLIDERS: { key: keyof Adjustments; label: string; min: number; max:
   { key: "vignette", label: "Vignettatura", min: -100, max: 100, step: 1, group: "Effetti" },
 ];
 
+/** Legge le regolazioni salvate, scartando valori non validi o fuori scala. */
 export function parseAdj(json: string | null): Adjustments | null {
   if (!json) return null;
-  try { return { ...DEFAULT_ADJ, ...JSON.parse(json) }; } catch { return null; }
+  let raw: Record<string, unknown>;
+  try { raw = JSON.parse(json); } catch { return null; }
+  if (!raw || typeof raw !== "object") return null;
+  const a: Adjustments = { ...DEFAULT_ADJ };
+  for (const s of SLIDERS) {
+    const v = raw[s.key];
+    if (typeof v === "number" && Number.isFinite(v)) a[s.key] = Math.min(s.max, Math.max(s.min, v));
+  }
+  if (typeof raw.rot === "number" && [0, 90, 180, 270].includes(raw.rot)) a.rot = raw.rot;
+  a.flip = raw.flip === true;
+  return a;
 }
 
 export function isIdentity(a: Adjustments): boolean {
@@ -113,7 +127,7 @@ export class GlRenderer {
 
   constructor() {
     this.canvas = document.createElement("canvas");
-    const gl = this.canvas.getContext("webgl2", { preserveDrawingBuffer: true });
+    const gl = this.canvas.getContext("webgl2");
     if (!gl) throw new Error("WebGL2 non disponibile");
     this.gl = gl;
     const sh = (type: number, src: string) => {
@@ -179,9 +193,7 @@ export class GlRenderer {
     gl.uniform1i(u("rot"), a.rot);
     gl.uniform1i(u("flip"), a.flip ? 1 : 0);
     gl.uniform1f(u("exposure"), a.exposure);
-    for (const k of ["contrast", "highlights", "shadows", "whites", "blacks", "temp", "tint", "saturation", "vibrance", "vignette"] as const) {
-      gl.uniform1f(u(k), a[k] / 100);
-    }
+    for (const s of SLIDERS) if (s.key !== "exposure") gl.uniform1f(u(s.key), a[s.key] / 100);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   }
 
@@ -194,7 +206,4 @@ export class GlRenderer {
     this.imgW = this.imgH = 1;
   }
 
-  toBlob(type = "image/jpeg", quality = 0.92): Promise<Blob | null> {
-    return new Promise((res) => this.canvas.toBlob(res, type, quality));
-  }
 }

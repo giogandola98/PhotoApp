@@ -92,11 +92,6 @@ impl Library {
         Ok(Materialized { path: tmp.to_path_buf(), _tmp: Some(tmp) })
     }
 
-    pub fn original_bytes(&self, id: i64) -> Result<(Vec<u8>, String)> {
-        let a = self.asset(id)?;
-        let codec = Codec::parse(&a.codec)?;
-        Ok((self.store.read(&a.hash, codec)?, a.ext))
-    }
 
     /// Contenuto da mostrare: la versione modificata se presente, con il suo
     /// tipo e l'orientamento da applicare (le modifiche sono già raddrizzate).
@@ -148,11 +143,7 @@ impl Library {
         let m = self.materialize(&hash, &ext)?;
         if kind == Kind::Raw {
             if let Ok(mut img) = thumbs::develop_raw(&m.path) {
-                img.apply_orientation(
-                    orientation
-                        .and_then(|o| image::metadata::Orientation::from_exif(o as u8))
-                        .unwrap_or(image::metadata::Orientation::NoTransforms),
-                );
+                img.apply_orientation(thumbs::orientation_from_exif(orientation));
                 return Ok(img);
             }
         }
@@ -236,7 +227,7 @@ impl Library {
             let base = loop {
                 let b = if i == 0 { stem.clone() } else { format!("{stem} ({i})") };
                 let free = !dest.join(format!("{b}.{ext}")).exists()
-                    && video.as_ref().map_or(true, |v| !dest.join(format!("{b}.{}", v.ext)).exists());
+                    && video.as_ref().is_none_or(|v| !dest.join(format!("{b}.{}", v.ext)).exists());
                 if free {
                     break b;
                 }
@@ -272,12 +263,7 @@ impl Library {
 
     /// Verifica l'integrità di tutti gli originali. Restituisce gli hash corrotti.
     pub fn verify_all(&self) -> Result<Vec<String>> {
-        let blobs: Vec<(String, String)> = {
-            let db = self.reader();
-            let mut stmt = db.conn.prepare("SELECT hash, codec FROM blobs")?;
-            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
-            rows
-        };
+        let blobs = self.reader().blobs()?;
         use rayon::prelude::*;
         Ok(blobs
             .par_iter()

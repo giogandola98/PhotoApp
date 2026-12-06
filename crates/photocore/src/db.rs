@@ -143,7 +143,6 @@ pub struct AssetDetail {
     pub edited_ext: Option<String>,
     pub orientation: Option<u16>,
     pub adjustments: Option<String>,
-    pub albums: Vec<i64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -279,13 +278,42 @@ impl Db {
     }
 
     pub fn link_live(&self, photo_id: i64, video_id: i64) -> Result<()> {
-        self.conn.execute(
-            "UPDATE assets SET live_video_id=?2 WHERE id=?1",
-            params![photo_id, video_id],
+        self.atomic(|| {
+            self.conn.execute("UPDATE assets SET live_video_id=?2 WHERE id=?1", params![photo_id, video_id])?;
+            self.conn.execute("UPDATE assets SET is_component=1 WHERE id=?1", params![video_id])?;
+            Ok(())
+        })
+    }
+
+    /// Elementi scelti per id (es. un gruppo sulla mappa), dal più recente.
+    pub fn grid_ids(&self, ids: &[i64]) -> Result<Vec<GridItem>> {
+        let json = serde_json::to_string(ids)?;
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT a.id, a.taken_at, COALESCE(a.width,0), COALESCE(a.height,0), a.kind,
+                    a.favorite, a.live_video_id IS NOT NULL, a.adj_ver
+             FROM assets a JOIN json_each(?1) j ON j.value = a.id
+             WHERE a.trashed_at IS NULL ORDER BY a.taken_at DESC, a.id DESC",
         )?;
-        self.conn
-            .execute("UPDATE assets SET is_component=1 WHERE id=?1", params![video_id])?;
-        Ok(())
+        let rows = stmt
+            .query_map([json], |r| {
+                let kind: String = r.get(4)?;
+                Ok(GridItem(r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, kind_static(&kind), r.get(5)?, r.get(6)?, r.get(7)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Tutti i blob con il loro codec (per la verifica di integrità).
+    pub fn blobs(&self) -> Result<Vec<(String, String)>> {
+        let mut stmt = self.conn.prepare("SELECT hash, codec FROM blobs")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
+    pub fn all_asset_ids(&self) -> Result<Vec<i64>> {
+        let mut stmt = self.conn.prepare("SELECT id FROM assets")?;
+        let rows = stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
     }
 
     pub fn set_edited(&self, asset_id: i64, edited_hash: &str, ext: &str) -> Result<()> {
@@ -385,15 +413,11 @@ impl Db {
                         adjustments: r.get(20)?,
                         edited_ext: r.get(21)?,
                         orientation: r.get(22)?,
-                        albums: vec![],
                     })
                 },
             )
             .optional()?;
-        let Some(mut d) = d else { return Ok(None) };
-        let mut stmt = self.conn.prepare_cached("SELECT album_id FROM album_assets WHERE asset_id=?1")?;
-        d.albums = stmt.query_map([id], |r| r.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(Some(d))
+        Ok(d)
     }
 
     /// Esegue `f` in modo atomico: tutto o niente. Usa un SAVEPOINT, quindi
@@ -571,7 +595,8 @@ mod tests {
         db.add_to_album(al1, &[id]).unwrap();
         db.add_to_album(al2, &[id]).unwrap();
         assert_eq!(db.grid(Filter::Album(al1)).unwrap().len(), 1);
-        assert_eq!(db.asset(id).unwrap().unwrap().albums.len(), 2);
+        let n: i64 = db.conn.query_row("SELECT count(*) FROM album_assets WHERE asset_id=?1", [id], |r| r.get(0)).unwrap();
+        assert_eq!(n, 2);
         db.delete_album(al1).unwrap();
         assert_eq!(db.grid(Filter::All).unwrap().len(), 1);
         assert_eq!(db.stats().unwrap().orig_bytes, 10);
