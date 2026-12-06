@@ -38,7 +38,11 @@ function show(o: Opts): Promise<string | null> {
     back.addEventListener("mousedown", (e) => { if (e.target === back && o.cancel !== null) done(null); });
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") { e.stopPropagation(); e.preventDefault(); done(o.cancel === null ? "ok" : null); }
-      else if (e.key === "Enter") { e.stopPropagation(); e.preventDefault(); okBtn.click(); }
+      else if (e.key === "Enter") {
+        // Su un pulsante con il focus, Invio attiva quel pulsante (es. Annulla).
+        if ((e.target as HTMLElement).tagName === "BUTTON" && box.contains(e.target as Node)) return;
+        e.stopPropagation(); e.preventDefault(); okBtn.click();
+      }
     };
     document.addEventListener("keydown", onKey, true);
     document.body.append(back);

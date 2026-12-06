@@ -25,6 +25,10 @@ export class Grid {
   private headers = true;
   private raf = 0;
   private lastClicked = -1;
+  private months = new Int32Array(0);
+  private lastWidth = -1;
+  private zoomRaf = 0;
+  private zoomFactor = 1;
   targetSize = 180;
   selection = new Set<number>();
   onOpen: (index: number) => void = () => {};
@@ -35,13 +39,26 @@ export class Grid {
     this.inner = h("div", { class: "grid-inner" });
     this.el = h("div", { class: "grid", tabindex: "0" }, this.inner);
     this.el.addEventListener("scroll", () => this.schedule(), { passive: true });
-    new ResizeObserver(() => { this.layout(); this.render(); }).observe(this.el);
+    // Ricalcola l'impaginazione solo se cambia la larghezza.
+    new ResizeObserver(() => {
+      if (this.el.clientWidth !== this.lastWidth) this.layout();
+      this.render();
+    }).observe(this.el);
     this.el.addEventListener("keydown", (e) => this.onKey(e));
     // Pinch/ctrl+rotella per cambiare la dimensione delle miniature.
+    // Gli eventi si accumulano e si applicano una volta per fotogramma.
     this.el.addEventListener("wheel", (e) => {
       if (!e.ctrlKey) return;
       e.preventDefault();
-      this.setSize(this.targetSize * (e.deltaY < 0 ? 1.08 : 0.92));
+      if (!e.deltaY) return;
+      this.zoomFactor *= Math.exp(-e.deltaY * 0.01);
+      if (this.zoomRaf) return;
+      this.zoomRaf = requestAnimationFrame(() => {
+        this.zoomRaf = 0;
+        const f = this.zoomFactor;
+        this.zoomFactor = 1;
+        this.setSize(this.targetSize * f);
+      });
     }, { passive: false });
   }
 
@@ -52,12 +69,16 @@ export class Grid {
 
   setItems(items: GridItem[], opts: { headers?: boolean; keepScroll?: boolean; scrollToEnd?: boolean } = {}) {
     const prev = this.el.scrollTop;
+    const lastId = this.lastClicked >= 0 ? this.items[this.lastClicked]?.[0] : undefined;
     this.items = items;
     this.headers = opts.headers ?? true;
-    const ids = new Set(items.map((x) => x[0]));
+    this.months = new Int32Array(items.length);
+    for (let i = 0; i < items.length; i++) this.months[i] = monthKey(items[i][1]);
+    const ids = new Map(items.map((x, i) => [x[0], i]));
     for (const id of [...this.selection]) if (!ids.has(id)) this.selection.delete(id);
-    for (const n of this.nodes.values()) n.remove();
-    this.nodes.clear();
+    // Indice dell'ultimo elemento cliccato nella nuova lista (o nessuno).
+    this.lastClicked = opts.keepScroll && lastId !== undefined ? ids.get(lastId) ?? -1 : -1;
+    // Le celle esistenti vengono riusate da render() se la chiave non cambia.
     this.layout();
     if (opts.keepScroll) this.el.scrollTop = prev;
     else if (opts.scrollToEnd) this.el.scrollTop = this.el.scrollHeight;
@@ -75,8 +96,10 @@ export class Grid {
   }
 
   private layout() {
+    this.lastWidth = this.el.clientWidth;
     const width = this.el.clientWidth - 24;
-    if (width <= 0) return;
+    // Griglia non visibile (es. mappa aperta): niente righe vecchie in giro.
+    if (width <= 0) { this.rows = []; return; }
     this.cols = Math.max(1, Math.round(width / this.targetSize));
     this.cell = (width - GAP * (this.cols - 1)) / this.cols;
     const rows: Row[] = [];
@@ -85,7 +108,7 @@ export class Grid {
     let month = -1;
     while (i < this.items.length) {
       if (this.headers) {
-        const m = monthKey(this.items[i][1]);
+        const m = this.months[i];
         if (m !== month) {
           month = m;
           rows.push({ y, h: HEADER_H, header: fmtMonth(this.items[i][1]), start: i, end: i });
@@ -95,7 +118,7 @@ export class Grid {
       let end = Math.min(this.items.length, i + this.cols);
       if (this.headers) {
         // La riga si interrompe al cambio di mese.
-        for (let j = i + 1; j < end; j++) if (monthKey(this.items[j][1]) !== month) { end = j; break; }
+        for (let j = i + 1; j < end; j++) if (this.months[j] !== month) { end = j; break; }
       }
       rows.push({ y, h: this.cell + GAP, start: i, end });
       y += this.cell + GAP;
@@ -103,8 +126,6 @@ export class Grid {
     }
     this.rows = rows;
     this.inner.style.height = `${y + 40}px`;
-    for (const n of this.nodes.values()) n.remove();
-    this.nodes.clear();
   }
 
   private schedule() {
@@ -146,40 +167,44 @@ export class Grid {
     for (let ri = this.rowAt(Math.max(0, top)); ri < this.rows.length && this.rows[ri].y < bottom; ri++) {
       const r = this.rows[ri];
       if (r.header) {
-        const key = `h${r.start}`;
+        const key = `h${r.start}:${r.header}`;
         keep.add(key);
-        if (!this.nodes.has(key)) {
-          const n = h("div", { class: "grid-header", style: `top:${r.y}px` }, r.header);
+        let n = this.nodes.get(key);
+        if (!n) {
+          n = h("div", { class: "grid-header" }, r.header);
           this.inner.append(n);
           this.nodes.set(key, n);
         }
+        n.style.top = `${r.y}px`;
         continue;
       }
       for (let i = r.start; i < r.end; i++) {
         const it = this.items[i];
-        const key = `c${it[0]}.${it[7]}`;
+        const key = `c${it[0]}.${it[7]}.${it[5] ? 1 : 0}.${it[4]}`;
         keep.add(key);
         let n = this.nodes.get(key);
         if (!n) {
-          n = this.makeCell(it, i);
+          n = this.makeCell(it);
           this.inner.append(n);
           this.nodes.set(key, n);
         }
         const col = i - r.start;
-        n.style.transform = `translate(${col * (this.cell + GAP)}px, ${r.y}px)`;
-        n.style.width = n.style.height = `${this.cell}px`;
+        const tf = `translate(${col * (this.cell + GAP)}px, ${r.y}px)`;
+        if (n.style.transform !== tf) n.style.transform = tf;
+        const sz = `${this.cell}px`;
+        if (n.style.width !== sz) n.style.width = n.style.height = sz;
         n.classList.toggle("selected", this.selection.has(it[0]));
       }
     }
     for (const [k, n] of this.nodes) if (!keep.has(k)) { n.remove(); this.nodes.delete(k); }
   }
 
-  private makeCell(it: GridItem, index: number): HTMLElement {
+  private makeCell(it: GridItem): HTMLElement {
     const [id, , , , kind, fav, live, ver] = it;
-    const img = h("img", { src: media.thumb(id, ver), loading: "lazy", decoding: "async", draggable: false });
+    const img = h("img", { src: media.thumb(id, ver), loading: "lazy", decoding: "async", draggable: "false" });
     img.addEventListener("error", () => img.classList.add("broken"), { once: true });
     img.addEventListener("load", () => img.classList.add("loaded"), { once: true });
-    const cell = h("div", { class: "cell", "data-index": String(index), draggable: "true" }, img);
+    const cell = h("div", { class: "cell", draggable: "true" }, img);
     // Trascinamento verso un album nella barra laterale.
     cell.addEventListener("dragstart", (e) => {
       if (!this.selection.has(id)) { this.selection.clear(); this.selection.add(id); this.render(); this.onSelect(); }
@@ -198,6 +223,19 @@ export class Grid {
       this.onContext(e, i);
     });
     return cell;
+  }
+
+  /** Stessa colonna nella riga sopra/sotto (le righe si spezzano ai cambi di mese). */
+  private vertical(cur: number, dir: -1 | 1): number {
+    const ri = this.rows.findIndex((r) => !r.header && cur >= r.start && cur < r.end);
+    if (ri < 0) return cur;
+    const col = cur - this.rows[ri].start;
+    for (let j = ri + dir; j >= 0 && j < this.rows.length; j += dir) {
+      const r = this.rows[j];
+      if (r.header) continue;
+      return Math.min(r.start + col, r.end - 1);
+    }
+    return cur;
   }
 
   private click(e: MouseEvent, index: number) {
@@ -225,6 +263,7 @@ export class Grid {
 
   clearSelection() {
     this.selection.clear();
+    this.lastClicked = -1;
     this.render();
     this.onSelect();
   }
@@ -232,12 +271,16 @@ export class Grid {
   private onKey(e: KeyboardEvent) {
     if ((e.metaKey || e.ctrlKey) && e.key === "a") { e.preventDefault(); this.selectAll(); return; }
     if (e.key === "Escape") { this.clearSelection(); return; }
-    const cur = this.lastClicked;
+    const cur = this.lastClicked < this.items.length ? this.lastClicked : -1;
     if ((e.key === " " || e.key === "Enter") && cur >= 0) { e.preventDefault(); this.onOpen(cur); return; }
-    const delta = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -this.cols, ArrowDown: this.cols }[e.key];
-    if (delta !== undefined && this.items.length) {
+    if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(e.key) && this.items.length) {
       e.preventDefault();
-      const next = Math.max(0, Math.min(this.items.length - 1, (cur < 0 ? 0 : cur + delta)));
+      let next: number;
+      if (cur < 0) next = 0;
+      else if (e.key === "ArrowLeft") next = cur - 1;
+      else if (e.key === "ArrowRight") next = cur + 1;
+      else next = this.vertical(cur, e.key === "ArrowUp" ? -1 : 1);
+      next = Math.max(0, Math.min(this.items.length - 1, next));
       this.selection.clear();
       this.selection.add(this.items[next][0]);
       this.lastClicked = next;

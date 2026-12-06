@@ -67,7 +67,7 @@ struct LibraryInfo {
 #[tauri::command]
 fn library_info(state: State<'_, AppState>) -> R<Option<LibraryInfo>> {
     let Some(lib) = state.lib.read().unwrap().clone() else { return Ok(None) };
-    let stats = lib.db().stats().map_err(e)?;
+    let stats = lib.reader().stats().map_err(e)?;
     Ok(Some(LibraryInfo { path: lib.root.display().to_string(), stats }))
 }
 
@@ -113,12 +113,15 @@ fn parse_filter(filter: &str, album: Option<i64>) -> Filter {
 
 #[tauri::command]
 async fn grid(state: State<'_, AppState>, filter: String, album: Option<i64>) -> R<Vec<GridItem>> {
-    state.lib()?.db().grid(parse_filter(&filter, album)).map_err(e)
+    let lib = state.lib()?;
+    let f = parse_filter(&filter, album);
+    tauri::async_runtime::spawn_blocking(move || lib.reader().grid(f)).await.map_err(e)?.map_err(e)
 }
 
 #[tauri::command]
 async fn map_points(state: State<'_, AppState>) -> R<Vec<MapPoint>> {
-    state.lib()?.db().map_points().map_err(e)
+    let lib = state.lib()?;
+    tauri::async_runtime::spawn_blocking(move || lib.reader().map_points()).await.map_err(e)?.map_err(e)
 }
 
 #[tauri::command]
@@ -128,7 +131,7 @@ async fn asset(state: State<'_, AppState>, id: i64) -> R<AssetDetail> {
 
 #[tauri::command]
 async fn albums(state: State<'_, AppState>) -> R<Vec<Album>> {
-    state.lib()?.db().albums().map_err(e)
+    state.lib()?.reader().albums().map_err(e)
 }
 
 #[tauri::command]
@@ -158,12 +161,7 @@ async fn remove_from_album(state: State<'_, AppState>, album: i64, ids: Vec<i64>
 
 #[tauri::command]
 async fn set_favorite(state: State<'_, AppState>, ids: Vec<i64>, value: bool) -> R<()> {
-    let lib = state.lib()?;
-    let db = lib.db();
-    for id in ids {
-        db.set_favorite(id, value).map_err(e)?;
-    }
-    Ok(())
+    state.lib()?.db().set_favorite(&ids, value).map_err(e)
 }
 
 #[tauri::command]
@@ -272,6 +270,19 @@ async fn open_in_editor(state: State<'_, AppState>, id: i64, editor: String) -> 
         .map_err(|err| format!("{err:#}"))
 }
 
+fn media_pool() -> &'static rayon::ThreadPool {
+    static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(2, 6);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(n)
+            .thread_name(|i| format!("media-{i}"))
+            .panic_handler(|_| eprintln!("panic nel protocollo media"))
+            .build()
+            .expect("pool media")
+    })
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -283,7 +294,9 @@ pub fn run() {
         })
         .register_asynchronous_uri_scheme_protocol("media", |ctx, req, responder| {
             let app = ctx.app_handle().clone();
-            rayon::spawn(move || responder.respond(media::handle(&app, &req)));
+            // Pool dedicato: le miniature restano reattive anche durante un
+            // import, che occupa il pool globale.
+            media_pool().spawn(move || responder.respond(media::handle(&app, &req)));
         })
         .setup(|app| {
             // Riapre l'ultima libreria usata, se raggiungibile (es. disco esterno collegato).

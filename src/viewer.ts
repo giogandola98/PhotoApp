@@ -41,7 +41,9 @@ export class Viewer {
     const prev = h("button", { class: "v-nav left", onclick: () => this.go(-1) }, icon("back", 26));
     const next = h("button", { class: "v-nav right", onclick: () => this.go(1) }, icon("back", 26));
     this.el = h("div", { class: "viewer hidden" }, top, h("div", { class: "v-body" }, h("div", { class: "v-main" }, this.stage, prev, next), this.side));
-    window.addEventListener("keydown", (e) => this.onKey(e));
+    // Fase di cattura: quando il visualizzatore è aperto, i tasti non
+    // arrivano alla griglia sottostante.
+    window.addEventListener("keydown", (e) => this.onKey(e), true);
     api.externalEditors().then((e) => (this.editors = e)).catch(() => {});
   }
 
@@ -57,8 +59,10 @@ export class Viewer {
 
   close() {
     if (this.mode === "edit") this.saveEdit();
+    this.loadToken++; // annulla i caricamenti in corso
     this.el.classList.add("hidden");
     this.stage.replaceChildren();
+    this.gl?.release();
     this.setMode("none");
     this.onClose(this.changed);
   }
@@ -73,6 +77,14 @@ export class Viewer {
 
   private async load() {
     const token = ++this.loadToken;
+    try {
+      await this.loadInner(token);
+    } catch (e) {
+      if (token === this.loadToken) this.stage.replaceChildren(h("div", { class: "v-error" }, `Impossibile aprire questo elemento: ${e}`));
+    }
+  }
+
+  private async loadInner(token: number) {
     const a = await api.asset(this.ids[this.index]);
     if (token !== this.loadToken) return;
     this.cur = a;
@@ -89,14 +101,14 @@ export class Viewer {
       const v = h("video", { src: media.video(a.id), controls: true, autoplay: true, playsInline: true });
       this.stage.replaceChildren(v);
     } else {
-      const img = h("img", { crossOrigin: "anonymous", draggable: false });
-      img.src = media.view(a.id);
+      const img = h("img", { crossOrigin: "anonymous", draggable: "false" });
+      img.src = media.view(a.id, a.edited_hash ?? "");
       try { await img.decode(); } catch { /* gestito da onerror sotto */ }
       if (token !== this.loadToken) return;
       if (!img.naturalWidth) {
         this.stage.replaceChildren(h("div", { class: "v-error" }, "Impossibile mostrare questa foto (formato non decodificabile su questo sistema)."));
-      } else if (!isIdentity(this.adj) || this.mode === "edit") {
-        this.ensureGl().setImage(img);
+      } else if ((!isIdentity(this.adj) || this.mode === "edit") && this.ensureGl()) {
+        this.gl!.setImage(img);
         this.gl!.render(this.adj);
         this.stage.replaceChildren(this.gl!.canvas);
       } else {
@@ -127,9 +139,19 @@ export class Viewer {
     this.stage.append(badge);
   }
 
-  private ensureGl(): GlRenderer {
-    if (!this.gl) this.gl = new GlRenderer();
+  /** Renderer WebGL, o `null` se il sistema non supporta WebGL2. */
+  private ensureGl(): GlRenderer | null {
+    if (!this.gl) {
+      try { this.gl = new GlRenderer(); } catch { return null; }
+    }
     return this.gl;
+  }
+
+  /** Ridisegna al massimo una volta per fotogramma (cursori trascinati). */
+  private renderRaf = 0;
+  private redraw() {
+    if (this.renderRaf) return;
+    this.renderRaf = requestAnimationFrame(() => { this.renderRaf = 0; this.gl?.render(this.adj); });
   }
 
   private setMode(m: "none" | "info" | "edit") {
@@ -177,7 +199,7 @@ export class Viewer {
       input.addEventListener("input", () => {
         (this.adj[s.key] as number) = parseFloat(input.value);
         val.textContent = input.value;
-        this.gl?.render(this.adj);
+        this.redraw();
       });
       input.addEventListener("dblclick", () => {
         (this.adj[s.key] as number) = DEFAULT_ADJ[s.key] as number;
@@ -241,17 +263,27 @@ export class Viewer {
   private async toggleFav() {
     const a = this.cur;
     if (!a) return;
+    const paint = () => {
+      if (this.cur?.id !== a.id) return; // nel frattempo si è passati a un'altra foto
+      this.favBtn.replaceChildren(icon(a.favorite ? "heartFill" : "heart"));
+      this.favBtn.classList.toggle("on", a.favorite);
+    };
     a.favorite = !a.favorite;
-    await api.setFavorite([a.id], a.favorite);
-    this.favBtn.replaceChildren(icon(a.favorite ? "heartFill" : "heart"));
-    this.favBtn.classList.toggle("on", a.favorite);
-    this.changed = true;
+    paint();
+    try {
+      await api.setFavorite([a.id], a.favorite);
+      this.changed = true;
+    } catch (e) {
+      a.favorite = !a.favorite;
+      paint();
+      dialog.alert("Impossibile aggiornare il preferito", String(e));
+    }
   }
 
   private async trash() {
     const a = this.cur;
     if (!a) return;
-    await api.trash([a.id]);
+    try { await api.trash([a.id]); } catch (e) { dialog.alert("Impossibile eliminare", String(e)); return; }
     this.changed = true;
     this.ids.splice(this.index, 1);
     if (!this.ids.length) return this.close();
@@ -260,7 +292,12 @@ export class Viewer {
   }
 
   private onKey(e: KeyboardEvent) {
-    if (!this.isOpen || (e.target as HTMLElement).tagName === "INPUT") return;
+    if (!this.isOpen) return;
+    const t = e.target as HTMLElement;
+    // Campi di testo e dialoghi gestiscono i propri tasti.
+    if (t.closest?.("input:not([type=range]),textarea,select,[contenteditable],.dlg-back") || document.querySelector(".dlg-back")) return;
+    e.stopPropagation();
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
     switch (e.key) {
       case "Escape": this.close(); break;
       case "ArrowLeft": this.go(-1); break;

@@ -109,6 +109,7 @@ export class GlRenderer {
   private tex: WebGLTexture;
   private imgW = 1;
   private imgH = 1;
+  private uniforms = new Map<string, WebGLUniformLocation | null>();
 
   constructor() {
     this.canvas = document.createElement("canvas");
@@ -139,10 +140,23 @@ export class GlRenderer {
 
   setImage(img: HTMLImageElement) {
     const gl = this.gl;
+    let src: TexImageSource = img;
     this.imgW = img.naturalWidth;
     this.imgH = img.naturalHeight;
+    // Oltre il limite della GPU la texture resterebbe nera: si riduce.
+    const max = gl.getParameter(gl.MAX_TEXTURE_SIZE) as number;
+    if (this.imgW > max || this.imgH > max) {
+      const k = max / Math.max(this.imgW, this.imgH);
+      this.imgW = Math.floor(this.imgW * k);
+      this.imgH = Math.floor(this.imgH * k);
+      const c = document.createElement("canvas");
+      c.width = this.imgW;
+      c.height = this.imgH;
+      c.getContext("2d")!.drawImage(img, 0, 0, this.imgW, this.imgH);
+      src = c;
+    }
     gl.bindTexture(gl.TEXTURE_2D, this.tex);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, src);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
@@ -152,11 +166,16 @@ export class GlRenderer {
   render(a: Adjustments) {
     const gl = this.gl;
     const swap = a.rot === 90 || a.rot === 270;
-    this.canvas.width = swap ? this.imgH : this.imgW;
-    this.canvas.height = swap ? this.imgW : this.imgH;
-    gl.viewport(0, 0, this.canvas.width, this.canvas.height);
+    const w = swap ? this.imgH : this.imgW, hh = swap ? this.imgW : this.imgH;
+    // Riassegnare le dimensioni rialloca il buffer: solo se cambiano.
+    if (this.canvas.width !== w) this.canvas.width = w;
+    if (this.canvas.height !== hh) this.canvas.height = hh;
+    gl.viewport(0, 0, w, hh);
     gl.useProgram(this.prog);
-    const u = (n: string) => gl.getUniformLocation(this.prog, n);
+    const u = (n: string) => {
+      if (!this.uniforms.has(n)) this.uniforms.set(n, gl.getUniformLocation(this.prog, n));
+      return this.uniforms.get(n)!;
+    };
     gl.uniform1i(u("rot"), a.rot);
     gl.uniform1i(u("flip"), a.flip ? 1 : 0);
     gl.uniform1f(u("exposure"), a.exposure);
@@ -164,6 +183,15 @@ export class GlRenderer {
       gl.uniform1f(u(k), a[k] / 100);
     }
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  }
+
+  /** Libera la memoria della foto (texture e buffer) quando non serve. */
+  release() {
+    const gl = this.gl;
+    gl.bindTexture(gl.TEXTURE_2D, this.tex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    this.canvas.width = this.canvas.height = 1;
+    this.imgW = this.imgH = 1;
   }
 
   toBlob(type = "image/jpeg", quality = 0.92): Promise<Blob | null> {

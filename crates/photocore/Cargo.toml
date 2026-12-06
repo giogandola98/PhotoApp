@@ -19,5 +19,6 @@ log = "0.4"
 chrono = "0.4"
 tempfile = "3"
 jpegxl-rs = { version = "0.17.0", features = ["vendored"] }
+jpeg-decoder = { version = "0.3", default-features = false }
 
 [dev-dependencies]

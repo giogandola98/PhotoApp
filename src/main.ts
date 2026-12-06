@@ -46,7 +46,7 @@ class App {
     this.grid.onSelect = () => this.renderToolbar();
     this.grid.onContext = (e) => this.contextMenu(e);
     this.viewer.onClose = (changed) => { if (changed) this.refresh(true); this.grid.el.focus(); };
-    this.viewer.onShowOnMap = () => this.go({ kind: "map" });
+    this.viewer.onShowOnMap = async (lat, lon) => { await this.go({ kind: "map" }); this.map.flyTo(lat, lon); };
     this.map.onOpenIds = (ids, title) => this.go({ kind: "ids", ids, title });
     document.addEventListener("click", () => document.querySelector(".menu")?.remove());
     this.setupDragDrop();
@@ -107,6 +107,7 @@ class App {
   }
 
   async go(v: View) {
+    if (!this.sameView(v, this.view) || v.kind === "ids") this.grid.clearSelection();
     this.view = v;
     this.renderSidebar();
     if (v.kind === "map") {
@@ -120,19 +121,25 @@ class App {
     this.grid.el.focus();
   }
 
+  private refreshSeq = 0;
   private async refresh(keepScroll: boolean) {
-    if (this.view.kind === "map") { await this.map.show(); return; }
+    const view = this.view;
+    if (view.kind === "map") { await this.map.show(); return; }
+    // Solo la risposta più recente conta: click rapidi o aggiornamenti durante
+    // l'import non devono mostrare la vista sbagliata.
+    const seq = ++this.refreshSeq;
     let items: GridItem[];
-    if (this.view.kind === "album") items = await api.grid("all", this.view.id);
-    else if (this.view.kind === "ids") {
-      const set = new Set(this.view.ids);
+    if (view.kind === "album") items = await api.grid("all", view.id);
+    else if (view.kind === "ids") {
+      const set = new Set(view.ids);
       items = (await api.grid("all")).filter((x) => set.has(x[0]));
-    } else items = await api.grid(this.view.filter);
+    } else items = await api.grid(view.filter);
+    if (seq !== this.refreshSeq || view !== this.view) return;
     // Come in Apple Foto: dal più vecchio al più recente, si parte dal fondo.
-    const chronological = this.view.kind !== "album" && !(this.view.kind === "filter" && this.view.filter === "trash");
+    const chronological = view.kind !== "album" && !(view.kind === "filter" && view.filter === "trash");
     if (chronological) items.reverse();
-    this.grid.setItems(items, { headers: this.view.kind !== "album", keepScroll, scrollToEnd: chronological && !keepScroll });
-    if (!items.length) this.content.replaceChildren(this.grid.el, this.emptyState());
+    this.grid.setItems(items, { headers: view.kind !== "album", keepScroll, scrollToEnd: chronological && !keepScroll });
+    this.content.replaceChildren(this.grid.el, ...(items.length ? [] : [this.emptyState()]));
     this.renderToolbar();
     api.libraryInfo().then((i) => { this.info = i; this.renderSidebarFooter(); });
   }
@@ -216,6 +223,7 @@ class App {
     if (typeof dir !== "string") return;
     try {
       this.info = await api.openLibrary(dir);
+      this.grid.clearSelection();
       await this.loadAlbums();
       this.go({ kind: "filter", filter: "all" });
     } catch (e) { dialog.alert("Impossibile aprire la libreria", String(e)); }
@@ -231,20 +239,33 @@ class App {
     return [...FILTERS, ...OTHER].find((f) => f.filter === v.filter)!.label;
   }
 
+  private zoomInput = (() => {
+    const z = h("input", { type: "range", min: "70", max: "480", class: "zoom", title: "Dimensione miniature" });
+    z.addEventListener("input", () => this.grid.setSize(parseFloat(z.value)));
+    return z;
+  })();
+
+  /** Esegue un'azione sulla libreria, segnala gli errori e aggiorna la vista. */
+  private async act(fn: () => Promise<unknown>) {
+    try { await fn(); } catch (e) { dialog.alert("Operazione non riuscita", String(e)); }
+    await this.refresh(true);
+  }
+
   private renderToolbar() {
     const sel = this.grid.selectedIds();
     const count = this.view.kind === "map" ? "" : sel.length ? `${sel.length} selezionati` : `${this.grid.length.toLocaleString("it-IT")} elementi`;
-    const zoom = h("input", { type: "range", min: "70", max: "480", value: String(this.grid.targetSize), class: "zoom", title: "Dimensione miniature" });
-    zoom.addEventListener("input", () => this.grid.setSize(parseFloat(zoom.value)));
+    // Il cursore è sempre lo stesso elemento: rifare la barra non interrompe un trascinamento.
+    const zoom = this.zoomInput;
+    if (document.activeElement !== zoom) zoom.value = String(this.grid.targetSize);
     const actions = h("div", { class: "tb-actions" });
     if (sel.length && this.view.kind !== "map") {
       const inTrash = this.view.kind === "filter" && this.view.filter === "trash";
       actions.append(
         h("button", { class: "btn", onclick: (e: MouseEvent) => { e.stopPropagation(); this.albumPicker(e, sel); } }, "Aggiungi ad album"),
-        h("button", { class: "icon-btn", title: "Aggiungi ai preferiti", onclick: async () => { await api.setFavorite(sel, true); this.refresh(true); } }, icon("heart")),
+        h("button", { class: "icon-btn", title: "Aggiungi ai preferiti", onclick: () => this.act(() => api.setFavorite(sel, true)) }, icon("heart")),
         inTrash
-          ? h("button", { class: "btn", onclick: async () => { await api.trash(sel, true); this.refresh(true); } }, "Ripristina")
-          : h("button", { class: "icon-btn", title: "Elimina", onclick: async () => { await api.trash(sel); this.refresh(true); } }, icon("trash")),
+          ? h("button", { class: "btn", onclick: () => this.act(() => api.trash(sel, true)) }, "Ripristina")
+          : h("button", { class: "icon-btn", title: "Elimina", onclick: () => this.act(() => api.trash(sel)) }, icon("trash")),
       );
     }
     actions.append(
@@ -394,22 +415,27 @@ class App {
       h("button", { class: "btn", onclick: () => api.cancelImport() }, "Interrompi"));
     document.body.append(panel);
     let lastRefresh = 0;
-    const un = await api.onImportProgress((p: Progress) => {
+    let refreshing = false;
+    let un: (() => void) | undefined;
+    try {
+    un = await api.onImportProgress((p: Progress) => {
       const pct = p.total ? (100 * p.done) / p.total : 0;
       bar.style.width = `${pct}%`;
       label.textContent = `${p.phase} ${p.total ? `${p.done.toLocaleString("it-IT")} / ${p.total.toLocaleString("it-IT")}` : ""}`;
       const saved = p.bytes_in ? Math.round(100 * (1 - p.bytes_stored / p.bytes_in)) : 0;
       detail.textContent = `${p.imported} nuovi · ${p.duplicates} già presenti · ${p.failed} errori · ${formatBytes(p.bytes_in)} → ${formatBytes(p.bytes_stored)}${saved > 0 ? ` (−${saved}%)` : ""}`;
       // Aggiorna la griglia ogni tanto durante l'import.
-      if (Date.now() - lastRefresh > 4000 && this.view.kind !== "map") { lastRefresh = Date.now(); this.refresh(true); }
+      if (!refreshing && Date.now() - lastRefresh > 4000 && this.view.kind !== "map") {
+        refreshing = true;
+        this.refresh(true).finally(() => { refreshing = false; lastRefresh = Date.now(); });
+      }
     });
-    try {
       return await fn();
     } catch (e) {
       dialog.alert("Import non riuscito", String(e));
       return null;
     } finally {
-      un();
+      un?.();
       panel.remove();
       this.importing = false;
       await this.loadAlbums();

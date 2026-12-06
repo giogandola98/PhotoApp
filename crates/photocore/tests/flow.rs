@@ -40,5 +40,31 @@ fn import_edit_export() {
 
     let orig = tempfile::tempdir().unwrap();
     lib.export(&[id], orig.path()).unwrap();
-    assert_eq!(std::fs::read(orig.path().join("a.jpg")).unwrap(), std::fs::read(src.path().join("a.jpg")).unwrap());
+    // Una seconda esportazione non sovrascrive: crea "a (1).jpg".
+    lib.export(&[id], orig.path()).unwrap();
+    for name in ["a.jpg", "a (1).jpg"] {
+        assert_eq!(std::fs::read(orig.path().join(name)).unwrap(), std::fs::read(src.path().join("a.jpg")).unwrap());
+    }
+
+    // Una scrittura fallita viene annullata e il catalogo resta utilizzabile.
+    let r: anyhow::Result<()> = {
+        let db = lib.db();
+        db.atomic(|| {
+            db.conn.execute("UPDATE assets SET favorite=1", [])?;
+            anyhow::bail!("errore simulato")
+        })
+    };
+    assert!(r.is_err());
+    assert!(!lib.asset(id).unwrap().favorite, "la modifica doveva essere annullata");
+    lib.db().set_favorite(&[id], true).unwrap();
+    assert!(lib.asset(id).unwrap().favorite);
+}
+
+#[test]
+fn fast_jpeg_thumbnail() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("big.jpg");
+    write_jpeg(&p, 4000, 3000);
+    let img = photocore::thumbs::render(&p, photocore::meta::Kind::Image, "jpg", None, 512).unwrap();
+    assert_eq!((img.width(), img.height()), (512, 384));
 }

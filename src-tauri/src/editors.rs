@@ -57,8 +57,13 @@ fn working_copy(lib: &Library, id: i64) -> anyhow::Result<PathBuf> {
     let name = Path::new(&a.filename).file_name().map(|n| n.to_owned()).unwrap_or_else(|| format!("{id}.{}", a.ext).into());
     let dest = dir.join(name);
     if !dest.exists() {
-        let data = lib.store.read(&a.hash, Codec::parse(&a.codec)?)?;
-        std::fs::write(&dest, data)?;
+        // Copia atomica e verificata: un'interruzione non lascia un file troncato.
+        let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
+        let h = lib.store.copy_to(&a.hash, Codec::parse(&a.codec)?, &mut std::io::BufWriter::new(tmp.as_file_mut()))?;
+        if h != a.hash {
+            anyhow::bail!("copia di lavoro non corrispondente all'originale");
+        }
+        tmp.persist(&dest)?;
     }
     Ok(dest)
 }

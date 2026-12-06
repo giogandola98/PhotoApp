@@ -1,11 +1,10 @@
 # Compila PhotoApp per macOS (Apple Silicon + Intel), Windows e Linux e crea
-# una release in bozza su GitHub. Si avvia con un tag `v*` o a mano.
+# una release in bozza su GitHub. Si avvia con un tag `v*`.
 name: release
 
 on:
   push:
     tags: ["v*"]
-  workflow_dispatch:
 
 jobs:
   build:

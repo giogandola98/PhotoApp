@@ -5,6 +5,7 @@ use crate::db::NewAsset;
 use crate::library::Library;
 use crate::meta::{self, Kind};
 use crate::thumbs;
+use chrono::TimeZone;
 use anyhow::Result;
 use rayon::prelude::*;
 use serde::Serialize;
@@ -74,6 +75,8 @@ fn process(lib: &Library, item: &ImportItem) -> Result<Processed> {
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_secs() as i64)
+        // Il catalogo usa l'ora locale "ingenua" (come l'EXIF): converte.
+        .map(|t| t + chrono::Local.offset_from_utc_datetime(&chrono::DateTime::from_timestamp(t, 0).unwrap_or_default().naive_utc()).local_minus_utc() as i64)
         .unwrap_or(0);
 
     // Miniatura subito, dal file sorgente (evita una decompressione dopo).
@@ -152,42 +155,45 @@ pub fn import_items(
             .collect();
 
         let db = lib.db();
-        db.conn.execute_batch("BEGIN")?;
-        for (i, (res, k)) in results.into_iter().zip(known).enumerate() {
-            let idx = chunk_idx * CHUNK + i;
-            let it = &chunk[i];
-            progress.done += 1;
-            if let Some(id) = k {
-                out[idx] = Some(id);
-                progress.duplicates += 1;
-                continue;
-            }
-            match res.unwrap() {
-                Ok(p) => {
-                    db.insert_blob(&p.blob.hash, p.blob.codec.as_str(), p.blob.orig_size, p.blob.stored_size)?;
-                    let (id, new) = db.insert_asset(&p.asset, now)?;
-                    if new {
-                        progress.imported += 1;
-                        progress.bytes_in += p.blob.orig_size;
-                        progress.bytes_stored += p.blob.stored_size;
-                    } else {
-                        progress.duplicates += 1;
-                    }
-                    if let Some((s, sid)) = &it.source {
-                        db.map_source(s, sid, id)?;
-                    }
+        // Tutto il blocco in una transazione: se qualcosa fallisce si annulla
+        // e la connessione condivisa resta utilizzabile.
+        db.atomic(|| -> Result<()> {
+            for (i, (res, k)) in results.into_iter().zip(known).enumerate() {
+                let idx = chunk_idx * CHUNK + i;
+                let it = &chunk[i];
+                progress.done += 1;
+                if let Some(id) = k {
                     out[idx] = Some(id);
+                    progress.duplicates += 1;
+                    continue;
                 }
-                Err(e) => {
-                    progress.failed += 1;
-                    if progress.errors.len() < 200 {
-                        progress.errors.push(format!("{}: {e:#}", it.path.display()));
+                match res.unwrap() {
+                    Ok(p) => {
+                        db.insert_blob(&p.blob.hash, p.blob.codec.as_str(), p.blob.orig_size, p.blob.stored_size)?;
+                        let (id, new) = db.insert_asset(&p.asset, now)?;
+                        if new {
+                            progress.imported += 1;
+                            progress.bytes_in += p.blob.orig_size;
+                            progress.bytes_stored += p.blob.stored_size;
+                        } else {
+                            progress.duplicates += 1;
+                        }
+                        if let Some((s, sid)) = &it.source {
+                            db.map_source(s, sid, id)?;
+                        }
+                        out[idx] = Some(id);
+                    }
+                    Err(e) => {
+                        progress.failed += 1;
+                        if progress.errors.len() < 200 {
+                            progress.errors.push(format!("{}: {e:#}", it.path.display()));
+                        }
                     }
                 }
+                progress.current = it.path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
             }
-            progress.current = it.path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
-        }
-        db.conn.execute_batch("COMMIT")?;
+            Ok(())
+        })?;
         drop(db);
         on_progress(progress);
     }

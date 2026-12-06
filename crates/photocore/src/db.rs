@@ -9,6 +9,7 @@ const SCHEMA: &str = r#"
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
 PRAGMA foreign_keys = ON;
+PRAGMA journal_size_limit = 67108864;
 
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 
@@ -193,6 +194,7 @@ fn kind_static(k: &str) -> &'static str {
 impl Db {
     pub fn open(path: &Path) -> Result<Self> {
         let conn = Connection::open(path)?;
+        Self::tune(&conn)?;
         conn.execute_batch(SCHEMA)?;
         conn.execute(
             "INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', '1')",
@@ -207,7 +209,32 @@ impl Db {
         if !has_col("adj_ver") {
             conn.execute_batch("ALTER TABLE assets ADD COLUMN adj_ver INTEGER NOT NULL DEFAULT 0")?;
         }
+        // Indice "coprente" per la griglia principale: la query non deve
+        // leggere le righe complete (decine di migliaia di accessi casuali).
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS assets_grid ON assets(taken_at DESC, id DESC, width, height, kind,
+               favorite, live_video_id, adj_ver) WHERE trashed_at IS NULL AND hidden=0 AND is_component=0",
+        )?;
         Ok(Self { conn })
+    }
+
+    /// Connessione di sola lettura (WAL permette letture in parallelo alla
+    /// scrittura): griglia, dettagli e miniature non aspettano gli import.
+    pub fn open_reader(path: &Path) -> Result<Self> {
+        let conn = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        Self::tune(&conn)?;
+        Ok(Self { conn })
+    }
+
+    fn tune(conn: &Connection) -> Result<()> {
+        conn.busy_timeout(std::time::Duration::from_secs(10))?;
+        conn.execute_batch(
+            "PRAGMA temp_store = MEMORY; PRAGMA cache_size = -32768; PRAGMA mmap_size = 268435456;",
+        )?;
+        Ok(())
     }
 
     pub fn insert_blob(&self, hash: &str, codec: &str, orig: u64, stored: u64) -> Result<()> {
@@ -369,25 +396,43 @@ impl Db {
         Ok(Some(d))
     }
 
-    pub fn set_favorite(&self, id: i64, fav: bool) -> Result<()> {
-        self.conn.execute("UPDATE assets SET favorite=?2 WHERE id=?1", params![id, fav])?;
-        Ok(())
+    /// Esegue `f` in modo atomico: tutto o niente. Usa un SAVEPOINT, quindi
+    /// funziona anche dentro un'altra transazione, e in caso di errore annulla
+    /// senza lasciare la connessione condivisa a metà di una transazione.
+    pub fn atomic<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.conn.execute_batch("SAVEPOINT atomic")?;
+        match f() {
+            Ok(v) => {
+                self.conn.execute_batch("RELEASE atomic")?;
+                Ok(v)
+            }
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK TO atomic; RELEASE atomic");
+                Err(e)
+            }
+        }
+    }
+
+    fn update_each(&self, sql: &str, ids: &[i64], f: impl Fn(&mut rusqlite::CachedStatement, i64) -> rusqlite::Result<usize>) -> Result<()> {
+        self.atomic(|| {
+            let mut stmt = self.conn.prepare_cached(sql)?;
+            for &id in ids {
+                f(&mut stmt, id)?;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn set_favorite(&self, ids: &[i64], fav: bool) -> Result<()> {
+        self.update_each("UPDATE assets SET favorite=?2 WHERE id=?1", ids, |st, id| st.execute(params![id, fav]))
     }
 
     pub fn set_hidden(&self, ids: &[i64], hidden: bool) -> Result<()> {
-        let mut stmt = self.conn.prepare_cached("UPDATE assets SET hidden=?2 WHERE id=?1")?;
-        for id in ids {
-            stmt.execute(params![id, hidden])?;
-        }
-        Ok(())
+        self.update_each("UPDATE assets SET hidden=?2 WHERE id=?1", ids, |st, id| st.execute(params![id, hidden]))
     }
 
     pub fn trash(&self, ids: &[i64], now: Option<i64>) -> Result<()> {
-        let mut stmt = self.conn.prepare_cached("UPDATE assets SET trashed_at=?2 WHERE id=?1")?;
-        for id in ids {
-            stmt.execute(params![id, now])?;
-        }
-        Ok(())
+        self.update_each("UPDATE assets SET trashed_at=?2 WHERE id=?1", ids, |st, id| st.execute(params![id, now]))
     }
 
     pub fn set_adjustments(&self, id: i64, json: Option<&str>) -> Result<()> {
@@ -399,11 +444,7 @@ impl Db {
     }
 
     pub fn set_location(&self, ids: &[i64], lat: Option<f64>, lon: Option<f64>) -> Result<()> {
-        let mut stmt = self.conn.prepare_cached("UPDATE assets SET lat=?2, lon=?3 WHERE id=?1")?;
-        for id in ids {
-            stmt.execute(params![id, lat, lon])?;
-        }
-        Ok(())
+        self.update_each("UPDATE assets SET lat=?2, lon=?3 WHERE id=?1", ids, |st, id| st.execute(params![id, lat, lon]))
     }
 
     // ---- Album ----
@@ -437,6 +478,10 @@ impl Db {
     }
 
     pub fn add_to_album(&self, album: i64, ids: &[i64]) -> Result<()> {
+        self.atomic(|| self.add_to_album_inner(album, ids))
+    }
+
+    fn add_to_album_inner(&self, album: i64, ids: &[i64]) -> Result<()> {
         let next: i64 = self.conn.query_row(
             "SELECT COALESCE(MAX(position),0)+1 FROM album_assets WHERE album_id=?1",
             [album],
@@ -452,12 +497,7 @@ impl Db {
     }
 
     pub fn remove_from_album(&self, album: i64, ids: &[i64]) -> Result<()> {
-        let mut stmt =
-            self.conn.prepare_cached("DELETE FROM album_assets WHERE album_id=?1 AND asset_id=?2")?;
-        for id in ids {
-            stmt.execute(params![album, id])?;
-        }
-        Ok(())
+        self.update_each("DELETE FROM album_assets WHERE album_id=?1 AND asset_id=?2", ids, |st, id| st.execute(params![album, id]))
     }
 
     pub fn albums(&self) -> Result<Vec<Album>> {

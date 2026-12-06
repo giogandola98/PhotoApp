@@ -44,9 +44,11 @@ fn ok(body: Vec<u8>, content_type: &str, cache: bool) -> Response<Vec<u8>> {
 }
 
 pub fn handle(app: &AppHandle, req: &Request<Vec<u8>>) -> Response<Vec<u8>> {
-    match handle_inner(app, req) {
-        Ok(r) => r,
-        Err(err) => status(StatusCode::INTERNAL_SERVER_ERROR, &format!("{err:#}")),
+    // Un panic in una richiesta (file strano, decoder) non deve chiudere l'app.
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle_inner(app, req))) {
+        Ok(Ok(r)) => r,
+        Ok(Err(err)) => status(StatusCode::INTERNAL_SERVER_ERROR, &format!("{err:#}")),
+        Err(_) => status(StatusCode::INTERNAL_SERVER_ERROR, "errore interno"),
     }
 }
 
@@ -87,6 +89,9 @@ fn serve_range(path: &std::path::Path, content_type: &str, req: &Request<Vec<u8>
     const MAX_CHUNK: u64 = 4 * 1024 * 1024;
     let mut f = std::fs::File::open(path)?;
     let len = f.metadata()?.len();
+    if len == 0 {
+        return Ok(ok(vec![], content_type, false));
+    }
     let range = req
         .headers()
         .get(header::RANGE)
@@ -96,6 +101,9 @@ fn serve_range(path: &std::path::Path, content_type: &str, req: &Request<Vec<u8>
             let (a, b) = v.split_once('-')?;
             let start: u64 = if a.is_empty() { len.saturating_sub(b.parse().ok()?) } else { a.parse().ok()? };
             let end: u64 = if a.is_empty() || b.is_empty() { len - 1 } else { b.parse().ok()? };
+            if !a.is_empty() && !b.is_empty() && end < start {
+                return None;
+            }
             Some((start, end.min(len.saturating_sub(1))))
         });
 

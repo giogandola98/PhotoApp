@@ -32,6 +32,33 @@ fn decode_with_image(path: &Path) -> Result<DynamicImage> {
     Ok(img)
 }
 
+/// JPEG ridotto già in decodifica (scala DCT 1/2, 1/4, 1/8): per miniature
+/// e anteprime è molte volte più veloce che decodificare a piena risoluzione.
+fn decode_jpeg_scaled(path: &Path, max: u32) -> Result<DynamicImage> {
+    let file = std::io::BufReader::new(std::fs::File::open(path)?);
+    let mut dec = jpeg_decoder::Decoder::new(file);
+    dec.read_info()?;
+    let info = dec.info().context("jpeg: intestazione mancante")?;
+    let (w, h) = (info.width as u32, info.height as u32);
+    let long = w.max(h).max(1);
+    if long > max {
+        let rw = ((w as u64 * max as u64) / long as u64).max(1) as u16;
+        let rh = ((h as u64 * max as u64) / long as u64).max(1) as u16;
+        dec.scale(rw, rh)?;
+    }
+    let px = dec.decode()?;
+    let info = dec.info().context("jpeg")?;
+    let (w, h) = (info.width as u32, info.height as u32);
+    let mut img = match info.pixel_format {
+        jpeg_decoder::PixelFormat::RGB24 => DynamicImage::ImageRgb8(image::RgbImage::from_raw(w, h, px).context("jpeg rgb")?),
+        jpeg_decoder::PixelFormat::L8 => DynamicImage::ImageLuma8(image::GrayImage::from_raw(w, h, px).context("jpeg luma")?),
+        other => bail!("jpeg: formato {other:?} non gestito dal percorso veloce"),
+    };
+    // Orientamento dall'EXIF del file stesso (come fa il decoder di `image`).
+    img.apply_orientation(orientation_from_exif(crate::meta::read(path, Kind::Image).orientation));
+    Ok(img)
+}
+
 fn decode_raw(path: &Path, orientation: Option<u16>, want: u32) -> Result<DynamicImage> {
     let src = rawler::rawsource::RawSource::new(path)?;
     let dec = rawler::get_decoder(&src).map_err(|e| anyhow!("rawler: {e:?}"))?;
@@ -107,6 +134,9 @@ pub fn render(path: &Path, kind: Kind, ext: &str, orientation: Option<u16>, max:
         Kind::Video => via_command(path, max, true)?,
         Kind::Image => match ext {
             "heic" | "heif" | "avif" => via_command(path, max, false)?,
+            "jpg" | "jpeg" | "jpe" | "jfif" if max <= PREVIEW_SIZE => {
+                decode_jpeg_scaled(path, max).or_else(|_| decode_with_image(path))?
+            }
             _ => decode_with_image(path)?,
         },
     };

@@ -130,7 +130,13 @@ impl BlobStore {
         let dest = self.path_for(&hash);
         if dest.exists() {
             let stored_size = fs::metadata(&dest)?.len();
-            let codec = detect_codec(&dest)?;
+            // Il codec si deduce dal contenuto; se l'intestazione sembra
+            // compressa lo si conferma decodificando, così un originale che
+            // per caso inizia con quei byte non viene scambiato.
+            let mut codec = detect_codec(&dest)?;
+            if codec != Codec::Raw && self.copy_to(&hash, codec, &mut std::io::sink()).ok().as_deref() != Some(hash.as_str()) {
+                codec = Codec::Raw;
+            }
             return Ok(StoredBlob { hash, codec, orig_size, stored_size, new: false });
         }
 
@@ -204,10 +210,34 @@ impl BlobStore {
         }
     }
 
+    /// Scrive i byte originali in `out` senza caricarli tutti in memoria
+    /// (tranne JPEG XL, che riguarda solo JPEG). Restituisce l'hash di ciò
+    /// che è stato scritto, da confrontare con quello atteso.
+    pub fn copy_to(&self, hash: &str, codec: Codec, out: &mut dyn Write) -> Result<String> {
+        let path = self.path_for(hash);
+        let mut hasher = blake3::Hasher::new();
+        let mut pump = |r: &mut dyn Read| -> Result<()> {
+            let mut buf = vec![0u8; 1 << 20];
+            loop {
+                let n = r.read(&mut buf)?;
+                if n == 0 {
+                    return Ok(());
+                }
+                hasher.update(&buf[..n]);
+                out.write_all(&buf[..n])?;
+            }
+        };
+        match codec {
+            Codec::Raw => pump(&mut BufReader::new(File::open(&path).with_context(|| format!("blob {hash}"))?))?,
+            Codec::Zstd => pump(&mut zstd::stream::read::Decoder::new(File::open(&path).with_context(|| format!("blob {hash}"))?)?)?,
+            Codec::JxlJpeg => pump(&mut &self.read(hash, codec)?[..])?,
+        }
+        Ok(hasher.finalize().to_hex().to_string())
+    }
+
     /// Controlla che il blob decodificato corrisponda ancora al suo hash.
     pub fn verify(&self, hash: &str, codec: Codec) -> Result<bool> {
-        let data = self.read(hash, codec)?;
-        Ok(Self::hash_bytes(&data) == hash)
+        Ok(self.copy_to(hash, codec, &mut std::io::sink())? == hash)
     }
 
     fn write_atomic(&self, dest: &Path, payload: &[u8]) -> Result<()> {

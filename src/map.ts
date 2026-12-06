@@ -52,7 +52,11 @@ export class PhotoMap {
       map.addLayer({ id: "photos-hit", type: "circle", source: "photos", paint: { "circle-radius": 1, "circle-opacity": 0 } });
       this.fitAll();
     });
-    map.on("render", () => this.syncMarkers());
+    // Aggiorna i segnaposto a fine movimento e quando i dati sono pronti,
+    // non a ogni fotogramma.
+    map.on("moveend", () => this.syncMarkers());
+    map.on("idle", () => this.syncMarkers());
+    map.on("sourcedata", (e) => { if (e.sourceId === "photos" && e.isSourceLoaded) this.syncMarkers(); });
   }
 
   private geojson(): FeatureCollection {
@@ -68,7 +72,16 @@ export class PhotoMap {
 
   private updateData() {
     const src = this.map?.getSource("photos") as GeoJSONSource | undefined;
+    // Gli id dei gruppi cambiano con i nuovi dati: si ricreano i segnaposto.
+    for (const m of this.markers.values()) m.remove();
+    this.markers.clear();
     src?.setData(this.geojson());
+  }
+
+  /** Centra la mappa su un punto (es. "Mostra sulla mappa"). */
+  flyTo(lat: number, lon: number) {
+    const go = () => this.map?.flyTo({ center: [lon, lat], zoom: 14, duration: 1200 });
+    if (this.map?.isStyleLoaded()) go(); else this.map?.once("idle", go);
   }
 
   private fitAll() {
@@ -81,11 +94,13 @@ export class PhotoMap {
   private syncMarkers() {
     const map = this.map;
     if (!map || !map.getSource("photos") || !map.isSourceLoaded("photos")) return;
-    const feats = map.querySourceFeatures("photos");
+    // Solo ciò che è sullo schermo, con un tetto al numero di segnaposto.
+    const feats = map.queryRenderedFeatures({ layers: ["photos-hit"] });
     const keep = new Set<string>();
     for (const f of feats) {
+      if (keep.size >= 300) break;
       const p = f.properties as Record<string, number>;
-      const key = p.cluster ? `c${p.cluster_id}` : `p${p.id}`;
+      const key = p.cluster ? `c${p.cluster_id}:${p.point_count}` : `p${p.id}`;
       if (keep.has(key)) continue;
       keep.add(key);
       if (this.markers.has(key)) continue;
@@ -97,7 +112,7 @@ export class PhotoMap {
   }
 
   private makeMarker(f: GeoJSONFeature, p: Record<string, number>): HTMLElement {
-    const img = h("img", { draggable: false });
+    const img = h("img", { draggable: "false" });
     const el = h("div", { class: "pin" }, img);
     const src = this.map!.getSource("photos") as GeoJSONSource;
     if (p.cluster) {

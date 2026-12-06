@@ -49,14 +49,41 @@ struct PAsset {
     caption: Option<String>,
 }
 
-fn open_ro(path: &Path) -> Result<Connection> {
-    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let uri = format!("file:{}?mode=ro", path.display());
-    match Connection::open_with_flags(&uri, flags) {
-        Ok(c) if c.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0)).is_ok() => Ok(c),
-        // Se Foto è aperto o la cartella non è scrivibile, usa la modalità immutabile.
-        _ => Ok(Connection::open_with_flags(format!("file:{}?immutable=1", path.display()), flags)?),
+/// Apre il catalogo di Apple Foto in sola lettura. Se non si riesce (Foto
+/// aperto, volume non scrivibile) lavora su una copia del database con il suo
+/// journal WAL, così le modifiche recenti non vanno perse. Su APFS la copia è
+/// un clone e non occupa spazio. La cartella temporanea va tenuta in vita.
+fn open_ro(path: &Path) -> Result<(Connection, Option<tempfile::TempDir>)> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let ok = |c: &Connection| c.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0)).is_ok();
+    if let Ok(c) = Connection::open_with_flags(path, flags) {
+        if ok(&c) {
+            return Ok((c, None));
+        }
     }
+    let dir = tempfile::tempdir()?;
+    let name = path.file_name().ok_or_else(|| anyhow::anyhow!("percorso non valido"))?;
+    for suffix in ["", "-wal", "-shm"] {
+        let mut src = path.as_os_str().to_owned();
+        src.push(suffix);
+        let src = PathBuf::from(src);
+        if src.exists() {
+            let mut dst = name.to_owned();
+            dst.push(suffix);
+            std::fs::copy(&src, dir.path().join(dst))?;
+        }
+    }
+    let c = Connection::open(dir.path().join(name))?;
+    if !ok(&c) {
+        anyhow::bail!("impossibile leggere {}", path.display());
+    }
+    Ok((c, Some(dir)))
+}
+
+/// Nome di tabella/colonna letto dal database esterno, racchiuso tra
+/// virgolette per l'uso in SQL.
+fn q(ident: &str) -> String {
+    format!("\"{}\"", ident.replace('"', "\"\""))
 }
 
 fn has_table(c: &Connection, name: &str) -> bool {
@@ -68,7 +95,7 @@ fn has_table(c: &Connection, name: &str) -> bool {
 }
 
 fn columns(c: &Connection, table: &str) -> Vec<String> {
-    let Ok(mut st) = c.prepare(&format!("PRAGMA table_info({table})")) else { return vec![] };
+    let Ok(mut st) = c.prepare(&format!("PRAGMA table_info({})", q(table))) else { return vec![] };
     st.query_map([], |r| r.get::<_, String>(1))
         .map(|it| it.filter_map(|x| x.ok()).collect())
         .unwrap_or_default()
@@ -257,7 +284,7 @@ pub fn import_apple_photos(
     let mut progress = Progress { phase: "Lettura catalogo Apple Foto".into(), ..Default::default() };
     on_progress(&progress);
 
-    let c = open_ro(&dbp).context("apertura Photos.sqlite")?;
+    let (c, _snapshot) = open_ro(&dbp).context("apertura Photos.sqlite")?;
     let assets = read_assets(&c)?;
     let albums = read_albums(&c)?;
     let join = album_join_table(&c);
@@ -335,73 +362,79 @@ pub fn import_apple_photos(
     }
     {
         let db = lib.db();
-        db.conn.execute_batch("BEGIN")?;
-        for ((r, id), item) in roles.iter().zip(&ids).zip(&items) {
-            let Some(id) = id else { continue };
-            match r {
-                Role::Live(i) => {
-                    if let Some(&m) = main_id.get(i) {
-                        db.link_live(m, *id)?;
-                        report.live_photos += 1;
+        // Foto principali: una render modificata identica a un'altra foto
+        // (deduplicata) non deve nasconderla dalla griglia.
+        let mains: std::collections::HashSet<i64> = main_id.values().copied().collect();
+        db.atomic(|| -> Result<()> {
+            for ((r, id), item) in roles.iter().zip(&ids).zip(&items) {
+                let Some(id) = id else { continue };
+                match r {
+                    Role::Live(i) => {
+                        if let Some(&m) = main_id.get(i) {
+                            db.link_live(m, *id)?;
+                            report.live_photos += 1;
+                        }
                     }
-                }
-                Role::Edited(i) => {
-                    if let Some(&m) = main_id.get(i) {
-                        let hash: String = db.conn.query_row("SELECT hash FROM assets WHERE id=?1", [id], |r| r.get(0))?;
-                        let ext = meta::normalized_ext(&item.path).unwrap_or_else(|| "jpg".into());
-                        db.set_edited(m, &hash, &ext)?;
-                        // La render è un componente della foto, non un elemento a sé.
-                        db.conn.execute("UPDATE assets SET is_component=1 WHERE id=?1", [id])?;
-                        report.edited += 1;
+                    Role::Edited(i) => {
+                        if let Some(&m) = main_id.get(i) {
+                            let hash: String = db.conn.query_row("SELECT hash FROM assets WHERE id=?1", [id], |r| r.get(0))?;
+                            let ext = meta::normalized_ext(&item.path).unwrap_or_else(|| "jpg".into());
+                            db.set_edited(m, &hash, &ext)?;
+                            // La render è un componente della foto, non un elemento a sé.
+                            if !mains.contains(id) {
+                                db.conn.execute("UPDATE assets SET is_component=1 WHERE id=?1", [id])?;
+                            }
+                            report.edited += 1;
+                        }
                     }
+                    _ => {}
                 }
-                _ => {}
             }
-        }
 
-        // Album e cartelle, mantenendo la gerarchia.
-        let now = chrono::Utc::now().timestamp();
-        let mut album_map: HashMap<i64, i64> = HashMap::new();
-        let by_pk: HashMap<i64, &PAlbum> = albums.iter().map(|a| (a.pk, a)).collect();
-        // Prima le cartelle (in ordine di profondità), poi gli album.
-        fn depth(a: &PAlbum, by_pk: &HashMap<i64, &PAlbum>) -> usize {
-            let mut d = 0;
-            let mut cur = a.parent;
-            while let Some(p) = cur.and_then(|p| by_pk.get(&p)) {
-                d += 1;
-                cur = p.parent;
-                if d > 32 { break; }
+            // Album e cartelle, mantenendo la gerarchia.
+            let now = chrono::Utc::now().timestamp();
+            let mut album_map: HashMap<i64, i64> = HashMap::new();
+            let by_pk: HashMap<i64, &PAlbum> = albums.iter().map(|a| (a.pk, a)).collect();
+            // Prima le cartelle (in ordine di profondità), poi gli album.
+            fn depth(a: &PAlbum, by_pk: &HashMap<i64, &PAlbum>) -> usize {
+                let mut d = 0;
+                let mut cur = a.parent;
+                while let Some(p) = cur.and_then(|p| by_pk.get(&p)) {
+                    d += 1;
+                    cur = p.parent;
+                    if d > 32 { break; }
+                }
+                d
             }
-            d
-        }
-        let mut sorted: Vec<&PAlbum> = albums.iter().collect();
-        sorted.sort_by_key(|a| (depth(a, &by_pk), !a.is_folder));
-        for a in sorted {
-            let parent = a.parent.and_then(|p| album_map.get(&p).copied());
-            let uuid = format!("{SOURCE}:{}", a.uuid);
-            let id = db.create_album(&a.title, parent, a.is_folder, now, Some(&uuid))?;
-            album_map.insert(a.pk, id);
-            if !a.is_folder {
-                report.albums += 1;
-            }
-        }
-        if let Some((table, acol, scol, order)) = join {
-            let pk_to_asset: HashMap<i64, i64> =
-                assets.iter().enumerate().filter_map(|(i, a)| main_id.get(&i).map(|id| (a.pk, *id))).collect();
-            let order = order.unwrap_or_else(|| "0".into());
-            let mut st = c.prepare(&format!("SELECT {acol}, {scol} FROM {table} ORDER BY {acol}, {order}"))?;
-            let pairs: Vec<(i64, i64)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.filter_map(|x| x.ok()).collect();
-            let mut grouped: HashMap<i64, Vec<i64>> = HashMap::new();
-            for (alb, ast) in pairs {
-                if let (Some(&al), Some(&as_)) = (album_map.get(&alb), pk_to_asset.get(&ast)) {
-                    grouped.entry(al).or_default().push(as_);
+            let mut sorted: Vec<&PAlbum> = albums.iter().collect();
+            sorted.sort_by_key(|a| (depth(a, &by_pk), !a.is_folder));
+            for a in sorted {
+                let parent = a.parent.and_then(|p| album_map.get(&p).copied());
+                let uuid = format!("{SOURCE}:{}", a.uuid);
+                let id = db.create_album(&a.title, parent, a.is_folder, now, Some(&uuid))?;
+                album_map.insert(a.pk, id);
+                if !a.is_folder {
+                    report.albums += 1;
                 }
             }
-            for (al, list) in grouped {
-                db.add_to_album(al, &list)?;
+            if let Some((table, acol, scol, order)) = join {
+                let pk_to_asset: HashMap<i64, i64> =
+                    assets.iter().enumerate().filter_map(|(i, a)| main_id.get(&i).map(|id| (a.pk, *id))).collect();
+                let order = order.unwrap_or_else(|| "0".into());
+                let mut st = c.prepare(&format!("SELECT {a}, {s} FROM {t} ORDER BY {a}, {o}", a = q(&acol), s = q(&scol), t = q(&table), o = if order == "0" { order.clone() } else { q(&order) }))?;
+                let pairs: Vec<(i64, i64)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.filter_map(|x| x.ok()).collect();
+                let mut grouped: HashMap<i64, Vec<i64>> = HashMap::new();
+                for (alb, ast) in pairs {
+                    if let (Some(&al), Some(&as_)) = (album_map.get(&alb), pk_to_asset.get(&ast)) {
+                        grouped.entry(al).or_default().push(as_);
+                    }
+                }
+                for (al, list) in grouped {
+                    db.add_to_album(al, &list)?;
+                }
             }
-        }
-        db.conn.execute_batch("COMMIT")?;
+            Ok(())
+        })?;
     }
 
     progress.phase = "Completato".into();

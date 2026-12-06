@@ -19,7 +19,10 @@ use std::sync::{Mutex, MutexGuard};
 
 pub struct Library {
     pub root: PathBuf,
+    /// Unica connessione di scrittura.
     db: Mutex<Db>,
+    /// Connessioni di sola lettura per le richieste dell'interfaccia.
+    readers: Vec<Mutex<Db>>,
     pub store: BlobStore,
 }
 
@@ -41,13 +44,27 @@ impl Library {
     pub fn open(root: impl Into<PathBuf>) -> Result<Self> {
         let root = root.into();
         std::fs::create_dir_all(root.join("cache"))?;
-        let db = Db::open(&root.join("library.db")).context("apertura catalogo")?;
+        let path = root.join("library.db");
+        let db = Db::open(&path).context("apertura catalogo")?;
+        let readers = (0..3).map(|_| Db::open_reader(&path).map(Mutex::new)).collect::<Result<_>>()?;
         let store = BlobStore::new(root.join("originals"))?;
-        Ok(Self { root, db: Mutex::new(db), store })
+        Ok(Self { root, db: Mutex::new(db), readers, store })
     }
 
     pub fn db(&self) -> MutexGuard<'_, Db> {
         self.db.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Una connessione di sola lettura libera (o la prima, aspettandola).
+    pub fn reader(&self) -> MutexGuard<'_, Db> {
+        for r in &self.readers {
+            match r.try_lock() {
+                Ok(g) => return g,
+                Err(std::sync::TryLockError::Poisoned(e)) => return e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {}
+            }
+        }
+        self.readers[0].lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn thumb_path(&self, hash: &str) -> PathBuf {
@@ -59,12 +76,12 @@ impl Library {
     }
 
     pub fn asset(&self, id: i64) -> Result<AssetDetail> {
-        self.db().asset(id)?.ok_or_else(|| anyhow!("asset {id} inesistente"))
+        self.reader().asset(id)?.ok_or_else(|| anyhow!("asset {id} inesistente"))
     }
 
     /// Rende disponibile l'originale come file (senza copia se non è compresso).
     pub fn materialize(&self, hash: &str, ext: &str) -> Result<Materialized> {
-        let codec = Codec::parse(&self.db().blob_codec(hash)?.unwrap_or_else(|| "raw".into()))?;
+        let codec = Codec::parse(&self.reader().blob_codec(hash)?.unwrap_or_else(|| "raw".into()))?;
         if codec == Codec::Raw {
             return Ok(Materialized { path: self.store.path_for(hash), _tmp: None });
         }
@@ -109,6 +126,17 @@ impl Library {
             let img = image::open(&base)?;
             let out = image::DynamicImage::ImageRgb8(edits::apply(&img, &adj));
             thumbs::save_jpeg(&out, &dest, 80)?;
+            // Elimina le miniature di versioni precedenti delle regolazioni.
+            let prefix = format!("{hash}-");
+            if let Ok(rd) = std::fs::read_dir(base.parent().unwrap()) {
+                for e in rd.flatten() {
+                    let n = e.file_name();
+                    let n = n.to_string_lossy();
+                    if n.starts_with(&prefix) && e.path() != dest {
+                        let _ = std::fs::remove_file(e.path());
+                    }
+                }
+            }
         }
         Ok(dest)
     }
@@ -183,39 +211,69 @@ impl Library {
     pub fn display_bytes(&self, id: i64) -> Result<(Vec<u8>, String)> {
         let a = self.asset(id)?;
         let (hash, ext, _, _) = Self::display(&a);
-        let codec = Codec::parse(&self.db().blob_codec(&hash)?.unwrap_or_else(|| "raw".into()))?;
+        let codec = Codec::parse(&self.reader().blob_codec(&hash)?.unwrap_or_else(|| "raw".into()))?;
         Ok((self.store.read(&hash, codec)?, ext))
     }
 
-    /// Esporta gli originali, identici bit per bit a quelli importati.
+    /// Esporta gli originali, identici bit per bit a quelli importati: i byte
+    /// scritti vengono confrontati con l'hash del catalogo. Non sovrascrive mai
+    /// file già presenti nella cartella di destinazione.
     pub fn export(&self, ids: &[i64], dest: &Path) -> Result<usize> {
         std::fs::create_dir_all(dest)?;
         let mut n = 0;
         for &id in ids {
             let a = self.asset(id)?;
-            let data = self.store.read(&a.hash, Codec::parse(&a.codec)?)?;
-            let mut target = dest.join(&a.filename);
-            let mut i = 1;
-            while target.exists() {
-                let stem = Path::new(&a.filename).file_stem().and_then(|s| s.to_str()).unwrap_or("foto");
-                target = dest.join(format!("{stem} ({i}).{}", a.ext));
+            // Solo il nome del file: niente percorsi assoluti o "..".
+            let name = Path::new(&a.filename).file_name().and_then(|s| s.to_str()).filter(|s| !s.is_empty()).unwrap_or("foto");
+            let stem = Path::new(name).file_stem().and_then(|s| s.to_str()).unwrap_or("foto").to_string();
+            let ext = Path::new(name).extension().and_then(|s| s.to_str()).unwrap_or(&a.ext).to_string();
+            let video = match a.live_video_id {
+                Some(v) => Some(self.asset(v)?),
+                None => None,
+            };
+            // Nome libero sia per la foto sia per l'eventuale video Live.
+            let mut i = 0;
+            let base = loop {
+                let b = if i == 0 { stem.clone() } else { format!("{stem} ({i})") };
+                let free = !dest.join(format!("{b}.{ext}")).exists()
+                    && video.as_ref().map_or(true, |v| !dest.join(format!("{b}.{}", v.ext)).exists());
+                if free {
+                    break b;
+                }
                 i += 1;
-            }
-            std::fs::write(&target, &data)?;
-            if let Some(v) = a.live_video_id {
-                let va = self.asset(v)?;
-                let vdata = self.store.read(&va.hash, Codec::parse(&va.codec)?)?;
-                std::fs::write(target.with_extension(&va.ext), vdata)?;
+            };
+            self.export_blob(&a, &dest.join(format!("{base}.{ext}")))?;
+            if let Some(v) = &video {
+                self.export_blob(v, &dest.join(format!("{base}.{}", v.ext)))?;
             }
             n += 1;
         }
         Ok(n)
     }
 
+    fn export_blob(&self, a: &AssetDetail, target: &Path) -> Result<()> {
+        let mut f = std::io::BufWriter::new(std::fs::OpenOptions::new().write(true).create_new(true).open(target)?);
+        let res = self
+            .store
+            .copy_to(&a.hash, Codec::parse(&a.codec)?, &mut f)
+            .and_then(|h| Ok(std::io::Write::flush(&mut f).map(|_| h)?));
+        match res {
+            Ok(h) if h == a.hash => Ok(()),
+            other => {
+                drop(f);
+                let _ = std::fs::remove_file(target);
+                match other {
+                    Err(e) => Err(e),
+                    _ => Err(anyhow!("{}: il contenuto esportato non corrisponde all'originale", a.filename)),
+                }
+            }
+        }
+    }
+
     /// Verifica l'integrità di tutti gli originali. Restituisce gli hash corrotti.
     pub fn verify_all(&self) -> Result<Vec<String>> {
         let blobs: Vec<(String, String)> = {
-            let db = self.db();
+            let db = self.reader();
             let mut stmt = db.conn.prepare("SELECT hash, codec FROM blobs")?;
             let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
             rows

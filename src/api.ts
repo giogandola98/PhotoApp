@@ -35,10 +35,10 @@ export interface Editor { id: string; name: string; path: string }
 export type FilterName = "all" | "favorites" | "videos" | "raw" | "hidden" | "trash";
 
 export const api = {
-  libraryInfo: () => invoke<LibraryInfo | null>("library_info"),
+  libraryInfo: () => invoke<LibraryInfo | null>("library_info").then(withLib),
   defaultLibraryPath: () => invoke<string>("default_library_path"),
   appleLibraryPath: () => invoke<string | null>("apple_library_path"),
-  openLibrary: (path: string) => invoke<LibraryInfo>("open_library", { path }),
+  openLibrary: (path: string) => invoke<LibraryInfo>("open_library", { path }).then(withLib),
   grid: (filter: FilterName, album?: number) => invoke<GridItem[]>("grid", { filter, album: album ?? null }),
   mapPoints: () => invoke<MapPoint[]>("map_points"),
   asset: (id: number) => invoke<AssetDetail>("asset", { id }),
@@ -67,11 +67,24 @@ export const api = {
 
 // Su Windows (WebView2) i protocolli custom sono esposti come http://<nome>.localhost.
 const isWindows = navigator.userAgent.includes("Windows");
+let libToken = "0";
+function withLib<T extends LibraryInfo | null>(i: T): T {
+  if (i) media.setLibrary(i.path);
+  return i;
+}
 const base = isWindows ? "http://media.localhost/" : "media://localhost/";
 export const media = {
-  thumb: (id: number, ver = 0) => `${base}thumb/${id}${ver ? `?v=${ver}` : ""}`,
-  view: (id: number) => `${base}view/${id}`,
-  video: (id: number) => `${base}video/${id}`,
+  // `l` distingue le librerie (gli id ripartono da 1 in ognuna) e `v` la
+  // versione: la cache del webview non mostra mai contenuti vecchi.
+  thumb: (id: number, ver = 0) => `${base}thumb/${id}?l=${libToken}&v=${ver}`,
+  view: (id: number, ver = "") => `${base}view/${id}?l=${libToken}&v=${ver.slice(0, 12)}`,
+  video: (id: number) => `${base}video/${id}?l=${libToken}`,
+  /** Da chiamare quando si apre una libreria. */
+  setLibrary(path: string) {
+    let x = 5381;
+    for (let i = 0; i < path.length; i++) x = ((x * 33) ^ path.charCodeAt(i)) >>> 0;
+    libToken = x.toString(36);
+  },
 };
 
 export function formatBytes(n: number): string {
