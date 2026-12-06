@@ -46,7 +46,7 @@ export class PhotoMap {
         data: this.geojson(),
         cluster: true,
         clusterRadius: 70,
-        clusterMaxZoom: 18,
+        clusterMaxZoom: 17,
       });
       // Layer invisibile: serve solo per interrogare i cluster renderizzati.
       map.addLayer({ id: "photos-hit", type: "circle", source: "photos", paint: { "circle-radius": 1, "circle-opacity": 0 } });
