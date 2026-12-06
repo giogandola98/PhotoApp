@@ -121,6 +121,9 @@ async fn open_library(app: AppHandle, state: State<'_, AppState>, path: String, 
     let lib = Library::open(&p).map_err(e)?;
     let stats = lib.db().stats().map_err(e)?;
     state.set_lib(lib);
+    if let Ok(l) = state.lib() {
+        purge_expired(l);
+    }
     save_config(&app, &Config { library: Some(p.clone()) });
     Ok(LibraryInfo { path: p.display().to_string(), stats })
 }
@@ -205,6 +208,30 @@ async fn set_hidden(state: State<'_, AppState>, ids: Vec<i64>, value: bool) -> R
 async fn trash(state: State<'_, AppState>, ids: Vec<i64>, restore: Option<bool>) -> R<()> {
     let when = if restore.unwrap_or(false) { None } else { Some(now()) };
     state.lib()?.db().trash(&ids, when).map_err(e)
+}
+
+/// Elimina definitivamente (dal cestino): restituisce [elementi, byte liberati].
+#[tauri::command]
+async fn purge(state: State<'_, AppState>, ids: Vec<i64>) -> R<(usize, u64)> {
+    let lib = state.lib()?;
+    blocking(move || lib.purge(&ids)).await
+}
+
+#[tauri::command]
+async fn empty_trash(state: State<'_, AppState>) -> R<(usize, u64)> {
+    let lib = state.lib()?;
+    blocking(move || lib.empty_trash(None)).await
+}
+
+/// Come Apple Foto: ciò che è nel cestino da più di 30 giorni se ne va.
+const TRASH_DAYS: i64 = 30;
+
+fn purge_expired(lib: Arc<Library>) {
+    std::thread::spawn(move || {
+        if let Err(err) = lib.empty_trash(Some(TRASH_DAYS * 86_400)) {
+            eprintln!("pulizia del cestino non riuscita: {err:#}");
+        }
+    });
 }
 
 #[tauri::command]
@@ -309,6 +336,15 @@ fn media_pool() -> &'static rayon::ThreadPool {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        // Una sola istanza: due finestre sulla stessa libreria si darebbero
+        // fastidio. Riaprendo l'app si porta in primo piano quella già aperta.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.unminimize();
+                let _ = w.show();
+                let _ = w.set_focus();
+            }
+        }))
         .plugin(tauri_plugin_dialog::init())
         .manage(AppState {
             lib: RwLock::new(None),
@@ -326,7 +362,11 @@ pub fn run() {
             if let Some(path) = load_config(app.handle()).library {
                 if path.join("library.db").exists() {
                     if let Ok(lib) = Library::open(&path) {
-                        app.state::<AppState>().set_lib(lib);
+                        let state = app.state::<AppState>();
+                        state.set_lib(lib);
+                        if let Ok(l) = state.lib() {
+                            purge_expired(l);
+                        }
                     }
                 }
             }
@@ -335,7 +375,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             library_info, default_library_path, apple_library_path, open_library, grid, grid_ids, map_points,
             asset, albums, create_album, rename_album, delete_album, add_to_album, remove_from_album,
-            set_favorite, set_hidden, trash, set_adjustments, set_location, import_folder,
+            set_favorite, set_hidden, trash, purge, empty_trash, set_adjustments, set_location, import_folder,
             import_apple, cancel_import, export, export_edited, verify, external_editors, open_in_editor
         ])
         .run(tauri::generate_context!())

@@ -14,6 +14,13 @@ sostituto di Apple Foto.
   *lossless* e la compressione è accettata solo se la decompressione ridà
   **esattamente gli stessi byte**. L'export restituisce l'originale identico.
 - **Album senza duplicati**: un album contiene solo riferimenti.
+- **Preferiti** con un clic sul cuore di ogni miniatura.
+- **Eliminati di recente**: gli elementi eliminati restano 30 giorni, poi
+  vengono cancellati davvero e lo spazio si libera (o subito con *Svuota
+  cestino*). Ciò che elimini definitivamente non torna con un nuovo import da
+  Apple Foto.
+- **Verifica di integrità**: ricontrolla che ogni originale sia ancora
+  identico bit per bit a quello importato (menu *Importa*).
 - **Mappa a globo** con le foto raggruppate per luogo (MapLibre + OpenFreeMap).
 - **Editing non distruttivo**: esposizione, contrasto, alte luci/ombre,
   bianchi/neri, temperatura/tinta, saturazione, vividezza, vignettatura,
@@ -37,15 +44,21 @@ Foto.photoapp/
 
 Scarica il pacchetto dalla pagina *Releases*.
 
-- **macOS**: al primo avvio clic destro sull'app → *Apri*, oppure
-  `xattr -dr com.apple.quarantine /Applications/PhotoApp.app`.
+- **macOS** (11 o successivo): l'app non è firmata da Apple. Al primo avvio
+  clic destro sull'app → *Apri* → *Apri*. Se macOS dice che è «danneggiata»,
+  esegui `xattr -dr com.apple.quarantine /Applications/PhotoApp.app`.
   Per importare da Apple Foto concedi a PhotoApp l'*Accesso completo al disco*
   (Impostazioni di Sistema → Privacy e sicurezza).
 - **Windows**: SmartScreen → *Ulteriori informazioni* → *Esegui comunque*.
 - **Linux**: `.AppImage`, `.deb` o `.rpm`.
 
-Miniature HEIC e video: su macOS funzionano da sole; su Windows/Linux serve
-`ffmpeg` nel PATH.
+Miniature HEIC e video: su macOS funzionano da sole (sips e Quick Look di
+sistema); su Windows/Linux serve `ffmpeg` nel PATH. La riproduzione dei video
+HEVC (iPhone) dipende dal sistema: su Windows serve l'estensione «HEVC Video
+Extensions», su Linux i plugin GStreamer.
+
+La mappa usa le tessere online di [OpenFreeMap](https://openfreemap.org): le
+foto non lasciano mai il computer, solo le richieste delle tessere.
 
 ## Sviluppo
 

@@ -38,10 +38,19 @@ pub struct Progress {
     pub imported: usize,
     pub duplicates: usize,
     pub failed: usize,
+    /// Elementi eliminati definitivamente in passato, quindi non reimportati.
+    pub skipped: usize,
     pub bytes_in: u64,
     pub bytes_stored: u64,
     pub current: String,
     pub errors: Vec<String>,
+}
+
+/// Stato di un elemento prima dell'import.
+enum Slot {
+    New,
+    Known(i64),
+    Deleted,
 }
 
 /// Esito per ogni elemento: id dell'asset (nuovo o già esistente).
@@ -136,38 +145,51 @@ pub fn import_items(
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        // Salta ciò che è già stato importato dalla stessa sorgente (import ripetibile).
-        let known: Vec<Option<i64>> = {
+        // Salta ciò che è già stato importato dalla stessa sorgente (import
+        // ripetibile) e ciò che l'utente ha eliminato definitivamente.
+        let state: Vec<Slot> = {
             let db = lib.db();
             chunk
                 .iter()
-                .map(|it| match &it.source {
-                    Some((s, id)) => db.source_asset(s, id).ok().flatten(),
-                    None => None,
+                .map(|it| -> Result<Slot> {
+                    let Some((s, id)) = &it.source else { return Ok(Slot::New) };
+                    Ok(match db.source_asset(s, id)? {
+                        Some(a) => Slot::Known(a),
+                        None if db.is_tombstoned(s, id)? => Slot::Deleted,
+                        None => Slot::New,
+                    })
                 })
-                .collect()
+                .collect::<Result<_>>()?
         };
 
         let results: Vec<Option<Result<Processed>>> = chunk
             .par_iter()
-            .zip(known.par_iter())
-            .map(|(it, k)| if k.is_some() { None } else { Some(process(lib, it)) })
+            .zip(state.par_iter())
+            .map(|(it, st)| matches!(st, Slot::New).then(|| process(lib, it)))
             .collect();
 
         let db = lib.db();
         // Tutto il blocco in una transazione: se qualcosa fallisce si annulla
         // e la connessione condivisa resta utilizzabile.
         db.atomic(|| -> Result<()> {
-            for (i, (res, k)) in results.into_iter().zip(known).enumerate() {
+            for (i, ((it, st), res)) in chunk.iter().zip(state).zip(results).enumerate() {
                 let idx = chunk_idx * CHUNK + i;
-                let it = &chunk[i];
                 progress.done += 1;
-                if let Some(id) = k {
-                    out[idx] = Some(id);
-                    progress.duplicates += 1;
-                    continue;
-                }
-                match res.unwrap() {
+                progress.current = it.path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+                let res = match (st, res) {
+                    (Slot::Known(id), _) => {
+                        out[idx] = Some(id);
+                        progress.duplicates += 1;
+                        continue;
+                    }
+                    (Slot::Deleted, _) => {
+                        progress.skipped += 1;
+                        continue;
+                    }
+                    (Slot::New, Some(r)) => r,
+                    (Slot::New, None) => continue, // non accade: ogni nuovo elemento è elaborato
+                };
+                match res {
                     Ok(p) => {
                         db.insert_blob(&p.blob.hash, p.blob.codec.as_str(), p.blob.orig_size, p.blob.stored_size)?;
                         let (id, new) = db.insert_asset(&p.asset, now)?;
@@ -190,7 +212,6 @@ pub fn import_items(
                         }
                     }
                 }
-                progress.current = it.path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
             }
             Ok(())
         })?;

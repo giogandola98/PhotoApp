@@ -27,7 +27,7 @@ export interface AssetDetail {
 }
 export interface Progress {
   phase: string; total: number; done: number; imported: number; duplicates: number; failed: number;
-  bytes_in: number; bytes_stored: number; current: string; errors: string[];
+  bytes_in: number; bytes_stored: number; current: string; errors: string[]; skipped: number;
 }
 export interface AppleReport { progress: Progress; missing_originals: number; albums: number; live_photos: number; edited: number; missing_examples: string[] }
 export interface Editor { id: string; name: string; path: string }
@@ -35,6 +35,8 @@ export interface Editor { id: string; name: string; path: string }
 export type FilterName = "all" | "favorites" | "videos" | "raw" | "hidden" | "trash";
 
 export const api = {
+  purge: (ids: number[]) => invoke<[number, number]>("purge", { ids }),
+  emptyTrash: () => invoke<[number, number]>("empty_trash"),
   gridIds: (ids: number[]) => invoke<GridItem[]>("grid_ids", { ids }),
   libraryInfo: () => invoke<LibraryInfo | null>("library_info").then(withLib),
   defaultLibraryPath: () => invoke<string>("default_library_path"),

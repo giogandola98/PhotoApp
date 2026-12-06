@@ -71,3 +71,59 @@ fn fast_jpeg_thumbnail() {
     let img = photocore::thumbs::render(&p, photocore::meta::Kind::Image, "jpg", None, 512).unwrap();
     assert_eq!((img.width(), img.height()), (512, 384));
 }
+
+#[test]
+fn trash_purge_frees_space() {
+    let src = tempfile::tempdir().unwrap();
+    let libdir = tempfile::tempdir().unwrap();
+    write_jpeg(&src.path().join("IMG_1.jpg"), 640, 480);
+    write_jpeg(&src.path().join("altra.jpg"), 300, 200);
+    // Finto video Live accoppiato a IMG_1 (stesso nome).
+    std::fs::write(src.path().join("IMG_1.mov"), b"finto video live").unwrap();
+
+    let lib = Library::open(libdir.path().join("T.photoapp")).unwrap();
+    import::import_folder(&lib, src.path(), &AtomicBool::new(false), &mut |_| {}).unwrap();
+    let grid = lib.reader().grid(photocore::db::Filter::All).unwrap();
+    assert_eq!(grid.len(), 2, "il video Live non compare come elemento a sé");
+    let photo = lib.reader().grid(photocore::db::Filter::All).unwrap().into_iter().find(|g| g.6).unwrap().0;
+    let a = lib.asset(photo).unwrap();
+    let video = lib.asset(a.live_video_id.unwrap()).unwrap();
+    lib.thumbnail(photo).unwrap();
+    let blob = lib.store.path_for(&a.hash);
+    let vblob = lib.store.path_for(&video.hash);
+    assert!(blob.exists() && vblob.exists());
+
+    // Nel cestino il file resta; svuotando il cestino sparisce tutto.
+    lib.db().trash(&[photo], Some(0)).unwrap();
+    assert!(blob.exists());
+    let (n, bytes) = lib.empty_trash(None).unwrap();
+    assert_eq!(n, 1);
+    assert!(bytes > 0);
+    assert!(!blob.exists() && !vblob.exists(), "originale e video Live cancellati");
+    assert!(!lib.thumb_path(&a.hash).exists(), "miniatura cancellata");
+    assert!(lib.asset(photo).is_err() && lib.asset(video.id).is_err());
+    assert_eq!(lib.reader().grid(photocore::db::Filter::All).unwrap().len(), 1, "l'altra foto resta");
+    assert!(lib.verify_all().unwrap().is_empty());
+
+    // La pulizia automatica ignora gli elementi eliminati da poco.
+    let other = lib.reader().grid(photocore::db::Filter::All).unwrap()[0].0;
+    lib.db().trash(&[other], Some(chrono::Utc::now().timestamp())).unwrap();
+    assert_eq!(lib.empty_trash(Some(30 * 86400)).unwrap().0, 0);
+
+    // Da una cartella si può reimportare (solo Apple Foto ricorda le eliminazioni).
+    let p = import::import_folder(&lib, src.path(), &AtomicBool::new(false), &mut |_| {}).unwrap();
+    assert_eq!(p.imported, 2);
+    assert!(blob.exists());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn video_thumbnail_without_ffmpeg() {
+    // Un video di sistema qualsiasi: su macOS la miniatura arriva da Quick Look.
+    let v = std::path::Path::new("/System/Library/CoreServices/ControlCenter.app/Contents/Resources/BentoGalleryIntroduction.mov");
+    if !v.exists() {
+        return;
+    }
+    let img = photocore::thumbs::render(v, photocore::meta::Kind::Video, "mov", None, 512).unwrap();
+    assert!(img.width().max(img.height()) <= 512 && img.width() > 0);
+}

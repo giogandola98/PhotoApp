@@ -52,7 +52,16 @@ jobs:
           tagName: ${{ github.ref_name }}
           releaseName: "PhotoApp ${{ github.ref_name }}"
           releaseBody: |
-            Build non firmata. Su macOS, al primo avvio: clic destro sull'app → Apri,
-            oppure `xattr -dr com.apple.quarantine /Applications/PhotoApp.app`.
+            Prima versione di PhotoApp. Le build non sono firmate (niente account sviluppatore).
+
+            **macOS** (Apple Silicon: `aarch64`, Intel: `x64`): al primo avvio clic destro sull'app → Apri → Apri.
+            Se macOS la dice «danneggiata»: `xattr -dr com.apple.quarantine /Applications/PhotoApp.app`.
+            Per importare da Apple Foto concedi l'Accesso completo al disco (Impostazioni di Sistema → Privacy e sicurezza).
+
+            **Windows**: SmartScreen → Ulteriori informazioni → Esegui comunque.
+            **Linux**: AppImage, .deb o .rpm.
+
+            Su Windows e Linux le miniature HEIC e video richiedono `ffmpeg` nel PATH.
+            Windows e Linux non sono ancora stati provati a fondo: segnala i problemi nelle Issues.
           releaseDraft: true
           args: ${{ matrix.args }}

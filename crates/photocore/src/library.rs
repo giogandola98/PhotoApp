@@ -261,6 +261,43 @@ impl Library {
         }
     }
 
+    /// Elimina definitivamente: catalogo, originali non più usati, miniature e
+    /// anteprime. Restituisce (elementi eliminati, byte liberati sul disco).
+    pub fn purge(&self, ids: &[i64]) -> Result<(usize, u64)> {
+        if ids.is_empty() {
+            return Ok((0, 0));
+        }
+        let freed = self.db().purge(ids)?;
+        let mut bytes = 0;
+        for (hash, size) in &freed {
+            // Prima il catalogo, poi i file: un'interruzione lascia al massimo
+            // file orfani, mai voci del catalogo senza originale.
+            if std::fs::remove_file(self.store.path_for(hash)).is_ok() {
+                bytes += size;
+            }
+            let _ = std::fs::remove_file(self.preview_path(hash));
+            let thumb = self.thumb_path(hash);
+            let prefix = format!("{hash}-");
+            if let Some(dir) = thumb.parent() {
+                let _ = std::fs::remove_file(&thumb);
+                for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                    if e.file_name().to_string_lossy().starts_with(&prefix) {
+                        let _ = std::fs::remove_file(e.path());
+                    }
+                }
+            }
+        }
+        Ok((ids.len(), bytes))
+    }
+
+    /// Svuota il cestino: tutto, oppure solo gli elementi eliminati da più di
+    /// `older_than_secs` secondi (pulizia automatica).
+    pub fn empty_trash(&self, older_than_secs: Option<i64>) -> Result<(usize, u64)> {
+        let before = older_than_secs.map(|s| chrono::Utc::now().timestamp() - s);
+        let ids = self.reader().trashed_ids(before)?;
+        self.purge(&ids)
+    }
+
     /// Verifica l'integrità di tutti gli originali. Restituisce gli hash corrotti.
     pub fn verify_all(&self) -> Result<Vec<String>> {
         let blobs = self.reader().blobs()?;

@@ -168,7 +168,9 @@ class App {
           h("div", { class: "row" },
             h("button", { class: "btn primary", onclick: () => this.importFolder() }, "Importa cartella…"),
             h("button", { class: "btn", onclick: () => this.importApple() }, "Importa da Apple Foto…")))
-      : h("div", { class: "empty" }, h("p", {}, "Nessun elemento"));
+      : this.inTrash
+        ? h("div", { class: "empty" }, h("h2", {}, "Il cestino è vuoto"), h("p", {}, "Gli elementi eliminati restano qui 30 giorni, poi vengono cancellati definitivamente."))
+        : h("div", { class: "empty" }, h("p", {}, "Nessun elemento"));
     return msg;
   }
 
@@ -266,6 +268,21 @@ class App {
   private favorite(v: boolean) { const s = this.sel(); return this.act(() => api.setFavorite(s, v)); }
   private hide(v: boolean) { const s = this.sel(); return this.act(() => api.setHidden(s, v)); }
   private trashSel(restore: boolean) { const s = this.sel(); return this.act(() => api.trash(s, restore)); }
+
+  /** Eliminazione definitiva della selezione (dal cestino) o di tutto il cestino. */
+  private async purge(all: boolean) {
+    const ids = this.sel();
+    const n = all ? this.grid.length : ids.length;
+    if (!n) return;
+    const ok = await dialog.confirm(
+      all ? "Svuotare il cestino?" : `Eliminare definitivamente ${fmtInt(n)} ${n === 1 ? "elemento" : "elementi"}?`,
+      "Gli originali vengono cancellati dalla libreria e non si possono recuperare. Gli album che li contenevano restano.",
+      "Elimina definitivamente", true);
+    if (!ok) return;
+    let res: [number, number] = [0, 0];
+    await this.act(async () => { res = all ? await api.emptyTrash() : await api.purge(ids); });
+    if (res[0]) dialog.alert("Eliminazione completata", `${fmtInt(res[0])} elementi eliminati, ${formatBytes(res[1])} liberati sul disco.`);
+  }
   private get inTrash() { return this.view.kind === "filter" && this.view.filter === "trash"; }
 
   // Elementi della barra creati una volta sola: cambiare selezione aggiorna
@@ -294,7 +311,7 @@ class App {
     this.tbCount.textContent = isMap ? "" : n ? `${fmtInt(n)} selezionati` : `${fmtInt(this.grid.length)} elementi`;
     this.zoomInput.hidden = isMap;
     if (document.activeElement !== this.zoomInput) this.zoomInput.value = String(this.grid.targetSize);
-    const key = `${isMap}|${n > 0}|${this.inTrash}|${this.importing}`;
+    const key = `${isMap}|${n > 0}|${this.inTrash}|${this.importing}|${this.grid.length > 0}`;
     if (key === this.tbKey) return;
     this.tbKey = key;
     this.tbActions.replaceChildren();
@@ -302,10 +319,13 @@ class App {
       this.tbActions.append(
         h("button", { class: "btn", onclick: (e: MouseEvent) => { e.stopPropagation(); this.albumPicker(e, this.sel()); } }, "Aggiungi ad album"),
         h("button", { class: "icon-btn", title: "Aggiungi ai preferiti", onclick: () => this.favorite(true) }, icon("heart")),
-        this.inTrash
-          ? h("button", { class: "btn", onclick: () => this.trashSel(true) }, "Ripristina")
-          : h("button", { class: "icon-btn", title: "Elimina", onclick: () => this.trashSel(false) }, icon("trash")),
+        ...(this.inTrash
+          ? [h("button", { class: "btn", onclick: () => this.trashSel(true) }, "Ripristina"),
+             h("button", { class: "btn danger", onclick: () => this.purge(false) }, "Elimina definitivamente")]
+          : [h("button", { class: "icon-btn", title: "Elimina", onclick: () => this.trashSel(false) }, icon("trash"))]),
       );
+    } else if (this.inTrash && this.grid.length) {
+      this.tbActions.append(h("button", { class: "btn danger", onclick: () => this.purge(true) }, "Svuota cestino"));
     }
     this.tbActions.append(
       h("button", { class: "btn primary", disabled: this.importing, onclick: (e: MouseEvent) => { e.stopPropagation(); this.importMenu(e); } }, icon("import", 16), this.importing ? "Importazione…" : "Importa"),
@@ -391,7 +411,9 @@ class App {
       ["Esporta originali…", () => this.exportSel(sel)],
       ["Esporta con le modifiche (JPEG)…", () => this.exportSel(sel, true)],
       "-",
-      this.inTrash ? ["Ripristina", () => this.trashSel(true)] : ["Elimina", () => this.trashSel(false)],
+      ...(this.inTrash
+        ? [["Ripristina", () => this.trashSel(true)], ["Elimina definitivamente…", () => this.purge(false)]] as MenuEntry[]
+        : [["Elimina", () => this.trashSel(false)]] as MenuEntry[]),
     );
     this.menu(e, entries);
   }
@@ -494,7 +516,7 @@ class App {
       bar.style.width = `${pct}%`;
       label.textContent = `${p.phase} ${p.total ? `${fmtInt(p.done)} / ${fmtInt(p.total)}` : ""}`;
       const saved = p.bytes_in ? Math.round(100 * (1 - p.bytes_stored / p.bytes_in)) : 0;
-      detail.textContent = `${p.imported} nuovi · ${p.duplicates} già presenti · ${p.failed} errori · ${formatBytes(p.bytes_in)} → ${formatBytes(p.bytes_stored)}${saved > 0 ? ` (−${saved}%)` : ""}`;
+      detail.textContent = `${p.imported} nuovi · ${p.duplicates} già presenti${p.skipped ? ` · ${p.skipped} eliminati in passato` : ""} · ${p.failed} errori · ${formatBytes(p.bytes_in)} → ${formatBytes(p.bytes_stored)}${saved > 0 ? ` (−${saved}%)` : ""}`;
       // Aggiorna la griglia ogni tanto durante l'import.
       if (!refreshing && Date.now() - lastRefresh > IMPORT_REFRESH_MS && this.view.kind !== "map") {
         refreshing = true;

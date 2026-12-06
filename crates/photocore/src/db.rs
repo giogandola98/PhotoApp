@@ -70,6 +70,13 @@ CREATE TABLE IF NOT EXISTS album_assets (
 );
 CREATE INDEX IF NOT EXISTS album_assets_asset ON album_assets(asset_id);
 
+-- Elementi di Apple Foto eliminati definitivamente: un nuovo import non li riporta.
+CREATE TABLE IF NOT EXISTS tombstones (
+    source    TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    PRIMARY KEY (source, source_id)
+);
+
 CREATE TABLE IF NOT EXISTS source_map (
     source    TEXT NOT NULL,
     source_id TEXT NOT NULL,
@@ -332,6 +339,76 @@ impl Db {
         Ok(())
     }
 
+    /// Vero se l'elemento di quella sorgente è stato eliminato definitivamente.
+    pub fn is_tombstoned(&self, source: &str, source_id: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .prepare_cached("SELECT 1 FROM tombstones WHERE source=?1 AND source_id=?2")?
+            .exists(params![source, source_id])?)
+    }
+
+    /// Elementi nel cestino (tutti, o solo quelli eliminati prima di `before`).
+    pub fn trashed_ids(&self, before: Option<i64>) -> Result<Vec<i64>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id FROM assets WHERE trashed_at IS NOT NULL AND (?1 IS NULL OR trashed_at < ?1)",
+        )?;
+        let rows = stmt.query_map([before], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
+    /// Elimina definitivamente dal catalogo gli elementi indicati, con le loro
+    /// parti (video Live, versione modificata importata). Restituisce i blob
+    /// rimasti senza riferimenti, con la loro dimensione su disco: i file vanno
+    /// poi cancellati dal chiamante.
+    pub fn purge(&self, ids: &[i64]) -> Result<Vec<(String, u64)>> {
+        self.atomic(|| {
+            let ids_json = serde_json::to_string(ids)?;
+            let c = &self.conn;
+            c.execute_batch("CREATE TEMP TABLE IF NOT EXISTS purge_ids(id INTEGER PRIMARY KEY); DELETE FROM purge_ids;")?;
+            c.execute("INSERT OR IGNORE INTO purge_ids SELECT value FROM json_each(?1)", [&ids_json])?;
+            // Parti collegate: clip delle Live Photo e render modificate.
+            c.execute_batch(
+                "INSERT OR IGNORE INTO purge_ids
+                   SELECT live_video_id FROM assets WHERE id IN (SELECT id FROM purge_ids) AND live_video_id IS NOT NULL;
+                 INSERT OR IGNORE INTO purge_ids
+                   SELECT r.id FROM assets r JOIN assets a ON r.hash = a.edited_hash
+                   WHERE a.id IN (SELECT id FROM purge_ids) AND r.is_component = 1;",
+            )?;
+            let hashes: Vec<String> = {
+                let mut st = c.prepare(
+                    "SELECT hash FROM assets WHERE id IN (SELECT id FROM purge_ids)
+                     UNION SELECT edited_hash FROM assets WHERE id IN (SELECT id FROM purge_ids) AND edited_hash IS NOT NULL",
+                )?;
+                let v = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+                v
+            };
+            c.execute_batch(
+                "INSERT OR IGNORE INTO tombstones SELECT source, source_id FROM source_map
+                   WHERE asset_id IN (SELECT id FROM purge_ids) AND source = 'applephotos';
+                 UPDATE assets SET live_video_id = NULL WHERE live_video_id IN (SELECT id FROM purge_ids);
+                 DELETE FROM assets WHERE id IN (SELECT id FROM purge_ids);
+                 DELETE FROM purge_ids;",
+            )?;
+            // Blob non più usati da nessun elemento (né come originale né come modifica).
+            let mut freed = Vec::new();
+            for h in hashes {
+                let used: bool = c
+                    .prepare_cached("SELECT 1 FROM assets WHERE hash=?1 OR edited_hash=?1")?
+                    .exists([&h])?;
+                if used {
+                    continue;
+                }
+                let size: Option<i64> = c
+                    .query_row("DELETE FROM blobs WHERE hash=?1 RETURNING stored_size", [&h], |r| r.get(0))
+                    .optional()?;
+                if let Some(sz) = size {
+                    freed.push((h, sz as u64));
+                }
+            }
+            Ok(freed)
+        })
+    }
+
     pub fn source_asset(&self, source: &str, source_id: &str) -> Result<Option<i64>> {
         Ok(self
             .conn
@@ -578,6 +655,31 @@ impl Db {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn purge_remembers_apple_items_and_keeps_shared_blobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("t.db")).unwrap();
+        db.insert_blob("orig", "raw", 10, 10).unwrap();
+        db.insert_blob("render", "raw", 5, 5).unwrap();
+        let mk = |h: &str| NewAsset { hash: h.into(), kind: "image".into(), filename: "a.jpg".into(), ext: "jpg".into(), taken_at: 5, ..Default::default() };
+        let (id, _) = db.insert_asset(&mk("orig"), 0).unwrap();
+        let (rid, _) = db.insert_asset(&mk("render"), 0).unwrap();
+        db.set_edited(id, "render", "jpg").unwrap();
+        db.conn.execute("UPDATE assets SET is_component=1 WHERE id=?1", [rid]).unwrap();
+        db.map_source("applephotos", "UUID-1", id).unwrap();
+        let al = db.create_album("Mare", None, false, 0, None).unwrap();
+        db.add_to_album(al, &[id]).unwrap();
+
+        let freed = db.purge(&[id]).unwrap();
+        let mut hs: Vec<_> = freed.iter().map(|(h, _)| h.as_str()).collect();
+        hs.sort();
+        assert_eq!(hs, ["orig", "render"], "originale e modifica liberati");
+        assert!(db.asset(rid).unwrap().is_none(), "la render modificata se ne va con la foto");
+        assert!(db.is_tombstoned("applephotos", "UUID-1").unwrap());
+        assert!(db.source_asset("applephotos", "UUID-1").unwrap().is_none());
+        assert_eq!(db.grid(Filter::Album(al)).unwrap().len(), 0);
+    }
 
     #[test]
     fn albums_reference_without_duplication() {

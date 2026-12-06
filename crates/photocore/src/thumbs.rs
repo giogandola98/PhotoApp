@@ -3,7 +3,7 @@
 //! - JPEG/PNG/TIFF/WebP/GIF/BMP: decodifica con `image`.
 //! - RAW: anteprima JPEG incorporata via `rawler` (veloce), altrimenti sviluppo completo.
 //! - HEIC/AVIF: `sips` su macOS, altrimenti `ffmpeg` se presente.
-//! - Video: fotogramma con `ffmpeg` se presente.
+//! - Video: Quick Look su macOS, altrimenti un fotogramma con `ffmpeg` se presente.
 
 use crate::meta::Kind;
 use anyhow::{anyhow, bail, Context, Result};
@@ -97,14 +97,17 @@ fn via_command(path: &Path, max: u32, video: bool) -> Result<DynamicImage> {
     let out_path = out.path().to_path_buf();
     let mut ok = false;
     if cfg!(target_os = "macos") && !video {
-        ok = Command::new("sips")
-            .args(["-s", "format", "jpeg", "-Z", &max.to_string()])
-            .arg(path)
-            .arg("--out")
-            .arg(&out_path)
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false);
+        ok = run_with_timeout(
+            Command::new("sips").args(["-s", "format", "jpeg", "-Z", &max.to_string()]).arg(path).arg("--out").arg(&out_path),
+            TOOL_TIMEOUT_SECS,
+        );
+    }
+    if !ok && cfg!(target_os = "macos") {
+        // Quick Look (già presente su ogni Mac): miniature di video e HEIC
+        // senza dover installare ffmpeg.
+        if let Ok(img) = via_quicklook(path, max) {
+            return Ok(img);
+        }
     }
     if !ok {
         let mut cmd = Command::new("ffmpeg");
@@ -112,19 +115,50 @@ fn via_command(path: &Path, max: u32, video: bool) -> Result<DynamicImage> {
         if video {
             cmd.args(["-ss", "0.5"]);
         }
-        ok = cmd
-            .arg("-i")
-            .arg(path)
-            .args(["-frames:v", "1", "-vf", &format!("scale='min({max},iw)':-2")])
-            .arg(&out_path)
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false);
+        cmd.arg("-i").arg(path).args(["-frames:v", "1", "-vf", &format!("scale='min({max},iw)':-2")]).arg(&out_path);
+        ok = run_with_timeout(&mut cmd, TOOL_TIMEOUT_SECS);
     }
     if !ok {
         bail!("nessun convertitore disponibile per {}", path.display());
     }
     Ok(image::open(&out_path)?)
+}
+
+/// Esegue un programma esterno con un tempo massimo: un file danneggiato non
+/// deve bloccare un import (Quick Look, per esempio, può restare appeso).
+fn run_with_timeout(cmd: &mut Command, secs: u64) -> bool {
+    use std::process::Stdio;
+    let Ok(mut child) = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else {
+        return false;
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(25)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
+const TOOL_TIMEOUT_SECS: u64 = 30;
+
+fn via_quicklook(path: &Path, max: u32) -> Result<DynamicImage> {
+    let dir = tempfile::tempdir()?;
+    let ok = run_with_timeout(
+        Command::new("qlmanage").args(["-t", "-s", &max.to_string(), "-o"]).arg(dir.path()).arg(path),
+        TOOL_TIMEOUT_SECS,
+    );
+    // qlmanage scrive "<nome file>.png" nella cartella indicata.
+    let out = std::fs::read_dir(dir.path())?.flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|e| e == "png"));
+    match out {
+        Some(p) if ok => Ok(image::open(p)?),
+        _ => bail!("Quick Look non ha prodotto una miniatura per {}", path.display()),
+    }
 }
 
 /// Produce un'immagine ridimensionata (lato lungo <= `max`).
