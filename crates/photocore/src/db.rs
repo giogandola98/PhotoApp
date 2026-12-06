@@ -1,0 +1,526 @@
+//! Catalogo SQLite: metadati, album (solo riferimenti), mappatura sorgenti.
+
+use anyhow::Result;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::Serialize;
+use std::path::Path;
+
+const SCHEMA: &str = r#"
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+
+CREATE TABLE IF NOT EXISTS blobs (
+    hash        TEXT PRIMARY KEY,
+    codec       TEXT NOT NULL,
+    orig_size   INTEGER NOT NULL,
+    stored_size INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS assets (
+    id            INTEGER PRIMARY KEY,
+    hash          TEXT NOT NULL UNIQUE REFERENCES blobs(hash),
+    kind          TEXT NOT NULL,              -- image | raw | video
+    filename      TEXT NOT NULL,
+    ext           TEXT NOT NULL,
+    width         INTEGER,
+    height        INTEGER,
+    orientation   INTEGER,
+    taken_at      INTEGER NOT NULL,           -- secondi, ora locale "naive"
+    tz_offset     INTEGER,                    -- secondi rispetto a UTC, se noto
+    lat           REAL,
+    lon           REAL,
+    make          TEXT,
+    model         TEXT,
+    lens          TEXT,
+    duration_ms   INTEGER,
+    favorite      INTEGER NOT NULL DEFAULT 0,
+    hidden        INTEGER NOT NULL DEFAULT 0,
+    trashed_at    INTEGER,
+    imported_at   INTEGER NOT NULL,
+    title         TEXT,
+    caption       TEXT,
+    live_video_id INTEGER REFERENCES assets(id),   -- Live Photo: foto -> clip
+    is_component  INTEGER NOT NULL DEFAULT 0,      -- clip di Live Photo, non in griglia
+    edited_hash   TEXT REFERENCES blobs(hash),     -- versione modificata importata
+    edited_ext    TEXT,
+    adjustments   TEXT                             -- modifiche non distruttive (JSON)
+);
+CREATE INDEX IF NOT EXISTS assets_taken ON assets(taken_at DESC);
+CREATE INDEX IF NOT EXISTS assets_geo ON assets(lat, lon) WHERE lat IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS albums (
+    id          INTEGER PRIMARY KEY,
+    name        TEXT NOT NULL,
+    parent_id   INTEGER REFERENCES albums(id) ON DELETE CASCADE,
+    is_folder   INTEGER NOT NULL DEFAULT 0,
+    created_at  INTEGER NOT NULL,
+    position    INTEGER NOT NULL DEFAULT 0,
+    source_uuid TEXT UNIQUE
+);
+
+CREATE TABLE IF NOT EXISTS album_assets (
+    album_id INTEGER NOT NULL REFERENCES albums(id) ON DELETE CASCADE,
+    asset_id INTEGER NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+    position INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (album_id, asset_id)
+);
+CREATE INDEX IF NOT EXISTS album_assets_asset ON album_assets(asset_id);
+
+CREATE TABLE IF NOT EXISTS source_map (
+    source    TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    asset_id  INTEGER NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+    PRIMARY KEY (source, source_id)
+);
+"#;
+
+/// Dati di un nuovo asset da inserire.
+#[derive(Debug, Clone, Default)]
+pub struct NewAsset {
+    pub hash: String,
+    pub kind: String,
+    pub filename: String,
+    pub ext: String,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub orientation: Option<u16>,
+    pub taken_at: i64,
+    pub tz_offset: Option<i32>,
+    pub lat: Option<f64>,
+    pub lon: Option<f64>,
+    pub make: Option<String>,
+    pub model: Option<String>,
+    pub lens: Option<String>,
+    pub duration_ms: Option<u64>,
+    pub favorite: bool,
+    pub hidden: bool,
+    pub title: Option<String>,
+    pub caption: Option<String>,
+}
+
+/// Riga compatta per la griglia (serializzata come array per leggerezza).
+#[derive(Debug, Clone, Serialize)]
+pub struct GridItem(
+    pub i64,         // id
+    pub i64,         // taken_at
+    pub u32,         // width
+    pub u32,         // height
+    pub &'static str, // kind
+    pub bool,        // favorite
+    pub bool,        // live photo
+);
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MapPoint(pub i64, pub f64, pub f64); // id, lat, lon
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AssetDetail {
+    pub id: i64,
+    pub hash: String,
+    pub kind: String,
+    pub filename: String,
+    pub ext: String,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub taken_at: i64,
+    pub lat: Option<f64>,
+    pub lon: Option<f64>,
+    pub make: Option<String>,
+    pub model: Option<String>,
+    pub lens: Option<String>,
+    pub duration_ms: Option<u64>,
+    pub favorite: bool,
+    pub codec: String,
+    pub orig_size: u64,
+    pub stored_size: u64,
+    pub live_video_id: Option<i64>,
+    pub edited_hash: Option<String>,
+    pub edited_ext: Option<String>,
+    pub orientation: Option<u16>,
+    pub adjustments: Option<String>,
+    pub albums: Vec<i64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Album {
+    pub id: i64,
+    pub name: String,
+    pub parent_id: Option<i64>,
+    pub is_folder: bool,
+    pub count: i64,
+    pub cover: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Stats {
+    pub assets: i64,
+    pub photos: i64,
+    pub videos: i64,
+    pub raws: i64,
+    pub orig_bytes: i64,
+    pub stored_bytes: i64,
+    pub geotagged: i64,
+}
+
+/// Filtro per la griglia.
+#[derive(Debug, Clone, Copy)]
+pub enum Filter {
+    All,
+    Favorites,
+    Videos,
+    Raw,
+    Hidden,
+    Trash,
+    Album(i64),
+}
+
+pub struct Db {
+    pub conn: Connection,
+}
+
+fn kind_static(k: &str) -> &'static str {
+    match k {
+        "video" => "video",
+        "raw" => "raw",
+        _ => "image",
+    }
+}
+
+impl Db {
+    pub fn open(path: &Path) -> Result<Self> {
+        let conn = Connection::open(path)?;
+        conn.execute_batch(SCHEMA)?;
+        conn.execute(
+            "INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', '1')",
+            [],
+        )?;
+        Ok(Self { conn })
+    }
+
+    pub fn insert_blob(&self, hash: &str, codec: &str, orig: u64, stored: u64) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO blobs(hash, codec, orig_size, stored_size) VALUES (?1,?2,?3,?4)",
+            params![hash, codec, orig as i64, stored as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn blob_codec(&self, hash: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row("SELECT codec FROM blobs WHERE hash=?1", [hash], |r| r.get(0))
+            .optional()?)
+    }
+
+    pub fn asset_id_by_hash(&self, hash: &str) -> Result<Option<i64>> {
+        Ok(self
+            .conn
+            .query_row("SELECT id FROM assets WHERE hash=?1", [hash], |r| r.get(0))
+            .optional()?)
+    }
+
+    /// Inserisce l'asset; se lo stesso contenuto esiste già restituisce l'id esistente.
+    pub fn insert_asset(&self, a: &NewAsset, now: i64) -> Result<(i64, bool)> {
+        if let Some(id) = self.asset_id_by_hash(&a.hash)? {
+            return Ok((id, false));
+        }
+        self.conn.execute(
+            "INSERT INTO assets(hash, kind, filename, ext, width, height, orientation, taken_at,
+               tz_offset, lat, lon, make, model, lens, duration_ms, favorite, hidden,
+               imported_at, title, caption)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)",
+            params![
+                a.hash, a.kind, a.filename, a.ext, a.width, a.height, a.orientation, a.taken_at,
+                a.tz_offset, a.lat, a.lon, a.make, a.model, a.lens,
+                a.duration_ms.map(|d| d as i64), a.favorite, a.hidden, now, a.title, a.caption
+            ],
+        )?;
+        Ok((self.conn.last_insert_rowid(), true))
+    }
+
+    pub fn link_live(&self, photo_id: i64, video_id: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE assets SET live_video_id=?2 WHERE id=?1",
+            params![photo_id, video_id],
+        )?;
+        self.conn
+            .execute("UPDATE assets SET is_component=1 WHERE id=?1", params![video_id])?;
+        Ok(())
+    }
+
+    pub fn set_edited(&self, asset_id: i64, edited_hash: &str, ext: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE assets SET edited_hash=?2, edited_ext=?3 WHERE id=?1",
+            params![asset_id, edited_hash, ext],
+        )?;
+        Ok(())
+    }
+
+    pub fn map_source(&self, source: &str, source_id: &str, asset_id: i64) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO source_map(source, source_id, asset_id) VALUES (?1,?2,?3)",
+            params![source, source_id, asset_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn source_asset(&self, source: &str, source_id: &str) -> Result<Option<i64>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT asset_id FROM source_map WHERE source=?1 AND source_id=?2",
+                params![source, source_id],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn grid(&self, filter: Filter) -> Result<Vec<GridItem>> {
+        let base = "SELECT a.id, a.taken_at, COALESCE(a.width,0), COALESCE(a.height,0), a.kind,
+                           a.favorite, a.live_video_id IS NOT NULL FROM assets a";
+        let (sql, arg): (String, Option<i64>) = match filter {
+            Filter::All => (format!("{base} WHERE a.trashed_at IS NULL AND a.hidden=0 AND a.is_component=0 ORDER BY a.taken_at DESC, a.id DESC"), None),
+            Filter::Favorites => (format!("{base} WHERE a.trashed_at IS NULL AND a.favorite=1 AND a.is_component=0 ORDER BY a.taken_at DESC"), None),
+            Filter::Videos => (format!("{base} WHERE a.trashed_at IS NULL AND a.hidden=0 AND a.kind='video' AND a.is_component=0 ORDER BY a.taken_at DESC"), None),
+            Filter::Raw => (format!("{base} WHERE a.trashed_at IS NULL AND a.hidden=0 AND a.kind='raw' ORDER BY a.taken_at DESC"), None),
+            Filter::Hidden => (format!("{base} WHERE a.trashed_at IS NULL AND a.hidden=1 ORDER BY a.taken_at DESC"), None),
+            Filter::Trash => (format!("{base} WHERE a.trashed_at IS NOT NULL ORDER BY a.trashed_at DESC"), None),
+            Filter::Album(id) => (format!("{base} JOIN album_assets aa ON aa.asset_id=a.id WHERE aa.album_id=?1 AND a.trashed_at IS NULL ORDER BY a.taken_at ASC"), Some(id)),
+        };
+        let mut stmt = self.conn.prepare_cached(&sql)?;
+        let map = |r: &rusqlite::Row| -> rusqlite::Result<GridItem> {
+            let kind: String = r.get(4)?;
+            Ok(GridItem(r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, kind_static(&kind), r.get(5)?, r.get(6)?))
+        };
+        let rows = match arg {
+            Some(id) => stmt.query_map([id], map)?.collect::<rusqlite::Result<Vec<_>>>()?,
+            None => stmt.query_map([], map)?.collect::<rusqlite::Result<Vec<_>>>()?,
+        };
+        Ok(rows)
+    }
+
+    pub fn map_points(&self) -> Result<Vec<MapPoint>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id, lat, lon FROM assets WHERE lat IS NOT NULL AND trashed_at IS NULL
+             AND hidden=0 AND is_component=0",
+        )?;
+        let rows = stmt
+            .query_map([], |r| Ok(MapPoint(r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn asset(&self, id: i64) -> Result<Option<AssetDetail>> {
+        let d = self
+            .conn
+            .query_row(
+                "SELECT a.id, a.hash, a.kind, a.filename, a.ext, a.width, a.height, a.taken_at,
+                        a.lat, a.lon, a.make, a.model, a.lens, a.duration_ms, a.favorite,
+                        b.codec, b.orig_size, b.stored_size, a.live_video_id, a.edited_hash,
+                        a.adjustments, a.edited_ext, a.orientation
+                 FROM assets a JOIN blobs b ON b.hash=a.hash WHERE a.id=?1",
+                [id],
+                |r| {
+                    Ok(AssetDetail {
+                        id: r.get(0)?,
+                        hash: r.get(1)?,
+                        kind: r.get(2)?,
+                        filename: r.get(3)?,
+                        ext: r.get(4)?,
+                        width: r.get(5)?,
+                        height: r.get(6)?,
+                        taken_at: r.get(7)?,
+                        lat: r.get(8)?,
+                        lon: r.get(9)?,
+                        make: r.get(10)?,
+                        model: r.get(11)?,
+                        lens: r.get(12)?,
+                        duration_ms: r.get::<_, Option<i64>>(13)?.map(|v| v as u64),
+                        favorite: r.get(14)?,
+                        codec: r.get(15)?,
+                        orig_size: r.get::<_, i64>(16)? as u64,
+                        stored_size: r.get::<_, i64>(17)? as u64,
+                        live_video_id: r.get(18)?,
+                        edited_hash: r.get(19)?,
+                        adjustments: r.get(20)?,
+                        edited_ext: r.get(21)?,
+                        orientation: r.get(22)?,
+                        albums: vec![],
+                    })
+                },
+            )
+            .optional()?;
+        let Some(mut d) = d else { return Ok(None) };
+        let mut stmt = self.conn.prepare_cached("SELECT album_id FROM album_assets WHERE asset_id=?1")?;
+        d.albums = stmt.query_map([id], |r| r.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(Some(d))
+    }
+
+    pub fn set_favorite(&self, id: i64, fav: bool) -> Result<()> {
+        self.conn.execute("UPDATE assets SET favorite=?2 WHERE id=?1", params![id, fav])?;
+        Ok(())
+    }
+
+    pub fn set_hidden(&self, ids: &[i64], hidden: bool) -> Result<()> {
+        let mut stmt = self.conn.prepare_cached("UPDATE assets SET hidden=?2 WHERE id=?1")?;
+        for id in ids {
+            stmt.execute(params![id, hidden])?;
+        }
+        Ok(())
+    }
+
+    pub fn trash(&self, ids: &[i64], now: Option<i64>) -> Result<()> {
+        let mut stmt = self.conn.prepare_cached("UPDATE assets SET trashed_at=?2 WHERE id=?1")?;
+        for id in ids {
+            stmt.execute(params![id, now])?;
+        }
+        Ok(())
+    }
+
+    pub fn set_adjustments(&self, id: i64, json: Option<&str>) -> Result<()> {
+        self.conn.execute("UPDATE assets SET adjustments=?2 WHERE id=?1", params![id, json])?;
+        Ok(())
+    }
+
+    pub fn set_location(&self, ids: &[i64], lat: Option<f64>, lon: Option<f64>) -> Result<()> {
+        let mut stmt = self.conn.prepare_cached("UPDATE assets SET lat=?2, lon=?3 WHERE id=?1")?;
+        for id in ids {
+            stmt.execute(params![id, lat, lon])?;
+        }
+        Ok(())
+    }
+
+    // ---- Album ----
+
+    pub fn create_album(&self, name: &str, parent: Option<i64>, is_folder: bool, now: i64, source_uuid: Option<&str>) -> Result<i64> {
+        if let Some(uuid) = source_uuid {
+            if let Some(id) = self
+                .conn
+                .query_row("SELECT id FROM albums WHERE source_uuid=?1", [uuid], |r| r.get(0))
+                .optional()?
+            {
+                return Ok(id);
+            }
+        }
+        self.conn.execute(
+            "INSERT INTO albums(name, parent_id, is_folder, created_at, source_uuid) VALUES (?1,?2,?3,?4,?5)",
+            params![name, parent, is_folder, now, source_uuid],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn rename_album(&self, id: i64, name: &str) -> Result<()> {
+        self.conn.execute("UPDATE albums SET name=?2 WHERE id=?1", params![id, name])?;
+        Ok(())
+    }
+
+    pub fn delete_album(&self, id: i64) -> Result<()> {
+        // Elimina solo l'album: le foto restano nella libreria.
+        self.conn.execute("DELETE FROM albums WHERE id=?1", [id])?;
+        Ok(())
+    }
+
+    pub fn add_to_album(&self, album: i64, ids: &[i64]) -> Result<()> {
+        let next: i64 = self.conn.query_row(
+            "SELECT COALESCE(MAX(position),0)+1 FROM album_assets WHERE album_id=?1",
+            [album],
+            |r| r.get(0),
+        )?;
+        let mut stmt = self.conn.prepare_cached(
+            "INSERT OR IGNORE INTO album_assets(album_id, asset_id, position) VALUES (?1,?2,?3)",
+        )?;
+        for (i, id) in ids.iter().enumerate() {
+            stmt.execute(params![album, id, next + i as i64])?;
+        }
+        Ok(())
+    }
+
+    pub fn remove_from_album(&self, album: i64, ids: &[i64]) -> Result<()> {
+        let mut stmt =
+            self.conn.prepare_cached("DELETE FROM album_assets WHERE album_id=?1 AND asset_id=?2")?;
+        for id in ids {
+            stmt.execute(params![album, id])?;
+        }
+        Ok(())
+    }
+
+    pub fn albums(&self) -> Result<Vec<Album>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT al.id, al.name, al.parent_id, al.is_folder,
+                    (SELECT COUNT(*) FROM album_assets aa JOIN assets a ON a.id=aa.asset_id
+                       WHERE aa.album_id=al.id AND a.trashed_at IS NULL),
+                    (SELECT aa.asset_id FROM album_assets aa JOIN assets a ON a.id=aa.asset_id
+                       WHERE aa.album_id=al.id AND a.trashed_at IS NULL
+                       ORDER BY a.taken_at DESC LIMIT 1)
+             FROM albums al ORDER BY al.is_folder DESC, al.name COLLATE NOCASE",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(Album {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    parent_id: r.get(2)?,
+                    is_folder: r.get(3)?,
+                    count: r.get(4)?,
+                    cover: r.get(5)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn stats(&self) -> Result<Stats> {
+        Ok(self.conn.query_row(
+            "SELECT
+               (SELECT COUNT(*) FROM assets WHERE is_component=0),
+               (SELECT COUNT(*) FROM assets WHERE kind='image' AND is_component=0),
+               (SELECT COUNT(*) FROM assets WHERE kind='video' AND is_component=0),
+               (SELECT COUNT(*) FROM assets WHERE kind='raw'),
+               (SELECT COALESCE(SUM(orig_size),0) FROM blobs),
+               (SELECT COALESCE(SUM(stored_size),0) FROM blobs),
+               (SELECT COUNT(*) FROM assets WHERE lat IS NOT NULL)",
+            [],
+            |r| {
+                Ok(Stats {
+                    assets: r.get(0)?,
+                    photos: r.get(1)?,
+                    videos: r.get(2)?,
+                    raws: r.get(3)?,
+                    orig_bytes: r.get(4)?,
+                    stored_bytes: r.get(5)?,
+                    geotagged: r.get(6)?,
+                })
+            },
+        )?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn albums_reference_without_duplication() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("t.db")).unwrap();
+        db.insert_blob("h1", "raw", 10, 10).unwrap();
+        let a = NewAsset { hash: "h1".into(), kind: "image".into(), filename: "a.jpg".into(), ext: "jpg".into(), taken_at: 5, ..Default::default() };
+        let (id, new) = db.insert_asset(&a, 0).unwrap();
+        assert!(new);
+        let (id2, new2) = db.insert_asset(&a, 0).unwrap();
+        assert_eq!(id, id2);
+        assert!(!new2);
+        let al1 = db.create_album("Mare", None, false, 0, None).unwrap();
+        let al2 = db.create_album("Estate", None, false, 0, None).unwrap();
+        db.add_to_album(al1, &[id]).unwrap();
+        db.add_to_album(al2, &[id]).unwrap();
+        assert_eq!(db.grid(Filter::Album(al1)).unwrap().len(), 1);
+        assert_eq!(db.asset(id).unwrap().unwrap().albums.len(), 2);
+        db.delete_album(al1).unwrap();
+        assert_eq!(db.grid(Filter::All).unwrap().len(), 1);
+        assert_eq!(db.stats().unwrap().orig_bytes, 10);
+    }
+}

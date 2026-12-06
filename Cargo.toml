@@ -1,0 +1,14 @@
+[workspace]
+resolver = "2"
+members = ["crates/photocore", "src-tauri"]
+
+[profile.dev]
+# dipendenze ottimizzate anche in debug: decodifica immagini lenta altrimenti
+[profile.dev.package."*"]
+opt-level = 3
+debug = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = true

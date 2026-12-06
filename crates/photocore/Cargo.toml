@@ -1,0 +1,21 @@
+[package]
+name = "photocore"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+rusqlite = { version = "0.32", features = ["bundled"] }
+blake3 = "1"
+zstd = "0.13"
+walkdir = "2"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "tiff", "webp", "gif"] }
+nom-exif = "2"
+rawler = "0.7"
+rayon = "1"
+serde = { version = "1", features = ["derive"] }
+anyhow = "1"
+log = "0.4"
+chrono = "0.4"
+tempfile = "3"
+
+[dev-dependencies]
