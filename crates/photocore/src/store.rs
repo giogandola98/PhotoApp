@@ -276,14 +276,14 @@ impl BlobStore {
         let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
         tmp.write_all(payload)?;
         tmp.as_file().sync_all()?;
-        match tmp.persist_noclobber(dest) {
-            Ok(_) => {
+        match persist_new(tmp, dest) {
+            Ok(()) => {
                 sync_dir(dir);
                 Ok(())
             }
             // Un altro thread ha scritto lo stesso contenuto nel frattempo: va bene.
             Err(_) if dest.exists() => Ok(()),
-            Err(e) => Err(e.error.into()),
+            Err(e) => Err(e.into()),
         }
     }
 }
@@ -298,6 +298,27 @@ fn sync_dir(dir: &Path) {
     }
     #[cfg(not(unix))]
     let _ = dir;
+}
+
+/// Sposta il file temporaneo su `dest` senza sovrascrivere un file esistente.
+/// La rinomina esclusiva (`renamex_np`/`renameat2` con RENAME_EXCL) non esiste
+/// su exFAT, FAT32, NTFS via macFUSE, SMB… (errore 45 "Operation not
+/// supported" sui dischi esterni): lì si controlla l'esistenza e si rinomina.
+/// La piccola finestra tra controllo e rinomina è innocua per i blob (stesso
+/// nome = stesso contenuto) e per l'export (nomi già scelti liberi).
+pub(crate) fn persist_new(tmp: tempfile::NamedTempFile, dest: &Path) -> std::io::Result<()> {
+    match tmp.persist_noclobber(dest) {
+        Ok(_) => Ok(()),
+        Err(e) if exclusive_rename_unsupported(&e.error) && !dest.exists() => e.file.persist(dest).map(|_| ()).map_err(|e| e.error),
+        Err(e) => Err(e.error),
+    }
+}
+
+fn exclusive_rename_unsupported(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    // ENOTSUP (45 su macOS, 95 su Linux), EINVAL da alcuni driver, ENOSYS.
+    matches!(e.kind(), ErrorKind::Unsupported | ErrorKind::InvalidInput)
+        || matches!(e.raw_os_error(), Some(45) | Some(95) | Some(22) | Some(38) | Some(78))
 }
 
 #[cfg(test)]

@@ -45,7 +45,9 @@ jobs:
           echo "Cargo $cargo_v, package.json $npm_v"
           test "$cargo_v" = "$npm_v"
           if [ "${GITHUB_REF_TYPE}" = tag ]; then test "v$cargo_v" = "${GITHUB_REF_NAME}"; fi
-      - name: Vulnerabilità note nelle dipendenze
-        uses: rustsec/audit-check@v2
+      - uses: taiki-e/install-action@v2
         with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+          tool: cargo-audit
+      # Fallisce sulle vulnerabilità; le librerie "non mantenute" restano avvisi.
+      - name: Vulnerabilità note nelle dipendenze
+        run: cargo audit

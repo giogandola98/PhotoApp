@@ -221,7 +221,7 @@ fn write_image(img: &DynamicImage, target: &Path, f: Format, quality: u8) -> Res
         }
         std::io::Write::flush(&mut w)?;
     }
-    tmp.persist_noclobber(target).map_err(|e| e.error)?;
+    crate::store::persist_new(tmp, target)?;
     Ok(())
 }
 
