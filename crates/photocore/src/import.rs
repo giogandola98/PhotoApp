@@ -20,7 +20,10 @@ pub struct ImportItem {
     pub path: PathBuf,
     pub source: Option<(String, String)>, // (sorgente, id nella sorgente)
     pub filename: Option<String>,
+    /// Data di scatto (ora locale "ingenua") che prevale sull'EXIF.
     pub taken_at: Option<i64>,
+    /// Data da usare solo se il file non ne ha una propria (EXIF/video).
+    pub fallback_taken_at: Option<i64>,
     pub tz_offset: Option<i32>,
     pub lat: Option<f64>,
     pub lon: Option<f64>,
@@ -60,6 +63,35 @@ pub type ImportResult = Vec<Option<i64>>;
 const STREAM_THRESHOLD: u64 = 256 * 1024 * 1024;
 const CHUNK: usize = 48;
 
+/// Memoria massima occupata insieme dai file letti per intero durante l'import.
+const MEMORY_BUDGET: u64 = 1536 * 1024 * 1024;
+
+/// Prenotazione di memoria: aspetta finché c'è posto nel budget comune.
+/// Un file più grande del budget passa comunque, ma da solo.
+struct MemoryBudget(u64);
+
+static IN_USE: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
+static FREED: std::sync::Condvar = std::sync::Condvar::new();
+
+impl MemoryBudget {
+    fn acquire(bytes: u64) -> Self {
+        let mut used = IN_USE.lock().unwrap_or_else(|e| e.into_inner());
+        while *used > 0 && *used + bytes > MEMORY_BUDGET {
+            used = FREED.wait(used).unwrap_or_else(|e| e.into_inner());
+        }
+        *used += bytes;
+        Self(bytes)
+    }
+}
+
+impl Drop for MemoryBudget {
+    fn drop(&mut self) {
+        let mut used = IN_USE.lock().unwrap_or_else(|e| e.into_inner());
+        *used -= self.0;
+        FREED.notify_all();
+    }
+}
+
 struct Processed {
     blob: crate::store::StoredBlob,
     asset: NewAsset,
@@ -74,6 +106,9 @@ fn process(lib: &Library, item: &ImportItem) -> Result<Processed> {
     let blob = if kind == Kind::Video || size > STREAM_THRESHOLD {
         lib.store.put_file_streaming(path)?
     } else {
+        // Il file intero più i buffer di compressione: con molti file grandi
+        // (TIFF, PSD) in parallelo la memoria va contingentata.
+        let _budget = MemoryBudget::acquire(size.saturating_mul(3));
         let data = std::fs::read(path)?;
         lib.store.put_bytes(&data, &ext)?
     };
@@ -95,7 +130,10 @@ fn process(lib: &Library, item: &ImportItem) -> Result<Processed> {
             Ok(img) => {
                 let _ = thumbs::save_jpeg(&img, &thumb, 80);
             }
-            Err(e) => log::warn!("miniatura {}: {e}", path.display()),
+            Err(e) => {
+                log::warn!("miniatura {}: {e}", path.display());
+                thumbs::mark_failed(&thumb);
+            }
         }
     }
 
@@ -113,7 +151,7 @@ fn process(lib: &Library, item: &ImportItem) -> Result<Processed> {
         width: m.width,
         height: m.height,
         orientation: m.orientation,
-        taken_at: item.taken_at.or(m.taken_at).unwrap_or(mtime),
+        taken_at: item.taken_at.or(m.taken_at).or(item.fallback_taken_at).unwrap_or(mtime),
         tz_offset: item.tz_offset.or(m.tz_offset),
         lat: item.lat.or(m.lat),
         lon: item.lon.or(m.lon),
@@ -145,6 +183,9 @@ pub fn import_items(
         if cancel.load(Ordering::Relaxed) {
             break;
         }
+        // Nessun purge finché il blocco non è scritto nel catalogo: un
+        // originale già presente potrebbe sparire tra la scrittura e il commit.
+        let _gate = lib.import_guard();
         // Salta ciò che è già stato importato dalla stessa sorgente (import
         // ripetibile) e ciò che l'utente ha eliminato definitivamente.
         let state: Vec<Slot> = {
@@ -221,6 +262,28 @@ pub fn import_items(
     Ok(out)
 }
 
+/// Durata massima del video di una Live Photo abbinata per nome.
+const LIVE_MAX_MS: u64 = 6_000;
+
+/// Identità di un file importato da cartella: percorso + dimensione + data di
+/// modifica. Il solo percorso non basta: una scheda di memoria formattata e
+/// riusata ripropone gli stessi nomi (IMG_0001.JPG) con foto diverse, che
+/// altrimenti verrebbero scambiate per "già importate".
+fn folder_source_id(p: &Path) -> String {
+    let path = p.to_string_lossy();
+    match std::fs::metadata(p) {
+        Ok(md) => {
+            let mtime = md
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos());
+            format!("{path}|{}|{mtime}", md.len())
+        }
+        Err(_) => path.into_owned(),
+    }
+}
+
 /// Elenca i file supportati in una cartella (ricorsivamente), ordinati.
 pub fn scan_folder(root: &Path) -> Vec<PathBuf> {
     let mut files: Vec<PathBuf> = walkdir::WalkDir::new(root)
@@ -257,7 +320,7 @@ pub fn import_folder(
         .iter()
         .map(|p| ImportItem {
             path: p.clone(),
-            source: Some(("folder".into(), p.to_string_lossy().into_owned())),
+            source: Some(("folder".into(), folder_source_id(p))),
             ..Default::default()
         })
         .collect();
@@ -282,7 +345,11 @@ pub fn import_folder(
     let db = lib.db();
     for (photo, video) in stems.values() {
         if let (Some(p), Some(v)) = (photo, video) {
-            db.link_live(*p, *v)?;
+            // Stesso nome non basta: un video lungo accanto a una foto omonima
+            // resta un video a sé. Le Live Photo durano pochi secondi.
+            if db.duration_ms(*v)?.is_some_and(|d| d <= LIVE_MAX_MS) {
+                db.link_live(*p, *v)?;
+            }
         }
     }
     drop(db);

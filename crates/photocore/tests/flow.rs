@@ -8,6 +8,31 @@ fn write_jpeg(path: &std::path::Path, w: u32, h: u32) {
     image::codecs::jpeg::JpegEncoder::new_with_quality(&mut f, 88).encode_image(&img).unwrap();
 }
 
+/// MP4 minimo (ftyp + moov/mvhd) con la durata indicata: basta perché il
+/// lettore di metadati ne ricavi la durata.
+fn write_mp4(path: &std::path::Path, duration_ms: u32) {
+    fn boxed(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut v = ((body.len() + 8) as u32).to_be_bytes().to_vec();
+        v.extend_from_slice(kind);
+        v.extend_from_slice(body);
+        v
+    }
+    let mut mvhd = vec![0u8; 4 + 4 + 4]; // versione/flag, creazione, modifica
+    mvhd.extend_from_slice(&1000u32.to_be_bytes()); // timescale: millisecondi
+    mvhd.extend_from_slice(&duration_ms.to_be_bytes());
+    mvhd.extend_from_slice(&0x0001_0000u32.to_be_bytes()); // rate 1.0
+    mvhd.extend_from_slice(&0x0100u16.to_be_bytes()); // volume 1.0
+    mvhd.extend_from_slice(&[0; 10]);
+    for m in [0x0001_0000u32, 0, 0, 0, 0x0001_0000, 0, 0, 0, 0x4000_0000] {
+        mvhd.extend_from_slice(&m.to_be_bytes());
+    }
+    mvhd.extend_from_slice(&[0; 24]);
+    mvhd.extend_from_slice(&2u32.to_be_bytes());
+    let mut out = boxed(b"ftyp", b"isom\0\0\x02\0isommp41");
+    out.extend(boxed(b"moov", &boxed(b"mvhd", &mvhd)));
+    std::fs::write(path, out).unwrap();
+}
+
 #[test]
 fn import_edit_export() {
     let src = tempfile::tempdir().unwrap();
@@ -78,8 +103,8 @@ fn trash_purge_frees_space() {
     let libdir = tempfile::tempdir().unwrap();
     write_jpeg(&src.path().join("IMG_1.jpg"), 640, 480);
     write_jpeg(&src.path().join("altra.jpg"), 300, 200);
-    // Finto video Live accoppiato a IMG_1 (stesso nome).
-    std::fs::write(src.path().join("IMG_1.mov"), b"finto video live").unwrap();
+    // Video Live (breve) accoppiato a IMG_1 per nome.
+    write_mp4(&src.path().join("IMG_1.mov"), 2_500);
 
     let lib = Library::open(libdir.path().join("T.photoapp")).unwrap();
     import::import_folder(&lib, src.path(), &AtomicBool::new(false), &mut |_| {}).unwrap();
@@ -126,4 +151,51 @@ fn video_thumbnail_without_ffmpeg() {
     }
     let img = photocore::thumbs::render(v, photocore::meta::Kind::Video, "mov", None, 512).unwrap();
     assert!(img.width().max(img.height()) <= 512 && img.width() > 0);
+}
+
+#[test]
+fn long_video_with_same_name_is_not_a_live_photo() {
+    let src = tempfile::tempdir().unwrap();
+    let libdir = tempfile::tempdir().unwrap();
+    write_jpeg(&src.path().join("Vacanze.jpg"), 320, 240);
+    write_mp4(&src.path().join("Vacanze.mp4"), 20 * 60 * 1000);
+    let lib = Library::open(libdir.path().join("T.photoapp")).unwrap();
+    import::import_folder(&lib, src.path(), &AtomicBool::new(false), &mut |_| {}).unwrap();
+    let grid = lib.reader().grid(photocore::db::Filter::All).unwrap();
+    assert_eq!(grid.len(), 2, "il video lungo resta visibile");
+    assert!(grid.iter().all(|g| !g.6), "nessuna Live Photo");
+    assert_eq!(lib.reader().grid(photocore::db::Filter::Videos).unwrap().len(), 1);
+}
+
+#[test]
+fn reused_memory_card_imports_new_photos_with_same_names() {
+    let card = tempfile::tempdir().unwrap();
+    let libdir = tempfile::tempdir().unwrap();
+    let f = card.path().join("IMG_0001.JPG");
+    write_jpeg(&f, 400, 300);
+    let lib = Library::open(libdir.path().join("T.photoapp")).unwrap();
+    import::import_folder(&lib, card.path(), &AtomicBool::new(false), &mut |_| {}).unwrap();
+
+    // Scheda formattata: stesso nome, foto diversa.
+    std::fs::remove_file(&f).unwrap();
+    write_jpeg(&f, 500, 300);
+    let p = import::import_folder(&lib, card.path(), &AtomicBool::new(false), &mut |_| {}).unwrap();
+    assert_eq!(p.imported, 1, "la nuova foto con lo stesso nome va importata");
+    assert_eq!(lib.reader().grid(photocore::db::Filter::All).unwrap().len(), 2);
+
+    // Reimportare la stessa scheda senza cambiamenti non duplica nulla.
+    let p = import::import_folder(&lib, card.path(), &AtomicBool::new(false), &mut |_| {}).unwrap();
+    assert_eq!((p.imported, p.duplicates), (0, 1));
+}
+
+#[test]
+fn purge_ignores_items_not_in_trash() {
+    let src = tempfile::tempdir().unwrap();
+    let libdir = tempfile::tempdir().unwrap();
+    write_jpeg(&src.path().join("a.jpg"), 200, 100);
+    let lib = Library::open(libdir.path().join("T.photoapp")).unwrap();
+    import::import_folder(&lib, src.path(), &AtomicBool::new(false), &mut |_| {}).unwrap();
+    let id = lib.reader().grid(photocore::db::Filter::All).unwrap()[0].0;
+    assert_eq!(lib.purge(&[id]).unwrap(), (0, 0));
+    assert!(lib.asset(id).is_ok());
 }

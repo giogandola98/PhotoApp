@@ -97,6 +97,15 @@ fn default_library_path(app: AppHandle) -> String {
         .unwrap_or_default()
 }
 
+/// Ultima libreria usata, se non è aperta (es. disco esterno scollegato).
+#[tauri::command]
+fn offline_library(app: AppHandle, state: State<'_, AppState>) -> Option<String> {
+    if state.lib_opt().is_some() {
+        return None;
+    }
+    load_config(&app).library.map(|p| p.display().to_string())
+}
+
 #[tauri::command]
 fn apple_library_path() -> Option<String> {
     applephotos::default_library().map(|p| p.display().to_string())
@@ -292,21 +301,50 @@ fn cancel_import(state: State<'_, AppState>) {
 }
 
 #[tauri::command]
-async fn export(state: State<'_, AppState>, ids: Vec<i64>, dest: String) -> R<usize> {
+async fn export(state: State<'_, AppState>, ids: Vec<i64>, dest: String) -> R<ExportReport> {
     let lib = state.lib()?;
-    blocking(move || lib.export(&ids, &PathBuf::from(dest))).await
+    blocking(move || Ok(export_each(&lib, &ids, |l, id| l.export(&[id], &PathBuf::from(&dest))))).await
 }
 
 #[tauri::command]
-async fn export_edited(state: State<'_, AppState>, ids: Vec<i64>, dest: String) -> R<usize> {
+async fn export_edited(state: State<'_, AppState>, ids: Vec<i64>, dest: String) -> R<ExportReport> {
     let lib = state.lib()?;
-    blocking(move || lib.export_edited(&ids, &PathBuf::from(dest))).await
+    blocking(move || Ok(export_each(&lib, &ids, |l, id| l.export_edited(&[id], &PathBuf::from(&dest))))).await
+}
+
+#[derive(Serialize)]
+struct ExportReport {
+    done: usize,
+    errors: Vec<String>,
+}
+
+/// Un elemento che non si riesce a esportare non ferma gli altri.
+fn export_each(lib: &Library, ids: &[i64], f: impl Fn(&Library, i64) -> anyhow::Result<usize>) -> ExportReport {
+    let mut r = ExportReport { done: 0, errors: vec![] };
+    for &id in ids {
+        match f(lib, id) {
+            Ok(n) => r.done += n,
+            Err(err) => {
+                let name = lib.asset(id).map(|a| a.filename).unwrap_or_else(|_| format!("#{id}"));
+                r.errors.push(format!("{name}: {err:#}"));
+            }
+        }
+    }
+    r
 }
 
 #[tauri::command]
 async fn verify(state: State<'_, AppState>) -> R<Vec<String>> {
     let lib = state.lib()?;
-    blocking(move || lib.verify_all()).await
+    // Nomi dei file, non codici: è quello che l'utente può riconoscere.
+    blocking(move || {
+        let bad = lib.verify_all()?;
+        let db = lib.reader();
+        bad.iter()
+            .map(|h| Ok(db.filename_for_hash(h)?.unwrap_or_else(|| h[..12.min(h.len())].to_string())))
+            .collect()
+    })
+    .await
 }
 
 #[tauri::command]
@@ -373,7 +411,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            library_info, default_library_path, apple_library_path, open_library, grid, grid_ids, map_points,
+            library_info, default_library_path, offline_library, apple_library_path, open_library, grid, grid_ids, map_points,
             asset, albums, create_album, rename_album, delete_album, add_to_album, remove_from_album,
             set_favorite, set_hidden, trash, purge, empty_trash, set_adjustments, set_location, import_folder,
             import_apple, cancel_import, export, export_edited, verify, external_editors, open_in_editor

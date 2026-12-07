@@ -313,9 +313,18 @@ pub fn import_apple_photos(
             }
             continue;
         };
-        let taken_at = a.date.map(|d| d as i64 + APPLE_EPOCH + a.tz_offset.unwrap_or(0) as i64);
+        // Con il fuso noto la data di Apple è affidabile e prevale (può essere
+        // stata corretta a mano). Senza fuso è solo UTC: meglio l'EXIF, e in
+        // mancanza di quello l'ora locale di questo computer.
+        let utc = a.date.map(|d| d as i64 + APPLE_EPOCH);
+        let (taken_at, fallback_taken_at) = match (utc, a.tz_offset) {
+            (Some(t), Some(off)) => (Some(t + off as i64), None),
+            (Some(t), None) => (None, Some(utc_to_local_naive(t))),
+            _ => (None, None),
+        };
         let base = ImportItem {
             taken_at,
+            fallback_taken_at,
             tz_offset: a.tz_offset,
             lat: a.lat,
             lon: a.lon,
@@ -441,4 +450,13 @@ pub fn import_apple_photos(
     on_progress(&progress);
     report.progress = progress;
     Ok(report)
+}
+
+/// Secondi UTC → ora locale "ingenua" (come l'EXIF), col fuso di questo computer.
+fn utc_to_local_naive(t: i64) -> i64 {
+    use chrono::{Offset, TimeZone};
+    let off = chrono::DateTime::from_timestamp(t, 0)
+        .map(|d| chrono::Local.offset_from_utc_datetime(&d.naive_utc()).fix().local_minus_utc())
+        .unwrap_or(0);
+    t + off as i64
 }

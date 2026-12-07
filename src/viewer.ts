@@ -118,7 +118,9 @@ export class Viewer {
       // Precarica le foto vicine.
       for (const d of [1, -1]) {
         const id = this.ids[this.index + d];
-        if (id) new Image().src = media.view(id);
+        // Stesso URL che userà la vista (con la versione modificata), così il
+        // precaricamento non va sprecato.
+        if (id) api.asset(id).then((n) => { new Image().src = media.view(id, n.edited_hash ?? ""); }).catch(() => {});
       }
     }
     this.renderSide();

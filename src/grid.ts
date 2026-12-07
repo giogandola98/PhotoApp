@@ -72,7 +72,7 @@ export class Grid {
   ids() { return this.idList; }
   selectedIds() { return [...this.selection]; }
 
-  setItems(items: GridItem[], opts: { headers?: boolean; keepScroll?: boolean; scrollToEnd?: boolean } = {}) {
+  setItems(items: GridItem[], opts: { headers?: boolean; keepScroll?: boolean } = {}) {
     const prev = this.el.scrollTop;
     const lastId = this.lastClicked >= 0 ? this.items[this.lastClicked]?.[0] : undefined;
     this.items = items;
@@ -87,9 +87,7 @@ export class Grid {
     this.lastClicked = opts.keepScroll && lastId !== undefined ? ids.get(lastId) ?? -1 : -1;
     // Le celle esistenti vengono riusate da render() se la chiave non cambia.
     this.layout();
-    if (opts.keepScroll) this.el.scrollTop = prev;
-    else if (opts.scrollToEnd) this.el.scrollTop = this.el.scrollHeight;
-    else this.el.scrollTop = 0;
+    this.el.scrollTop = opts.keepScroll ? prev : 0;
     this.render();
     this.onSelect();
   }

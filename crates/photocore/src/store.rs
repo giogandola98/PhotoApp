@@ -196,6 +196,7 @@ impl BlobStore {
             fs::create_dir_all(dest.parent().unwrap())?;
             tmp.as_file().sync_all()?;
             tmp.persist(&dest).context("persist blob")?;
+            sync_dir(dest.parent().unwrap());
         }
         Ok(StoredBlob { hash, codec: Codec::Raw, orig_size: total, stored_size: total, new })
     }
@@ -247,12 +248,27 @@ impl BlobStore {
         tmp.write_all(payload)?;
         tmp.as_file().sync_all()?;
         match tmp.persist_noclobber(dest) {
-            Ok(_) => Ok(()),
+            Ok(_) => {
+                sync_dir(dir);
+                Ok(())
+            }
             // Un altro thread ha scritto lo stesso contenuto nel frattempo: va bene.
             Err(_) if dest.exists() => Ok(()),
             Err(e) => Err(e.error.into()),
         }
     }
+}
+
+/// Rende durevole la rinomina appena fatta: senza, un'interruzione di
+/// corrente può far sparire il file anche se il catalogo lo registra già.
+/// Su Windows le cartelle non si possono aprire così: lì non serve.
+fn sync_dir(dir: &Path) {
+    #[cfg(unix)]
+    if let Ok(d) = fs::File::open(dir) {
+        let _ = d.sync_all();
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
 }
 
 #[cfg(test)]

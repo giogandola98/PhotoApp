@@ -30,6 +30,7 @@ export interface Progress {
   bytes_in: number; bytes_stored: number; current: string; errors: string[]; skipped: number;
 }
 export interface AppleReport { progress: Progress; missing_originals: number; albums: number; live_photos: number; edited: number; missing_examples: string[] }
+export interface ExportReport { done: number; errors: string[] }
 export interface Editor { id: string; name: string; path: string }
 
 export type FilterName = "all" | "favorites" | "videos" | "raw" | "hidden" | "trash";
@@ -40,6 +41,8 @@ export const api = {
   gridIds: (ids: number[]) => invoke<GridItem[]>("grid_ids", { ids }),
   libraryInfo: () => invoke<LibraryInfo | null>("library_info").then(withLib),
   defaultLibraryPath: () => invoke<string>("default_library_path"),
+  /** Ultima libreria usata che ora non è raggiungibile (disco scollegato). */
+  offlineLibrary: () => invoke<string | null>("offline_library"),
   appleLibraryPath: () => invoke<string | null>("apple_library_path"),
   /** `create=false`: errore se il percorso non è già una libreria. */
   openLibrary: (path: string, create = true) => invoke<LibraryInfo>("open_library", { path, create }).then(withLib),
@@ -60,8 +63,8 @@ export const api = {
   importFolder: (path: string) => invoke<Progress>("import_folder", { path }),
   importApple: (path?: string | null) => invoke<AppleReport>("import_apple", { path: path ?? null }),
   cancelImport: () => invoke<void>("cancel_import"),
-  export: (ids: number[], dest: string) => invoke<number>("export", { ids, dest }),
-  exportEdited: (ids: number[], dest: string) => invoke<number>("export_edited", { ids, dest }),
+  export: (ids: number[], dest: string) => invoke<ExportReport>("export", { ids, dest }),
+  exportEdited: (ids: number[], dest: string) => invoke<ExportReport>("export_edited", { ids, dest }),
   verify: () => invoke<string[]>("verify"),
   externalEditors: () => invoke<Editor[]>("external_editors"),
   openInEditor: (id: number, editor: string) => invoke<void>("open_in_editor", { id, editor }),

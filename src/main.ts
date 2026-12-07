@@ -58,9 +58,38 @@ class App {
     this.setupDragDrop();
 
     this.info = await api.libraryInfo();
-    if (!this.info) return this.welcome();
+    if (!this.info) {
+      const offline = await api.offlineLibrary();
+      return offline ? this.offline(offline) : this.welcome();
+    }
     await this.loadAlbums();
     this.go(this.view);
+  }
+
+  /** L'ultima libreria non è raggiungibile: non proporre di crearne una nuova. */
+  private offline(path: string) {
+    const retry = async () => {
+      try {
+        this.info = await api.openLibrary(path, false);
+        await this.loadAlbums();
+        this.go({ kind: "filter", filter: "all" });
+      } catch {
+        dialog.alert("Libreria ancora non raggiungibile", `Controlla che il disco sia collegato e che la cartella esista:\n${path}`);
+      }
+    };
+    this.sidebar.replaceChildren();
+    this.toolbar.replaceChildren();
+    this.content.replaceChildren(
+      h("div", { class: "welcome" },
+        h("img", { src: "/icon.svg", class: "welcome-icon" }),
+        h("h1", {}, "Libreria non raggiungibile"),
+        h("p", {}, "L'ultima libreria usata si trova in una posizione che ora non è disponibile, probabilmente un disco esterno scollegato. Le tue foto non sono state toccate."),
+        h("p", { class: "muted" }, path),
+        h("div", { class: "row" },
+          h("button", { class: "btn primary", onclick: retry }, "Riprova"),
+          h("button", { class: "btn", onclick: () => this.welcome() }, "Usa un'altra libreria…")),
+      ),
+    );
   }
 
   // ---------- Schermata iniziale ----------
@@ -137,7 +166,7 @@ class App {
       await map.show();
       return;
     }
-    this.content.replaceChildren(this.grid.el);
+    if (this.grid.el.parentElement !== this.content || this.content.childElementCount > 1) this.content.replaceChildren(this.grid.el);
     await this.refresh(false);
     this.grid.el.focus();
   }
@@ -154,11 +183,16 @@ class App {
     else if (view.kind === "ids") items = await api.gridIds(view.ids);
     else items = await api.grid(view.filter);
     if (seq !== this.refreshSeq || view !== this.view) return;
-    // Come in Apple Foto: dal più vecchio al più recente, si parte dal fondo.
-    const chronological = view.kind !== "album" && !(view.kind === "filter" && view.filter === "trash");
-    if (chronological) items.reverse();
-    this.grid.setItems(items, { headers: view.kind !== "album", keepScroll, scrollToEnd: chronological && !keepScroll });
-    this.content.replaceChildren(this.grid.el, ...(items.length ? [] : [this.emptyState()]));
+    // Il catalogo restituisce già dal più recente al più vecchio: le foto
+    // nuove stanno in cima e la vista parte dall'alto.
+    // La griglia non va mai staccata dal DOM durante un aggiornamento: WebKit
+    // azzera lo scroll di un elemento rimosso e la vista resterebbe vuota.
+    if (this.grid.el.parentElement !== this.content) this.content.replaceChildren(this.grid.el);
+    this.content.querySelector(":scope > .empty")?.remove();
+    // Stesso aspetto ovunque: più recenti in cima, raggruppate per mese.
+    // Il cestino fa eccezione perché è ordinato per data di eliminazione.
+    this.grid.setItems(items, { headers: !this.inTrash, keepScroll });
+    if (!items.length) this.content.append(this.emptyState());
     this.renderToolbar();
   }
 
@@ -370,7 +404,7 @@ class App {
       const bad = await api.verify();
       dialog.alert(bad.length ? "Attenzione: originali danneggiati" : "Libreria integra",
         bad.length
-          ? `${bad.length} originali non corrispondono più a quelli importati (disco danneggiato?). Codici: ${bad.slice(0, 5).join(", ")}${bad.length > 5 ? "…" : ""}`
+          ? `${bad.length} originali mancano o non corrispondono più a quelli importati (disco danneggiato o file rimossi):\n${bad.slice(0, 10).join("\n")}${bad.length > 10 ? `\n… e altri ${bad.length - 10}` : ""}\n\nConserva i file di partenza o un backup del disco: sono l'unica copia integra di queste foto.`
           : "Tutti gli originali sono identici bit per bit a quelli importati.");
     } catch (e) {
       dialog.alert("Verifica non riuscita", String(e));
@@ -449,10 +483,18 @@ class App {
     const dir = await open({ directory: true, title: edited ? "Esporta le foto modificate in…" : "Esporta gli originali in…" });
     if (typeof dir !== "string") return;
     try {
-      const n = edited ? await api.exportEdited(ids, dir) : await api.export(ids, dir);
-      dialog.alert("Esportazione completata", edited
+      const r = edited ? await api.exportEdited(ids, dir) : await api.export(ids, dir);
+      const n = r.done;
+      const msg = edited
         ? `${n} elementi esportati. Le foto modificate sono JPEG a piena risoluzione; le altre sono gli originali identici.`
-        : `${n} originali esportati, identici bit per bit a quelli importati.`);
+        : `${n} originali esportati, identici bit per bit a quelli importati.`;
+      if (r.errors.length) {
+        const shown = r.errors.slice(0, 10).join("\n");
+        const more = r.errors.length > 10 ? `\n… e altri ${r.errors.length - 10}` : "";
+        dialog.alert("Esportazione completata con errori", `${msg}\n\n${r.errors.length} non esportati:\n${shown}${more}`);
+      } else {
+        dialog.alert("Esportazione completata", msg);
+      }
     } catch (e) { dialog.alert("Esportazione non riuscita", String(e)); }
   }
 

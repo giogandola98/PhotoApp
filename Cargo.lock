@@ -3252,7 +3252,7 @@ dependencies = [
 
 [[package]]
 name = "photoapp"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "photocore",
@@ -3268,7 +3268,7 @@ dependencies = [
 
 [[package]]
 name = "photocore"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "blake3",

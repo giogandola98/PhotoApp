@@ -15,7 +15,7 @@ use crate::store::{BlobStore, Codec};
 use crate::thumbs;
 use anyhow::{anyhow, Context, Result};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard};
 
 pub struct Library {
     pub root: PathBuf,
@@ -24,6 +24,10 @@ pub struct Library {
     /// Connessioni di sola lettura per le richieste dell'interfaccia.
     readers: Vec<Mutex<Db>>,
     pub store: BlobStore,
+    /// Import (condiviso) ed eliminazione definitiva (esclusiva) non si
+    /// sovrappongono: un import che trova un originale già presente non deve
+    /// vederselo cancellare da un purge prima di aver scritto il catalogo.
+    store_gate: RwLock<()>,
 }
 
 /// File su disco con i byte originali; se temporaneo viene cancellato al drop.
@@ -48,7 +52,12 @@ impl Library {
         let db = Db::open(&path).context("apertura catalogo")?;
         let readers = (0..3).map(|_| Db::open_reader(&path).map(Mutex::new)).collect::<Result<_>>()?;
         let store = BlobStore::new(root.join("originals"))?;
-        Ok(Self { root, db: Mutex::new(db), readers, store })
+        Ok(Self { root, db: Mutex::new(db), readers, store, store_gate: RwLock::new(()) })
+    }
+
+    /// Da tenere per tutta la scrittura di un blocco di import.
+    pub(crate) fn import_guard(&self) -> RwLockReadGuard<'_, ()> {
+        self.store_gate.read().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn db(&self) -> MutexGuard<'_, Db> {
@@ -109,8 +118,16 @@ impl Library {
         let (hash, ext, kind, orientation) = Self::display(&a);
         let base = self.thumb_path(&hash);
         if !base.exists() {
-            let m = self.materialize(&hash, &ext)?;
-            let img = thumbs::render(&m.path, kind, &ext, orientation, thumbs::THUMB_SIZE)?;
+            // Un file che non si riesce a decodificare (video rotto, formato
+            // senza ffmpeg) non va ritentato a ogni scorrimento: ogni tentativo
+            // può tenere occupato un thread fino al timeout dello strumento.
+            if thumbs::recently_failed(&base) {
+                anyhow::bail!("miniatura non disponibile");
+            }
+            let img = self
+                .materialize(&hash, &ext)
+                .and_then(|m| thumbs::render(&m.path, kind, &ext, orientation, thumbs::THUMB_SIZE))
+                .inspect_err(|_| thumbs::mark_failed(&base))?;
             thumbs::save_jpeg(&img, &base, 80)?;
         }
         let Some((json, adj)) = a.adjustments.as_deref().and_then(|j| Adjustments::parse(j).map(|x| (j, x))) else {
@@ -267,7 +284,12 @@ impl Library {
         if ids.is_empty() {
             return Ok((0, 0));
         }
-        let freed = self.db().purge(ids)?;
+        let _gate = self.store_gate.write().unwrap_or_else(|e| e.into_inner());
+        let (purged, freed) = self.db().purge(ids)?;
+        // Copie di lavoro per gli editor esterni (per id).
+        for id in &purged {
+            let _ = std::fs::remove_dir_all(self.root.join("cache/edit").join(id.to_string()));
+        }
         let mut bytes = 0;
         for (hash, size) in &freed {
             // Prima il catalogo, poi i file: un'interruzione lascia al massimo
@@ -287,7 +309,7 @@ impl Library {
                 }
             }
         }
-        Ok((ids.len(), bytes))
+        Ok((purged.len(), bytes))
     }
 
     /// Svuota il cestino: tutto, oppure solo gli elementi eliminati da più di

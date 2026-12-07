@@ -197,6 +197,12 @@ fn kind_static(k: &str) -> &'static str {
     }
 }
 
+/// Blob liberato da un purge: (hash, byte occupati sul disco).
+pub type FreedBlob = (String, u64);
+
+/// Versione del formato del catalogo che questa build sa gestire.
+pub const SCHEMA_VERSION: i64 = 1;
+
 impl Db {
     pub fn open(path: &Path) -> Result<Self> {
         let conn = Connection::open(path)?;
@@ -206,6 +212,18 @@ impl Db {
             "INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', '1')",
             [],
         )?;
+        // Un catalogo creato da una versione più nuova di PhotoApp potrebbe
+        // avere strutture che questa non conosce: meglio non toccarlo.
+        let version: i64 = conn.query_row(
+            "SELECT CAST(value AS INTEGER) FROM meta WHERE key='schema_version'",
+            [],
+            |r| r.get(0),
+        )?;
+        if version > SCHEMA_VERSION {
+            anyhow::bail!(
+                "questa libreria è stata creata con una versione più recente di PhotoApp: aggiorna l'app per aprirla"
+            );
+        }
         // Migrazioni leggere: colonne aggiunte dopo la prima versione.
         let has_col = |c: &str| -> bool {
             conn.prepare("SELECT 1 FROM pragma_table_info('assets') WHERE name=?1")
@@ -270,11 +288,15 @@ impl Db {
         if let Some(id) = self.asset_id_by_hash(&a.hash)? {
             return Ok((id, false));
         }
+        // Gli id non vanno mai riusati dopo un'eliminazione definitiva: URL
+        // delle miniature (in cache per sempre) e copie di lavoro sono per id.
         self.conn.execute(
-            "INSERT INTO assets(hash, kind, filename, ext, width, height, orientation, taken_at,
+            "INSERT INTO assets(id, hash, kind, filename, ext, width, height, orientation, taken_at,
                tz_offset, lat, lon, make, model, lens, duration_ms, favorite, hidden,
                imported_at, title, caption)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)",
+             VALUES (MAX(COALESCE((SELECT MAX(id) FROM assets), 0),
+                         COALESCE((SELECT CAST(value AS INTEGER) FROM meta WHERE key='last_asset_id'), 0)) + 1,
+                     ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)",
             params![
                 a.hash, a.kind, a.filename, a.ext, a.width, a.height, a.orientation, a.taken_at,
                 a.tz_offset, a.lat, a.lon, a.make, a.model, a.lens,
@@ -282,6 +304,28 @@ impl Db {
             ],
         )?;
         Ok((self.conn.last_insert_rowid(), true))
+    }
+
+    /// Nome del file di un elemento che usa questo blob (originale o modifica).
+    pub fn filename_for_hash(&self, hash: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT filename FROM assets WHERE hash=?1 OR edited_hash=?1 ORDER BY is_component LIMIT 1",
+                [hash],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Durata di un video, se nota.
+    pub fn duration_ms(&self, id: i64) -> Result<Option<u64>> {
+        Ok(self
+            .conn
+            .query_row("SELECT duration_ms FROM assets WHERE id=?1", [id], |r| r.get::<_, Option<i64>>(0))
+            .optional()?
+            .flatten()
+            .map(|d| d.max(0) as u64))
     }
 
     pub fn link_live(&self, photo_id: i64, video_id: i64) -> Result<()> {
@@ -360,12 +404,25 @@ impl Db {
     /// parti (video Live, versione modificata importata). Restituisce i blob
     /// rimasti senza riferimenti, con la loro dimensione su disco: i file vanno
     /// poi cancellati dal chiamante.
-    pub fn purge(&self, ids: &[i64]) -> Result<Vec<(String, u64)>> {
+    /// Elimina definitivamente gli elementi indicati **che sono nel cestino**
+    /// (gli altri vengono ignorati). Restituisce gli id eliminati (quelli
+    /// scelti, non le parti collegate) e i
+    /// blob non più usati da nessuno.
+    pub fn purge(&self, ids: &[i64]) -> Result<(Vec<i64>, Vec<FreedBlob>)> {
         self.atomic(|| {
             let ids_json = serde_json::to_string(ids)?;
             let c = &self.conn;
             c.execute_batch("CREATE TEMP TABLE IF NOT EXISTS purge_ids(id INTEGER PRIMARY KEY); DELETE FROM purge_ids;")?;
-            c.execute("INSERT OR IGNORE INTO purge_ids SELECT value FROM json_each(?1)", [&ids_json])?;
+            c.execute(
+                "INSERT OR IGNORE INTO purge_ids SELECT a.id FROM json_each(?1) j
+                   JOIN assets a ON a.id = j.value WHERE a.trashed_at IS NOT NULL",
+                [&ids_json],
+            )?;
+            let purged: Vec<i64> = {
+                let mut st = c.prepare("SELECT id FROM purge_ids")?;
+                let v = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+                v
+            };
             // Parti collegate: clip delle Live Photo e render modificate.
             c.execute_batch(
                 "INSERT OR IGNORE INTO purge_ids
@@ -385,6 +442,10 @@ impl Db {
             c.execute_batch(
                 "INSERT OR IGNORE INTO tombstones SELECT source, source_id FROM source_map
                    WHERE asset_id IN (SELECT id FROM purge_ids) AND source = 'applephotos';
+                 INSERT INTO meta(key, value)
+                   SELECT 'last_asset_id', MAX(COALESCE((SELECT MAX(id) FROM assets), 0),
+                     COALESCE((SELECT CAST(value AS INTEGER) FROM meta WHERE key='last_asset_id'), 0))
+                   ON CONFLICT(key) DO UPDATE SET value = excluded.value;
                  UPDATE assets SET live_video_id = NULL WHERE live_video_id IN (SELECT id FROM purge_ids);
                  DELETE FROM assets WHERE id IN (SELECT id FROM purge_ids);
                  DELETE FROM purge_ids;",
@@ -405,7 +466,7 @@ impl Db {
                     freed.push((h, sz as u64));
                 }
             }
-            Ok(freed)
+            Ok((purged, freed))
         })
     }
 
@@ -425,12 +486,12 @@ impl Db {
                            a.favorite, a.live_video_id IS NOT NULL, a.adj_ver FROM assets a";
         let (sql, arg): (String, Option<i64>) = match filter {
             Filter::All => (format!("{base} WHERE a.trashed_at IS NULL AND a.hidden=0 AND a.is_component=0 ORDER BY a.taken_at DESC, a.id DESC"), None),
-            Filter::Favorites => (format!("{base} WHERE a.trashed_at IS NULL AND a.favorite=1 AND a.is_component=0 ORDER BY a.taken_at DESC"), None),
-            Filter::Videos => (format!("{base} WHERE a.trashed_at IS NULL AND a.hidden=0 AND a.kind='video' AND a.is_component=0 ORDER BY a.taken_at DESC"), None),
-            Filter::Raw => (format!("{base} WHERE a.trashed_at IS NULL AND a.hidden=0 AND a.kind='raw' ORDER BY a.taken_at DESC"), None),
-            Filter::Hidden => (format!("{base} WHERE a.trashed_at IS NULL AND a.hidden=1 ORDER BY a.taken_at DESC"), None),
+            Filter::Favorites => (format!("{base} WHERE a.trashed_at IS NULL AND a.hidden=0 AND a.favorite=1 AND a.is_component=0 ORDER BY a.taken_at DESC, a.id DESC"), None),
+            Filter::Videos => (format!("{base} WHERE a.trashed_at IS NULL AND a.hidden=0 AND a.kind='video' AND a.is_component=0 ORDER BY a.taken_at DESC, a.id DESC"), None),
+            Filter::Raw => (format!("{base} WHERE a.trashed_at IS NULL AND a.hidden=0 AND a.kind='raw' ORDER BY a.taken_at DESC, a.id DESC"), None),
+            Filter::Hidden => (format!("{base} WHERE a.trashed_at IS NULL AND a.hidden=1 ORDER BY a.taken_at DESC, a.id DESC"), None),
             Filter::Trash => (format!("{base} WHERE a.trashed_at IS NOT NULL ORDER BY a.trashed_at DESC"), None),
-            Filter::Album(id) => (format!("{base} JOIN album_assets aa ON aa.asset_id=a.id WHERE aa.album_id=?1 AND a.trashed_at IS NULL ORDER BY a.taken_at ASC"), Some(id)),
+            Filter::Album(id) => (format!("{base} JOIN album_assets aa ON aa.asset_id=a.id WHERE aa.album_id=?1 AND a.trashed_at IS NULL AND a.hidden=0 ORDER BY a.taken_at DESC, a.id DESC"), Some(id)),
         };
         let mut stmt = self.conn.prepare_cached(&sql)?;
         let map = |r: &rusqlite::Row| -> rusqlite::Result<GridItem> {
@@ -605,9 +666,9 @@ impl Db {
         let mut stmt = self.conn.prepare_cached(
             "SELECT al.id, al.name, al.parent_id, al.is_folder,
                     (SELECT COUNT(*) FROM album_assets aa JOIN assets a ON a.id=aa.asset_id
-                       WHERE aa.album_id=al.id AND a.trashed_at IS NULL),
+                       WHERE aa.album_id=al.id AND a.trashed_at IS NULL AND a.hidden=0),
                     (SELECT aa.asset_id FROM album_assets aa JOIN assets a ON a.id=aa.asset_id
-                       WHERE aa.album_id=al.id AND a.trashed_at IS NULL
+                       WHERE aa.album_id=al.id AND a.trashed_at IS NULL AND a.hidden=0
                        ORDER BY a.taken_at DESC LIMIT 1)
              FROM albums al ORDER BY al.is_folder DESC, al.name COLLATE NOCASE",
         )?;
@@ -629,13 +690,13 @@ impl Db {
     pub fn stats(&self) -> Result<Stats> {
         Ok(self.conn.query_row(
             "SELECT
-               (SELECT COUNT(*) FROM assets WHERE is_component=0),
-               (SELECT COUNT(*) FROM assets WHERE kind='image' AND is_component=0),
-               (SELECT COUNT(*) FROM assets WHERE kind='video' AND is_component=0),
-               (SELECT COUNT(*) FROM assets WHERE kind='raw'),
+               (SELECT COUNT(*) FROM assets WHERE is_component=0 AND trashed_at IS NULL AND hidden=0),
+               (SELECT COUNT(*) FROM assets WHERE kind='image' AND is_component=0 AND trashed_at IS NULL AND hidden=0),
+               (SELECT COUNT(*) FROM assets WHERE kind='video' AND is_component=0 AND trashed_at IS NULL AND hidden=0),
+               (SELECT COUNT(*) FROM assets WHERE kind='raw' AND trashed_at IS NULL AND hidden=0),
                (SELECT COALESCE(SUM(orig_size),0) FROM blobs),
                (SELECT COALESCE(SUM(stored_size),0) FROM blobs),
-               (SELECT COUNT(*) FROM assets WHERE lat IS NOT NULL)",
+               (SELECT COUNT(*) FROM assets WHERE lat IS NOT NULL AND trashed_at IS NULL AND hidden=0 AND is_component=0)",
             [],
             |r| {
                 Ok(Stats {
@@ -671,7 +732,14 @@ mod tests {
         let al = db.create_album("Mare", None, false, 0, None).unwrap();
         db.add_to_album(al, &[id]).unwrap();
 
-        let freed = db.purge(&[id]).unwrap();
+        // Fuori dal cestino non si elimina nulla.
+        let (n, freed) = db.purge(&[id]).unwrap();
+        assert_eq!((n.len(), freed.len()), (0, 0));
+        assert!(db.asset(id).unwrap().is_some());
+        db.trash(&[id], Some(1)).unwrap();
+
+        let (n, freed) = db.purge(&[id]).unwrap();
+        assert_eq!(n, [id]);
         let mut hs: Vec<_> = freed.iter().map(|(h, _)| h.as_str()).collect();
         hs.sort();
         assert_eq!(hs, ["orig", "render"], "originale e modifica liberati");
@@ -702,5 +770,37 @@ mod tests {
         db.delete_album(al1).unwrap();
         assert_eq!(db.grid(Filter::All).unwrap().len(), 1);
         assert_eq!(db.stats().unwrap().orig_bytes, 10);
+    }
+
+    #[test]
+    fn ids_are_never_reused_after_purge() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("t.db")).unwrap();
+        let mk = |h: &str| NewAsset { hash: h.into(), kind: "image".into(), filename: "a.jpg".into(), ext: "jpg".into(), taken_at: 5, ..Default::default() };
+        db.insert_blob("h1", "raw", 1, 1).unwrap();
+        db.insert_blob("h2", "raw", 1, 1).unwrap();
+        let (a, _) = db.insert_asset(&mk("h1"), 0).unwrap();
+        db.trash(&[a], Some(1)).unwrap();
+        db.purge(&[a]).unwrap();
+        let (b, _) = db.insert_asset(&mk("h2"), 0).unwrap();
+        assert!(b > a, "id {b} riusato dopo il purge di {a}");
+    }
+
+    #[test]
+    fn hidden_items_stay_out_of_favorites_albums_and_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("t.db")).unwrap();
+        db.insert_blob("h1", "raw", 10, 10).unwrap();
+        let a = NewAsset { hash: "h1".into(), kind: "image".into(), filename: "a.jpg".into(), ext: "jpg".into(), taken_at: 5, favorite: true, ..Default::default() };
+        let (id, _) = db.insert_asset(&a, 0).unwrap();
+        let al = db.create_album("Mare", None, false, 0, None).unwrap();
+        db.add_to_album(al, &[id]).unwrap();
+        db.conn.execute("UPDATE assets SET hidden=1 WHERE id=?1", [id]).unwrap();
+        assert!(db.grid(Filter::Favorites).unwrap().is_empty());
+        assert!(db.grid(Filter::Album(al)).unwrap().is_empty());
+        let album = db.albums().unwrap().into_iter().find(|x| x.id == al).unwrap();
+        assert_eq!((album.count, album.cover), (0, None));
+        assert_eq!(db.stats().unwrap().assets, 0);
+        assert_eq!(db.grid(Filter::Hidden).unwrap().len(), 1);
     }
 }

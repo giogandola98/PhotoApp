@@ -147,6 +147,32 @@ fn run_with_timeout(cmd: &mut Command, secs: u64) -> bool {
 
 const TOOL_TIMEOUT_SECS: u64 = 30;
 
+/// Dopo quanto si riprova una miniatura fallita (es. ffmpeg installato poi).
+const RETRY_FAILED_SECS: u64 = 24 * 3600;
+
+fn failed_marker(thumb: &Path) -> std::path::PathBuf {
+    let stem = thumb.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    thumb.with_file_name(format!("{stem}-failed"))
+}
+
+/// Ricorda che la miniatura di questo file non si è potuta generare.
+pub fn mark_failed(thumb: &Path) {
+    let m = failed_marker(thumb);
+    if let Some(dir) = m.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(m, b"");
+}
+
+/// La miniatura è fallita da poco: inutile riprovare adesso.
+pub fn recently_failed(thumb: &Path) -> bool {
+    std::fs::metadata(failed_marker(thumb))
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age.as_secs() < RETRY_FAILED_SECS)
+}
+
 fn via_quicklook(path: &Path, max: u32) -> Result<DynamicImage> {
     let dir = tempfile::tempdir()?;
     let ok = run_with_timeout(
