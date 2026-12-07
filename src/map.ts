@@ -151,3 +151,56 @@ export class PhotoMap {
     return el;
   }
 }
+
+/**
+ * Scelta di una posizione con un clic sulla mappa (o trascinando lo spillo).
+ * Restituisce le coordinate, `"remove"` per togliere la posizione, oppure
+ * `null` se si annulla.
+ */
+export function pickLocation(lat: number | null, lon: number | null): Promise<[number, number] | "remove" | null> {
+  return new Promise((resolve) => {
+    let picked: [number, number] | null = lat != null && lon != null ? [lat, lon] : null;
+    const coords = h("span", { class: "muted pick-coords" });
+    const showCoords = () => { coords.textContent = picked ? `${picked[0].toFixed(5)}, ${picked[1].toFixed(5)}` : "Fai clic sulla mappa per scegliere il punto"; };
+    const box = h("div", { class: "pick-map" });
+    const save = h("button", { class: "btn primary", disabled: !picked, onclick: () => done(picked) }, "Salva");
+    const back = h("div", { class: "dlg-back" },
+      h("div", { class: "dlg pick", role: "dialog" },
+        h("h3", {}, "Posizione"),
+        box,
+        h("div", { class: "dlg-buttons" },
+          coords,
+          lat != null ? h("button", { class: "btn danger", onclick: () => done("remove") }, "Rimuovi") : null,
+          h("button", { class: "btn", onclick: () => done(null) }, "Annulla"),
+          save)));
+    const map = new maplibregl.Map({
+      container: box,
+      style: STYLE,
+      center: picked ? [picked[1], picked[0]] : [12.5, 42],
+      zoom: picked ? 12 : 4,
+      attributionControl: { compact: true },
+    });
+    map.addControl(new maplibregl.NavigationControl({ showCompass: false }), "top-right");
+    const marker = new maplibregl.Marker({ draggable: true, color: "#0a84ff" });
+    const place = (p: [number, number]) => {
+      picked = p;
+      marker.setLngLat([p[1], p[0]]).addTo(map);
+      save.disabled = false;
+      showCoords();
+    };
+    if (picked) place(picked);
+    marker.on("dragend", () => { const l = marker.getLngLat(); place([l.lat, l.lng]); });
+    map.on("click", (e) => place([e.lngLat.lat, e.lngLat.lng]));
+    showCoords();
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") { e.stopPropagation(); done(null); } };
+    function done(v: [number, number] | "remove" | null) {
+      document.removeEventListener("keydown", onKey, true);
+      map.remove();
+      back.remove();
+      resolve(v);
+    }
+    document.addEventListener("keydown", onKey, true);
+    document.body.append(back);
+    requestAnimationFrame(() => map.resize());
+  });
+}

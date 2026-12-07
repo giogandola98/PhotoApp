@@ -23,12 +23,33 @@ pub struct Adjustments {
     pub vignette: f32,
     pub rot: u32,
     pub flip: bool,
+    /// Raddrizzamento in gradi, dopo rotazione e ribaltamento.
+    pub angle: f32,
+    /// Ritaglio [x, y, w, h] in frazioni dell'immagine raddrizzata.
+    pub crop: Option<[f32; 4]>,
 }
 
 impl Adjustments {
     pub fn parse(json: &str) -> Option<Self> {
-        serde_json::from_str(json).ok()
+        let mut a: Self = serde_json::from_str(json).ok()?;
+        a.angle = if a.angle.is_finite() { a.angle.clamp(-45.0, 45.0) } else { 0.0 };
+        a.crop = a.crop.filter(|&[x, y, w, h]| {
+            [x, y, w, h].iter().all(|v| v.is_finite()) && w >= 0.01 && h >= 0.01 && x >= 0.0 && y >= 0.0 && x + w <= 1.0001 && y + h <= 1.0001
+        });
+        Some(a)
     }
+
+    fn crop_rect(&self) -> [f32; 4] {
+        self.crop.unwrap_or([0.0, 0.0, 1.0, 1.0])
+    }
+}
+
+/// Ingrandimento perché l'immagine ruotata copra tutto il riquadro (come
+/// `fillScale` in editor.ts).
+pub fn fill_scale(angle_deg: f32, aspect: f32) -> f32 {
+    let t = angle_deg.abs().to_radians();
+    let (c, s) = (t.cos(), t.sin());
+    (c + s / aspect).max(c + s * aspect)
 }
 
 /// Breve impronta delle regolazioni, per invalidare le miniature in cache.
@@ -117,24 +138,56 @@ fn pixel(rgb: [u8; 3], u: f32, v: f32, k: &Params, lut: &[f32; 256]) -> [u8; 3] 
     out
 }
 
-/// Applica le regolazioni (colore + rotazione/ribaltamento) e restituisce
-/// una nuova immagine RGB a 8 bit.
+/// Campionamento bilineare in coordinate normalizzate [0,1].
+fn sample(src: &RgbImage, u: f32, v: f32) -> [u8; 3] {
+    let (w, h) = src.dimensions();
+    let x = (u * w as f32 - 0.5).clamp(0.0, (w - 1) as f32);
+    let y = (v * h as f32 - 0.5).clamp(0.0, (h - 1) as f32);
+    let (x0, y0) = (x.floor() as u32, y.floor() as u32);
+    let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
+    let (fx, fy) = (x - x0 as f32, y - y0 as f32);
+    let (a, b, c, d) = (src.get_pixel(x0, y0).0, src.get_pixel(x1, y0).0, src.get_pixel(x0, y1).0, src.get_pixel(x1, y1).0);
+    let mut o = [0u8; 3];
+    for i in 0..3 {
+        let top = a[i] as f32 * (1.0 - fx) + b[i] as f32 * fx;
+        let bot = c[i] as f32 * (1.0 - fx) + d[i] as f32 * fx;
+        o[i] = (top * (1.0 - fy) + bot * fy + 0.5) as u8;
+    }
+    o
+}
+
+/// Applica le regolazioni (colore, rotazione/ribaltamento, raddrizzamento,
+/// ritaglio) e restituisce una nuova immagine RGB a 8 bit.
 pub fn apply(img: &DynamicImage, a: &Adjustments) -> RgbImage {
     let src = img.to_rgb8();
     let (w, h) = src.dimensions();
     let swap = a.rot == 90 || a.rot == 270;
     let (ow, oh) = if swap { (h, w) } else { (w, h) };
+    let [cx, cy, cw, ch] = a.crop_rect();
+    let out_w = ((ow as f32 * cw).round() as u32).max(1);
+    let out_h = ((oh as f32 * ch).round() as u32).max(1);
+    let aspect = ow as f32 / oh as f32;
+    let fill = fill_scale(a.angle, aspect);
+    let (sin, cos) = a.angle.to_radians().sin_cos();
+    let straight = a.angle != 0.0;
     let mut lut = [0f32; 256];
     for (i, v) in lut.iter_mut().enumerate() {
         *v = to_lin(i as f32 / 255.0);
     }
     let params = Params::new(a);
-    let mut out = RgbImage::new(ow, oh);
-    out.par_chunks_mut(ow as usize * 3).enumerate().for_each(|(y, row)| {
-        for x in 0..ow as usize {
-            // Stessa mappatura delle coordinate del vertex shader.
-            let mut tu = (x as f32 + 0.5) / ow as f32;
-            let tv = (y as f32 + 0.5) / oh as f32;
+    let mut out = RgbImage::new(out_w, out_h);
+    out.par_chunks_mut(out_w as usize * 3).enumerate().for_each(|(y, row)| {
+        for x in 0..out_w as usize {
+            // Stessa mappatura dello shader (sourceUv in editor.ts).
+            let qu = (x as f32 + 0.5) / out_w as f32;
+            let qv = (y as f32 + 0.5) / out_h as f32;
+            let (mut tu, mut tv) = (cx + qu * cw, cy + qv * ch);
+            if straight {
+                let (px, py) = ((tu - 0.5) * aspect, tv - 0.5);
+                let (rx, ry) = ((cos * px + sin * py) / fill, (-sin * px + cos * py) / fill);
+                tu = rx / aspect + 0.5;
+                tv = ry + 0.5;
+            }
             if a.flip {
                 tu = 1.0 - tu;
             }
@@ -144,9 +197,13 @@ pub fn apply(img: &DynamicImage, a: &Adjustments) -> RgbImage {
                 270 => (1.0 - tv, tu),
                 _ => (tu, tv),
             };
-            let sx = ((su * w as f32) as u32).min(w - 1);
-            let sy = ((sv * h as f32) as u32).min(h - 1);
-            let px = src.get_pixel(sx, sy).0;
+            let px = if straight {
+                sample(&src, su, sv)
+            } else {
+                let sx = ((su * w as f32) as u32).min(w - 1);
+                let sy = ((sv * h as f32) as u32).min(h - 1);
+                src.get_pixel(sx, sy).0
+            };
             let o = pixel(px, su, sv, &params, &lut);
             row[x * 3..x * 3 + 3].copy_from_slice(&o);
         }
@@ -176,5 +233,24 @@ mod tests {
         let out = apply(&img, &a);
         assert_eq!(out.dimensions(), (3, 6));
         assert!(out.get_pixel(1, 1).0[0] > 120);
+    }
+
+    #[test]
+    fn crop_and_straighten() {
+        // Metà sinistra nera, metà destra bianca.
+        let img = DynamicImage::ImageRgb8(RgbImage::from_fn(200, 100, |x, _| image::Rgb(if x < 100 { [0; 3] } else { [255; 3] })));
+        let a = Adjustments { crop: Some([0.5, 0.0, 0.5, 1.0]), ..Default::default() };
+        let out = apply(&img, &a);
+        assert_eq!(out.dimensions(), (100, 100));
+        assert!(out.pixels().all(|p| p.0[0] > 200), "resta solo la metà bianca");
+        // Raddrizzando, nessun angolo vuoto: i bordi hanno ancora contenuto.
+        let a = Adjustments { angle: 10.0, ..Default::default() };
+        let out = apply(&img, &a);
+        assert_eq!(out.dimensions(), (200, 100));
+        assert!(out.get_pixel(0, 0).0[0] < 50 && out.get_pixel(199, 99).0[0] > 200);
+        // JSON dell'editor.
+        let p = Adjustments::parse(r#"{"angle":3.5,"crop":[0.1,0.1,0.8,0.8]}"#).unwrap();
+        assert_eq!(p.crop, Some([0.1, 0.1, 0.8, 0.8]));
+        assert!(Adjustments::parse(r#"{"crop":[0.5,0.5,0.9,0.9]}"#).unwrap().crop.is_none(), "ritaglio fuori dai bordi scartato");
     }
 }

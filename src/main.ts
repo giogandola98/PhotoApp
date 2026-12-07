@@ -1,6 +1,6 @@
 import { open } from "@tauri-apps/plugin-dialog";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { api, h, formatBytes, fmtInt, type Album, type FilterName, type GridItem, type LibraryInfo, type Progress } from "./api";
+import { api, h, formatBytes, fmtInt, fmtInputDate, parseInputDate, type Album, type FilterName, type GridItem, type LibraryInfo, type Progress, type ExportOptions, type AlbumSort } from "./api";
 import { Grid, MIN_THUMB, MAX_THUMB } from "./grid";
 import { icon, type IconName } from "./icons";
 import { dialog } from "./dialog";
@@ -19,13 +19,15 @@ type View =
   | { kind: "filter"; filter: FilterName }
   | { kind: "album"; id: number }
   | { kind: "map" }
-  | { kind: "ids"; ids: number[]; title: string };
+  | { kind: "ids"; ids: number[]; title: string }
+  | { kind: "search"; query: string };
 
 const FILTERS: { filter: FilterName; label: string; icon: IconName }[] = [
   { filter: "all", label: "Libreria", icon: "library" },
   { filter: "favorites", label: "Preferiti", icon: "heart" },
   { filter: "videos", label: "Video", icon: "video" },
   { filter: "raw", label: "RAW", icon: "raw" },
+  { filter: "screenshots", label: "Screenshot", icon: "screenshot" },
 ];
 const OTHER: { filter: FilterName; label: string; icon: IconName }[] = [
   { filter: "hidden", label: "Nascosti", icon: "hidden" },
@@ -57,6 +59,12 @@ class App {
     document.addEventListener("click", () => document.querySelector(".menu")?.remove());
     this.setupDragDrop();
 
+    api.onIntegrityWarning((bad) => {
+      dialog.alert("Possibile problema al disco",
+        `Il controllo a campione all'avvio ha trovato ${fmtInt(bad)} originali danneggiati o mancanti. Apri Importa → «Verifica integrità della libreria…» per il controllo completo.`);
+    });
+    // Controllo aggiornamenti poco dopo l'avvio, senza disturbare se non c'è rete.
+    setTimeout(() => this.checkUpdates(false), 8000);
     this.info = await api.libraryInfo();
     if (!this.info) {
       const offline = await api.offlineLibrary();
@@ -64,6 +72,47 @@ class App {
     }
     await this.loadAlbums();
     this.go(this.view);
+  }
+
+  /** Nuova versione su GitHub: chiede se installarla (scarica, installa, riavvia). */
+  private async checkUpdates(manual: boolean) {
+    let up: Awaited<ReturnType<typeof api.checkUpdate>>;
+    try {
+      up = await api.checkUpdate();
+    } catch (e) {
+      if (manual) dialog.alert("Impossibile controllare gli aggiornamenti", String(e));
+      return;
+    }
+    if (!up) {
+      if (manual) dialog.alert("Nessun aggiornamento", "Stai usando la versione più recente di PhotoApp.");
+      return;
+    }
+    if (!manual && localStorage.getItem("update-skip") === up.version) return;
+    const notes = up.notes ? `\n\n${up.notes.slice(0, 600)}` : "";
+    const i = await dialog.choose(`PhotoApp ${up.version} è disponibile`,
+      `Vuoi installarla ora? L'app si riavvierà al termine. La libreria non viene toccata.${notes}`,
+      [{ label: "Salta questa versione" }, { label: "Più tardi" }, { label: "Installa", primary: true }]);
+    if (i === 0) localStorage.setItem("update-skip", up.version);
+    if (i !== 2) return;
+    if (this.importing) {
+      dialog.alert("Import in corso", "Installa l'aggiornamento al termine dell'importazione (menu Importa → «Cerca aggiornamenti…»).");
+      return;
+    }
+    const bar = h("div", { class: "bar-fill" });
+    const label = h("div", { class: "imp-label" }, `Download di PhotoApp ${up.version}…`);
+    const panel = h("div", { class: "import-panel" }, label, h("div", { class: "bar" }, bar));
+    document.body.append(panel);
+    const un = await api.onUpdateProgress((got, total) => {
+      if (total) bar.style.width = `${(100 * got) / total}%`;
+    });
+    try {
+      await api.installUpdate();
+    } catch (e) {
+      dialog.alert("Aggiornamento non riuscito", String(e));
+    } finally {
+      un();
+      panel.remove();
+    }
   }
 
   /** L'ultima libreria non è raggiungibile: non proporre di crearne una nuova. */
@@ -157,6 +206,7 @@ class App {
   async go(v: View) {
     if (!this.sameView(v, this.view) || v.kind === "ids") this.grid.clearSelection();
     this.view = v;
+    if (v.kind !== "search" && this.searchInput.value) { this.searchInput.value = ""; this.beforeSearch = null; }
     this.renderSidebar();
     if (v.kind === "map") {
       this.renderToolbar();
@@ -181,6 +231,7 @@ class App {
     let items: GridItem[];
     if (view.kind === "album") items = await api.grid("all", view.id);
     else if (view.kind === "ids") items = await api.gridIds(view.ids);
+    else if (view.kind === "search") items = await api.search(view.query);
     else items = await api.grid(view.filter);
     if (seq !== this.refreshSeq || view !== this.view) return;
     // Il catalogo restituisce già dal più recente al più vecchio: le foto
@@ -191,7 +242,13 @@ class App {
     this.content.querySelector(":scope > .empty")?.remove();
     // Stesso aspetto ovunque: più recenti in cima, raggruppate per mese.
     // Il cestino fa eccezione perché è ordinato per data di eliminazione.
-    this.grid.setItems(items, { headers: !this.inTrash, keepScroll });
+    // Album in ordine personalizzato: niente intestazioni per mese, riordino col trascinamento.
+    const album = view.kind === "album" ? this.albums.find((a) => a.id === view.id) : undefined;
+    const manual = album?.sort === "manual";
+    this.grid.onReorder = album && manual
+      ? (ids, before) => { void this.act(() => api.reorderAlbum(album.id, ids, before), true); }
+      : null;
+    this.grid.setItems(items, { headers: !this.inTrash && !manual, keepScroll });
     if (!items.length) this.content.append(this.emptyState());
     this.renderToolbar();
   }
@@ -204,7 +261,11 @@ class App {
             h("button", { class: "btn", onclick: () => this.importApple() }, "Importa da Apple Foto…")))
       : this.inTrash
         ? h("div", { class: "empty" }, h("h2", {}, "Il cestino è vuoto"), h("p", {}, "Gli elementi eliminati restano qui 30 giorni, poi vengono cancellati definitivamente."))
-        : h("div", { class: "empty" }, h("p", {}, "Nessun elemento"));
+        : this.view.kind === "search"
+          ? h("div", { class: "empty" }, h("h2", {}, "Nessun risultato"), h("p", {}, "Prova con un nome di file, un titolo, una fotocamera, un album, un anno (2023) o un mese (agosto)."))
+          : this.view.kind === "filter" && this.view.filter === "screenshots"
+            ? h("div", { class: "empty" }, h("h2", {}, "Nessuno screenshot"), h("p", {}, "Le catture dello schermo vengono riconosciute automaticamente durante l'import."))
+            : h("div", { class: "empty" }, h("p", {}, "Nessun elemento"));
     return msg;
   }
 
@@ -223,7 +284,10 @@ class App {
     for (const f of OTHER) other.append(this.navItem(f.label, f.icon, this.sameView(v, { kind: "filter", filter: f.filter }), () => this.go({ kind: "filter", filter: f.filter })));
 
     const albums = h("div", { class: "nav-section" },
-      h("div", { class: "nav-title" }, "Album", h("button", { class: "nav-add", title: "Nuovo album", onclick: () => this.newAlbum() }, icon("plus", 15))));
+      h("div", { class: "nav-title" }, "Album", h("button", { class: "nav-add", title: "Nuovo album o cartella", onclick: (e: MouseEvent) => {
+        e.stopPropagation();
+        this.menu(e, [["Nuovo album…", () => this.newAlbum()], ["Nuova cartella…", () => this.newAlbum(null, true)]]);
+      } }, icon("plus", 15))));
     const children = new Map<number | null, Album[]>();
     const ids = new Set(this.albums.map((a) => a.id));
     for (const a of this.albums) {
@@ -240,11 +304,22 @@ class App {
           a.is_folder ? undefined : h("span", { class: "nav-count" }, String(a.count)));
         item.style.paddingLeft = `${10 + depth * 14}px`;
         item.addEventListener("contextmenu", (e) => { e.preventDefault(); this.albumMenu(e, a); });
-        // Drop di foto dalla griglia sull'album.
-        item.addEventListener("dragover", (e) => { if (!a.is_folder) { e.preventDefault(); item.classList.add("drop"); } });
+        // Album e cartelle si trascinano dentro una cartella.
+        item.draggable = true;
+        item.addEventListener("dragstart", (e) => { e.dataTransfer?.setData("application/x-album", String(a.id)); });
+        // Drop di foto sull'album, o di un album sulla cartella.
+        const isAlbumDrag = (e: DragEvent) => e.dataTransfer?.types.includes("application/x-album") ?? false;
+        item.addEventListener("dragover", (e) => {
+          if (isAlbumDrag(e) ? a.is_folder : !a.is_folder) { e.preventDefault(); item.classList.add("drop"); }
+        });
         item.addEventListener("dragleave", () => item.classList.remove("drop"));
         item.addEventListener("drop", async (e) => {
           e.preventDefault(); item.classList.remove("drop");
+          const moved = e.dataTransfer?.getData("application/x-album");
+          if (moved) {
+            if (+moved !== a.id) await this.act(() => api.moveAlbum(+moved, a.id), true);
+            return;
+          }
           const sel = this.grid.selectedIds();
           if (sel.length) await this.act(() => api.addToAlbum(a.id, sel), true);
         });
@@ -283,6 +358,7 @@ class App {
     const v = this.view;
     if (v.kind === "map") return "Mappa";
     if (v.kind === "ids") return v.title;
+    if (v.kind === "search") return "Ricerca";
     if (v.kind === "album") return this.albums.find((a) => a.id === v.id)?.name ?? "Album";
     return [...FILTERS, ...OTHER].find((f) => f.filter === v.filter)?.label ?? "Foto";
   }
@@ -326,15 +402,45 @@ class App {
   private tbCount = h("span", { class: "muted" });
   private tbActions = h("div", { class: "tb-actions" });
   private tbKey = "";
+  private searchInput = h("input", { type: "search", class: "search-input", placeholder: "Cerca", spellcheck: false });
+  private searchTimer = 0;
+  /** Vista da cui si è partiti a cercare: ci si torna svuotando il campo. */
+  private beforeSearch: View | null = null;
   private zoomInput = h("input", { type: "range", min: String(MIN_THUMB), max: String(MAX_THUMB), class: "zoom", title: "Dimensione miniature" });
 
   private buildToolbar() {
     this.zoomInput.addEventListener("input", () => this.grid.setSize(parseFloat(this.zoomInput.value)));
+    this.searchInput.addEventListener("input", () => {
+      clearTimeout(this.searchTimer);
+      this.searchTimer = window.setTimeout(() => this.search(this.searchInput.value), 220);
+    });
+    this.searchInput.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") { this.searchInput.value = ""; this.search(""); this.grid.el.focus(); }
+      else if (e.key === "Enter") { clearTimeout(this.searchTimer); this.search(this.searchInput.value); }
+    });
     this.toolbar.replaceChildren(
       h("div", { class: "tb-title", "data-tauri-drag-region": "" }, this.tbTitle, this.tbCount),
+      h("label", { class: "search" }, icon("search", 15), this.searchInput),
       this.zoomInput,
       this.tbActions,
     );
+    // Cmd/Ctrl+F porta alla ricerca.
+    document.addEventListener("keydown", (e) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "f" && !this.viewer.isOpen) {
+        e.preventDefault(); this.searchInput.focus(); this.searchInput.select();
+      }
+    });
+  }
+
+  private search(q: string) {
+    const query = q.trim();
+    if (!query) {
+      if (this.view.kind === "search") this.go(this.beforeSearch ?? { kind: "filter", filter: "all" });
+      this.beforeSearch = null;
+      return;
+    }
+    if (this.view.kind !== "search") this.beforeSearch = this.view;
+    this.go({ kind: "search", query });
   }
 
   private renderToolbar() {
@@ -391,8 +497,76 @@ class App {
     const entries: MenuEntry[] = [["Cartella o disco…", () => this.importFolder()], "-"];
     if (def) entries.push([`Apple Foto: ${def.split(/[\\/]/).pop()}`, () => this.importApple(def)]);
     entries.push([def ? "Altra libreria di Apple Foto…" : "Libreria di Apple Foto…", () => this.importApple(undefined, true)]);
-    entries.push("-", ["Verifica integrità della libreria…", () => this.verify()]);
+    entries.push("-", ["Verifica integrità della libreria…", () => this.verify()], ["Backup del catalogo…", () => this.backupsDialog()], ["Cerca aggiornamenti…", () => this.checkUpdates(true)]);
     this.menu(e, entries);
+  }
+
+  /**
+   * Data e ora: per un solo elemento si sceglie il valore, per più elementi
+   * si spostano tutti della stessa quantità (es. fotocamera con l'ora sbagliata).
+   */
+  private async editDate(ids: number[]) {
+    if (!ids.length) return;
+    if (ids.length === 1) {
+      const a = await api.asset(ids[0]);
+      const v = await dialog.prompt("Data e ora dello scatto", fmtInputDate(a.taken_at), { message: "Formato: AAAA-MM-GG HH:MM (ora locale dello scatto).", ok: "Salva" });
+      if (v === null) return;
+      const t = parseInputDate(v);
+      if (t === null) return dialog.alert("Data non valida", "Usa il formato AAAA-MM-GG HH:MM, ad esempio 2023-08-14 18:30.");
+      return this.act(() => api.setTakenAt(ids, t));
+    }
+    const v = await dialog.prompt(`Sposta la data di ${fmtInt(ids.length)} elementi`, "+1h", {
+      message: "Di quanto spostarle, in avanti (+) o indietro (−): ad esempio +1h, -30m, +2g, -1g 3h.", ok: "Sposta" });
+    if (v === null) return;
+    // Un segno all'inizio vale per tutto: "-1g 3h" = indietro di 27 ore.
+    const text = v.replace(/−/g, "-").trim();
+    const back = text.startsWith("-");
+    let shift = 0;
+    for (const [, n, unit] of text.matchAll(/(\d+)\s*(g|d|h|m|s)/gi)) {
+      shift += +n * { g: 86400, d: 86400, h: 3600, m: 60, s: 1 }[unit.toLowerCase() as "g"];
+    }
+    if (!shift) return dialog.alert("Spostamento non valido", "Esempi: +1h, -30m, +2g.");
+    if (back) shift = -shift;
+    return this.act(() => api.setTakenAt(ids, null, shift));
+  }
+
+  /** Backup del catalogo: elenco, backup immediato, ripristino. */
+  private async backupsDialog() {
+    const list = await api.backups().catch(() => []);
+    const back = h("div", { class: "dlg-back" });
+    const close = () => back.remove();
+    const label = (n: string) => {
+      const m = n.match(/^library-(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})\d{2}-(.+)\.db$/);
+      if (!m) return n;
+      const kind: Record<string, string> = { giornaliero: "automatico", manuale: "manuale", "prima-del-ripristino": "prima di un ripristino", danneggiato: "catalogo danneggiato" };
+      const why = kind[m[6]] ?? (m[6].startsWith("prima-della-v") ? `prima dell'aggiornamento alla ${m[6].slice(10)}` : m[6]);
+      return `${m[3]}/${m[2]}/${m[1]} ${m[4]}:${m[5]} — ${why}`;
+    };
+    const rows = list.length
+      ? list.map((b) => h("div", { class: "backup-row" },
+          h("span", {}, label(b.name)), h("span", { class: "muted" }, formatBytes(b.size)),
+          h("button", { class: "btn", onclick: async () => {
+            if (!(await dialog.confirm("Ripristinare questo backup?", `Album, preferiti, modifiche e metadati torneranno come erano al momento del backup (${label(b.name)}). Il catalogo attuale viene conservato tra i backup. Le foto importate dopo resteranno su disco ma non nel catalogo: reimportale per ritrovarle.`, "Ripristina", true))) return;
+            close();
+            try {
+              this.info = await api.restoreBackup(b.name);
+              await this.loadAlbums();
+              this.go({ kind: "filter", filter: "all" });
+              dialog.alert("Backup ripristinato", "Il catalogo è tornato allo stato del backup.");
+            } catch (e) { dialog.alert("Ripristino non riuscito", String(e)); }
+          } }, "Ripristina")))
+      : [h("p", { class: "muted" }, "Ancora nessun backup. Ne viene fatto uno al giorno in automatico.")];
+    back.append(h("div", { class: "dlg wide", role: "dialog" },
+      h("h3", {}, "Backup del catalogo"),
+      h("p", { class: "dlg-msg" }, "Il catalogo contiene album, preferiti, modifiche e metadati. PhotoApp ne salva una copia al giorno (le ultime 7) e prima di ogni aggiornamento, nella cartella «backups» della libreria. Gli originali delle foto non sono inclusi: per quelli serve un backup del disco."),
+      h("div", { class: "backup-list" }, ...rows),
+      h("div", { class: "dlg-buttons" },
+        h("button", { class: "btn", onclick: async () => {
+          try { await api.backupNow(); close(); this.backupsDialog(); } catch (e) { dialog.alert("Backup non riuscito", String(e)); }
+        } }, "Crea un backup ora"),
+        h("button", { class: "btn primary", onclick: close }, "Chiudi"))));
+    back.addEventListener("mousedown", (e) => { if (e.target === back) close(); });
+    document.body.append(back);
   }
 
   /** Ricontrolla che ogni originale sia ancora identico a quello importato. */
@@ -401,15 +575,36 @@ class App {
     const wait = h("div", { class: "import-panel" }, h("div", { class: "imp-label" }, "Verifica degli originali in corso…"));
     document.body.append(wait);
     try {
-      const bad = await api.verify();
-      dialog.alert(bad.length ? "Attenzione: originali danneggiati" : "Libreria integra",
+      const [bad, [orphans, orphanBytes]] = await Promise.all([api.verify(), api.orphans()]);
+      wait.remove();
+      await dialog.alert(bad.length ? "Attenzione: originali danneggiati" : "Libreria integra",
         bad.length
           ? `${bad.length} originali mancano o non corrispondono più a quelli importati (disco danneggiato o file rimossi):\n${bad.slice(0, 10).join("\n")}${bad.length > 10 ? `\n… e altri ${bad.length - 10}` : ""}\n\nConserva i file di partenza o un backup del disco: sono l'unica copia integra di queste foto.`
           : "Tutti gli originali sono identici bit per bit a quelli importati.");
+      if (orphans) await this.handleOrphans(orphans, orphanBytes);
     } catch (e) {
       dialog.alert("Verifica non riuscita", String(e));
     } finally {
       wait.remove();
+    }
+  }
+
+  /** Originali presenti su disco ma non nel catalogo: recuperarli o eliminarli. */
+  private async handleOrphans(n: number, bytes: number) {
+    const choice = await dialog.choose(
+      `${fmtInt(n)} originali non sono nel catalogo`,
+      `Nella libreria ci sono ${fmtInt(n)} file (${formatBytes(bytes)}) che il catalogo non elenca più: succede dopo il ripristino di un backup o un import interrotto. Puoi riportarli nella libreria (date e posizioni vengono rilette dai file; album e preferiti no) oppure eliminarli per liberare spazio.`,
+      [{ label: "Elimina", danger: true }, { label: "Lascia così" }, { label: "Recupera nella libreria", primary: true }]);
+    if (choice === 2) {
+      const res = await this.runImport(() => api.recoverOrphans());
+      if (res) dialog.alert("Recupero completato", `${fmtInt(res.imported)} elementi riportati nella libreria.`);
+    } else if (choice === 0) {
+      if (!(await dialog.confirm(`Eliminare ${fmtInt(n)} file?`, "Sono originali che non compaiono nella libreria: una volta eliminati non si possono recuperare.", "Elimina", true))) return;
+      try {
+        const [k, b] = await api.deleteOrphans();
+        dialog.alert("Pulizia completata", `${fmtInt(k)} file eliminati, ${formatBytes(b)} liberati.`);
+        await this.act(async () => {});
+      } catch (e) { dialog.alert("Pulizia non riuscita", String(e)); }
     }
   }
 
@@ -438,12 +633,21 @@ class App {
       ["Apri", () => this.viewer.open(this.grid.ids(), index)],
       ["Aggiungi ad album…", () => this.albumPicker(e, sel)],
     ];
-    if (v.kind === "album") entries.push(["Rimuovi dall'album", () => this.act(() => api.removeFromAlbum(v.id, sel), true)]);
+    if (v.kind === "album") {
+      const clicked = this.grid.ids()[index];
+      entries.push(["Rimuovi dall'album", () => this.act(() => api.removeFromAlbum(v.id, sel), true)]);
+      entries.push(["Usa come copertina", () => this.act(() => api.setAlbumCover(v.id, clicked), true)]);
+      entries.push(["Sposta all'inizio dell'album", () => this.act(() => api.reorderAlbum(v.id, sel, this.grid.ids().find((x) => !sel.includes(x)) ?? null), true)]);
+      entries.push(["Sposta alla fine dell'album", () => this.act(() => api.reorderAlbum(v.id, sel, null), true)]);
+    }
     entries.push(
       "-",
       v.kind === "filter" && v.filter === "hidden" ? ["Mostra", () => this.hide(false)] : ["Nascondi", () => this.hide(true)],
-      ["Esporta originali…", () => this.exportSel(sel)],
-      ["Esporta con le modifiche (JPEG)…", () => this.exportSel(sel, true)],
+      ["Modifica data e ora…", () => this.editDate(sel)],
+      v.kind === "filter" && v.filter === "screenshots"
+        ? ["Non è uno screenshot", () => this.act(() => api.setScreenshot(sel, false))]
+        : ["Segna come screenshot", () => this.act(() => api.setScreenshot(sel, true))],
+      ["Esporta…", () => this.exportSel(sel)],
       "-",
       ...(this.inTrash
         ? [["Ripristina", () => this.trashSel(true)], ["Elimina definitivamente…", () => this.purge(false)]] as MenuEntry[]
@@ -453,24 +657,46 @@ class App {
   }
 
   private albumMenu(e: MouseEvent, a: Album) {
-    this.menu(e, [
-      ["Rinomina…", async () => {
-        const n = (await dialog.prompt("Rinomina album", a.name, { ok: "Rinomina" }))?.trim();
-        if (n) await this.act(() => api.renameAlbum(a.id, n), true);
-      }],
-      ["Elimina album", async () => {
-        if (!(await dialog.confirm(`Eliminare l'album «${a.name}»?`, "Le foto restano nella libreria: si elimina solo l'album.", "Elimina", true))) return;
-        if (this.view.kind === "album" && this.view.id === a.id) this.view = { kind: "filter", filter: "all" };
-        await this.act(() => api.deleteAlbum(a.id), true);
-      }],
-    ]);
+    // Cartelle in cui si può spostare: non se stessa né le sue sottocartelle.
+    const inside = new Set<number>([a.id]);
+    let grew = true;
+    while (grew) {
+      grew = false;
+      for (const x of this.albums) if (x.parent_id !== null && inside.has(x.parent_id) && !inside.has(x.id)) { inside.add(x.id); grew = true; }
+    }
+    const targets = this.albums.filter((x) => x.is_folder && !inside.has(x.id) && x.id !== a.parent_id);
+    const kind = a.is_folder ? "cartella" : "album";
+    const entries: MenuEntry[] = [];
+    if (a.is_folder) entries.push(["Nuovo album qui…", () => this.newAlbum(a.id)], ["Nuova cartella qui…", () => this.newAlbum(a.id, true)], "-");
+    if (!a.is_folder) {
+      const sorts: [AlbumSort, string][] = [["newest", "Più recenti prima"], ["oldest", "Più vecchie prima"], ["manual", "Ordine personalizzato"]];
+      for (const [k, label] of sorts) {
+        entries.push([`${a.sort === k ? "✓ " : ""}${label}`, () => this.act(() => api.setAlbumSort(a.id, k), true)]);
+      }
+      entries.push("-");
+    }
+    entries.push(["Rinomina…", async () => {
+      const n = (await dialog.prompt(`Rinomina ${kind}`, a.name, { ok: "Rinomina" }))?.trim();
+      if (n) await this.act(() => api.renameAlbum(a.id, n), true);
+    }]);
+    if (a.parent_id !== null) entries.push(["Sposta al primo livello", () => this.act(() => api.moveAlbum(a.id, null), true)]);
+    for (const t of targets) entries.push([`Sposta in «${t.name}»`, () => this.act(() => api.moveAlbum(a.id, t.id), true)]);
+    entries.push("-", [`Elimina ${kind}`, async () => {
+      const msg = a.is_folder
+        ? "Gli album e le cartelle che contiene restano: salgono di un livello. Le foto non vengono toccate."
+        : "Le foto restano nella libreria: si elimina solo l'album.";
+      if (!(await dialog.confirm(`Eliminare ${a.is_folder ? "la cartella" : "l'album"} «${a.name}»?`, msg, "Elimina", true))) return;
+      if (this.view.kind === "album" && this.view.id === a.id) this.view = { kind: "filter", filter: "all" };
+      await this.act(() => api.deleteAlbum(a.id), true);
+    }]);
+    this.menu(e, entries);
   }
 
-  private async newAlbum(): Promise<number | null> {
-    const name = (await dialog.prompt("Nuovo album", "", { placeholder: "Nome dell'album", ok: "Crea" }))?.trim();
+  private async newAlbum(parent: number | null = null, folder = false): Promise<number | null> {
+    const name = (await dialog.prompt(folder ? "Nuova cartella" : "Nuovo album", "", { placeholder: folder ? "Nome della cartella" : "Nome dell'album", ok: "Crea" }))?.trim();
     if (!name) return null;
     try {
-      const id = await api.createAlbum(name);
+      const id = await api.createAlbum(name, parent, folder);
       await this.loadAlbums();
       return id;
     } catch (e) {
@@ -479,23 +705,85 @@ class App {
     }
   }
 
-  private async exportSel(ids: number[], edited = false) {
-    const dir = await open({ directory: true, title: edited ? "Esporta le foto modificate in…" : "Esporta gli originali in…" });
+  private exportOpts: ExportOptions = (() => {
+    const def: ExportOptions = { format: "original", apply_edits: false, quality: 92, max_side: null, folders: "flat", xmp: false, set_mtime: true, live_video: true };
+    try { return { ...def, ...JSON.parse(localStorage.getItem("export-options") ?? "{}") }; } catch { return def; }
+  })();
+
+  /** Finestra con le opzioni di export, poi scelta della cartella e avanzamento. */
+  private async exportSel(ids: number[]) {
+    if (!ids.length) return;
+    const o = { ...this.exportOpts };
+    const sel = <T extends string>(value: T, options: [T, string][], on: (v: T) => void) => {
+      const s = h("select", { class: "dlg-input" }, ...options.map(([v, l]) => h("option", { value: v, selected: v === value }, l)));
+      s.addEventListener("change", () => { on(s.value as T); update(); });
+      return s;
+    };
+    const check = (label: string, value: boolean, on: (v: boolean) => void) => {
+      const c = h("input", { type: "checkbox", checked: value });
+      c.addEventListener("change", () => { on(c.checked); update(); });
+      return h("label", { class: "check" }, c, label);
+    };
+    const quality = h("input", { type: "range", min: "50", max: "100", value: String(o.quality) });
+    const qVal = h("span", { class: "muted" }, String(o.quality));
+    quality.addEventListener("input", () => { o.quality = +quality.value; qVal.textContent = quality.value; });
+    const editsRow = check("Applica le modifiche (le foto modificate escono in JPEG)", o.apply_edits, (v) => (o.apply_edits = v));
+    const qualityRow = h("label", { class: "field" }, "Qualità JPEG", h("div", { class: "row" }, quality, qVal));
+    const sizeRow = h("label", { class: "field" }, "Dimensioni",
+      sel(String(o.max_side ?? 0), [["0", "Originali"], ["4096", "Lato lungo 4096 px"], ["2048", "Lato lungo 2048 px"], ["1080", "Lato lungo 1080 px"]], (v) => (o.max_side = +v || null)));
+    const update = () => {
+      editsRow.hidden = o.format !== "original";
+      qualityRow.hidden = o.format !== "jpeg";
+      sizeRow.hidden = o.format === "original";
+    };
+    const ok = await new Promise<boolean>((resolve) => {
+      const done = (v: boolean) => { back.remove(); resolve(v); };
+      const back = h("div", { class: "dlg-back" }, h("div", { class: "dlg", role: "dialog" },
+        h("h3", {}, `Esporta ${fmtInt(ids.length)} ${ids.length === 1 ? "elemento" : "elementi"}`),
+        h("label", { class: "field" }, "Formato", sel(o.format, [["original", "Originali (identici bit per bit)"], ["jpeg", "JPEG"], ["png", "PNG"]], (v) => (o.format = v))),
+        editsRow, qualityRow, sizeRow,
+        h("label", { class: "field" }, "Sottocartelle", sel(o.folders, [["flat", "Nessuna"], ["date", "Per anno e mese"], ["album", "Per album"]], (v) => (o.folders = v))),
+        check("File XMP con titolo, didascalia, posizione, preferito e album", o.xmp, (v) => (o.xmp = v)),
+        check("Data dei file uguale alla data di scatto", o.set_mtime, (v) => (o.set_mtime = v)),
+        check("Includi il video delle Live Photo", o.live_video, (v) => (o.live_video = v)),
+        h("div", { class: "dlg-buttons" },
+          h("button", { class: "btn", onclick: () => done(false) }, "Annulla"),
+          h("button", { class: "btn primary", onclick: () => done(true) }, "Esporta…"))));
+      back.addEventListener("keydown", (e) => { if (e.key === "Escape") done(false); });
+      document.body.append(back);
+      update();
+    });
+    if (!ok) return;
+    this.exportOpts = o;
+    localStorage.setItem("export-options", JSON.stringify(o));
+    const dir = await open({ directory: true, title: "Esporta in…" });
     if (typeof dir !== "string") return;
+
+    const bar = h("div", { class: "bar-fill" });
+    const label = h("div", { class: "imp-label" }, "Esportazione…");
+    const panel = h("div", { class: "import-panel" }, label, h("div", { class: "bar" }, bar),
+      h("button", { class: "btn", onclick: () => api.cancelExport() }, "Interrompi"));
+    document.body.append(panel);
+    const un = await api.onExportProgress((p) => {
+      bar.style.width = `${p.total ? (100 * p.done) / p.total : 0}%`;
+      label.textContent = `Esportazione ${fmtInt(p.done)} / ${fmtInt(p.total)}`;
+    });
     try {
-      const r = edited ? await api.exportEdited(ids, dir) : await api.export(ids, dir);
-      const n = r.done;
-      const msg = edited
-        ? `${n} elementi esportati. Le foto modificate sono JPEG a piena risoluzione; le altre sono gli originali identici.`
-        : `${n} originali esportati, identici bit per bit a quelli importati.`;
+      const r = await api.export(ids, dir, o);
+      const ok = r.done - r.errors.length;
+      const head = r.cancelled ? `Interrotta: ${fmtInt(ok)} elementi esportati.` : `${fmtInt(ok)} elementi esportati.`;
       if (r.errors.length) {
-        const shown = r.errors.slice(0, 10).join("\n");
         const more = r.errors.length > 10 ? `\n… e altri ${r.errors.length - 10}` : "";
-        dialog.alert("Esportazione completata con errori", `${msg}\n\n${r.errors.length} non esportati:\n${shown}${more}`);
+        dialog.alert("Esportazione completata con errori", `${head}\n\n${r.errors.length} non esportati:\n${r.errors.slice(0, 10).join("\n")}${more}`);
       } else {
-        dialog.alert("Esportazione completata", msg);
+        dialog.alert(r.cancelled ? "Esportazione interrotta" : "Esportazione completata", head);
       }
-    } catch (e) { dialog.alert("Esportazione non riuscita", String(e)); }
+    } catch (e) {
+      dialog.alert("Esportazione non riuscita", String(e));
+    } finally {
+      un();
+      panel.remove();
+    }
   }
 
   // ---------- Import ----------
@@ -532,11 +820,22 @@ class App {
   }
 
   /** Se qualche file non è stato importato, dice quali e perché. */
-  private reportImportErrors(res: unknown) {
+  private async reportImportErrors(res: unknown) {
     const p = (res as { progress?: Progress } | null)?.progress ?? (res as Progress | null);
     if (!p || !p.failed) return;
     const list = p.errors.slice(0, 8).join("\n");
-    dialog.alert(`${fmtInt(p.failed)} file non importati`, `${list}${p.errors.length > 8 ? "\n…" : ""}`);
+    const more = p.failed > 8 ? `\n… e altri ${fmtInt(p.failed - 8)}` : "";
+    const where = p.log_file ? `\n\nL'elenco completo è nel registro: ${p.log_file}` : "";
+    const buttons = [{ label: "Copia elenco" }, ...(p.log_file ? [{ label: "Mostra il registro" }] : []), { label: "OK", primary: true }];
+    const i = await dialog.choose(`${fmtInt(p.failed)} file non importati`, `${list}${more}${where}`, buttons);
+    const label = buttons[i]?.label;
+    if (label === "Copia elenco") {
+      const text = p.log_file ? await fetchLogText(p) : p.errors.join("\n");
+      await navigator.clipboard.writeText(text).catch(() => {});
+      dialog.alert("Elenco copiato", "Incollalo dove ti serve, ad esempio in una segnalazione su GitHub.");
+    } else if (label === "Mostra il registro" && p.log_file) {
+      api.reveal(p.log_file).catch((e) => dialog.alert("Impossibile mostrare il file", String(e)));
+    }
   }
 
   private async runImport<T>(fn: () => Promise<T>): Promise<T | null> {
@@ -582,3 +881,8 @@ class App {
 }
 
 new App().start();
+
+/** Testo da copiare: gli errori (tutti quelli mostrati) con un riepilogo. */
+async function fetchLogText(p: Progress): Promise<string> {
+  return `PhotoApp — ${p.failed} file non importati\n${p.errors.join("\n")}${p.failed > p.errors.length ? `\n… elenco completo in ${p.log_file}` : ""}`;
+}

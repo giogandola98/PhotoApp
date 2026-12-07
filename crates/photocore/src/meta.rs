@@ -60,6 +60,14 @@ pub struct Meta {
     pub model: Option<String>,
     pub lens: Option<String>,
     pub duration_ms: Option<u64>,
+    pub iso: Option<u32>,
+    /// Tempo di esposizione in secondi.
+    pub exposure: Option<f64>,
+    pub fnumber: Option<f64>,
+    /// Lunghezza focale in mm.
+    pub focal: Option<f64>,
+    /// EXIF UserComment (iOS vi scrive "Screenshot").
+    pub user_comment: Option<String>,
 }
 
 fn clean(s: Option<&str>) -> Option<String> {
@@ -101,6 +109,27 @@ fn from_exif(exif: &Exif, m: &mut Meta) {
     m.model = s(ExifTag::Model);
     m.lens = s(ExifTag::LensModel);
     m.orientation = exif.get(ExifTag::Orientation).and_then(|v| v.as_u16());
+    let rational = |t| {
+        exif.get(t).and_then(|v| {
+            v.as_urational()
+                .map(|r| r.as_float())
+                .or_else(|| v.as_irational().map(|r| r.as_float()))
+        })
+        .filter(|f: &f64| f.is_finite() && *f > 0.0)
+    };
+    m.exposure = rational(ExifTag::ExposureTime);
+    m.fnumber = rational(ExifTag::FNumber);
+    m.focal = rational(ExifTag::FocalLength);
+    m.iso = exif
+        .get(ExifTag::ISOSpeedRatings)
+        .and_then(|v| v.as_u16().map(u32::from).or_else(|| v.as_u32()))
+        .filter(|&i| i > 0);
+    m.user_comment = exif.get(ExifTag::UserComment).and_then(|v| {
+        v.as_str().map(str::to_string).or_else(|| {
+            // Spesso è binario: 8 byte di codifica, poi il testo.
+            v.as_u8array().map(|b| String::from_utf8_lossy(b.get(8..).unwrap_or(b)).into_owned())
+        })
+    }).and_then(|c| clean(Some(&c)));
     for tag in [ExifTag::DateTimeOriginal, ExifTag::CreateDate, ExifTag::ModifyDate] {
         if let Some((naive, off)) = exif.get(tag).and_then(|v| v.as_time_components()) {
             m.taken_at = Some(naive_secs(naive));

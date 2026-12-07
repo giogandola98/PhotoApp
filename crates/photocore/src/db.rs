@@ -107,6 +107,20 @@ pub struct NewAsset {
     pub hidden: bool,
     pub title: Option<String>,
     pub caption: Option<String>,
+    pub iso: Option<u32>,
+    pub exposure: Option<f64>,
+    pub fnumber: Option<f64>,
+    pub focal: Option<f64>,
+    pub screenshot: bool,
+}
+
+/// Dati di scatto letti dal file (anche a posteriori, per i cataloghi vecchi).
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ShotInfo {
+    pub iso: Option<u32>,
+    pub exposure: Option<f64>,
+    pub fnumber: Option<f64>,
+    pub focal: Option<f64>,
 }
 
 /// Riga compatta per la griglia (serializzata come array per leggerezza).
@@ -150,6 +164,16 @@ pub struct AssetDetail {
     pub edited_ext: Option<String>,
     pub orientation: Option<u16>,
     pub adjustments: Option<String>,
+    pub tz_offset: Option<i32>,
+    pub title: Option<String>,
+    pub caption: Option<String>,
+    pub hidden: bool,
+    pub screenshot: bool,
+    pub shot: ShotInfo,
+    /// I dati di scatto sono già stati letti dal file.
+    pub exif_read: bool,
+    /// Esiste una versione modificata in Apple Foto (anche se ora si mostra l'originale).
+    pub has_apple_edit: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -160,6 +184,35 @@ pub struct Album {
     pub is_folder: bool,
     pub count: i64,
     pub cover: Option<i64>,
+    pub sort: AlbumSort,
+}
+
+/// Ordine delle foto in un album.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AlbumSort {
+    /// Più recenti in cima, come il resto dell'app.
+    Newest,
+    Oldest,
+    /// Ordine scelto dall'utente (o quello di Apple Foto all'import).
+    Manual,
+}
+
+impl AlbumSort {
+    fn from_i64(v: i64) -> Self {
+        match v {
+            1 => Self::Oldest,
+            2 => Self::Manual,
+            _ => Self::Newest,
+        }
+    }
+    fn to_i64(self) -> i64 {
+        match self {
+            Self::Newest => 0,
+            Self::Oldest => 1,
+            Self::Manual => 2,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -182,6 +235,7 @@ pub enum Filter {
     Raw,
     Hidden,
     Trash,
+    Screenshots,
     Album(i64),
 }
 
@@ -201,12 +255,77 @@ fn kind_static(k: &str) -> &'static str {
 pub type FreedBlob = (String, u64);
 
 /// Versione del formato del catalogo che questa build sa gestire.
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
+
+/// Nomi di file tipici degli screenshot (macOS, iOS, Windows, Android, in
+/// varie lingue). Confronto senza maiuscole.
+pub const SCREENSHOT_PREFIXES: &[&str] = &[
+    "screenshot", "screen shot", "schermata", "istantanea schermo", "bildschirmfoto",
+    "captura de pantalla", "capture d", "schermafbeelding", "skärmavbild",
+];
+
+/// Riconoscimento degli screenshot da nome, formato e assenza di fotocamera.
+pub fn looks_like_screenshot(filename: &str, ext: &str, make: Option<&str>, user_comment: Option<&str>) -> bool {
+    let name = filename.to_lowercase();
+    SCREENSHOT_PREFIXES.iter().any(|p| name.starts_with(p))
+        || user_comment.is_some_and(|c| c.trim().eq_ignore_ascii_case("screenshot"))
+        || (ext == "png" && make.is_none())
+}
+
+/// Aggiornamenti del catalogo, uno per versione: l'indice `i` porta dalla
+/// versione `i + 1` alla `i + 2`. Si aggiungono solo in fondo, mai modificati.
+const MIGRATIONS: &[&str] = &[
+    // v2: dati di scatto, screenshot, ricerca a testo libero.
+    r#"
+    ALTER TABLE assets ADD COLUMN iso INTEGER;
+    ALTER TABLE assets ADD COLUMN exposure REAL;
+    ALTER TABLE assets ADD COLUMN fnumber REAL;
+    ALTER TABLE assets ADD COLUMN focal REAL;
+    ALTER TABLE assets ADD COLUMN exif_read INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE assets ADD COLUMN screenshot INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE assets ADD COLUMN use_original INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE albums ADD COLUMN cover_id INTEGER REFERENCES assets(id) ON DELETE SET NULL;
+    ALTER TABLE albums ADD COLUMN sort INTEGER NOT NULL DEFAULT 0;
+    UPDATE assets SET screenshot = 1 WHERE is_component = 0 AND kind = 'image' AND (
+        (ext = 'png' AND make IS NULL)
+        OR lower(filename) LIKE 'screenshot%' OR lower(filename) LIKE 'screen shot%'
+        OR lower(filename) LIKE 'schermata%' OR lower(filename) LIKE 'istantanea schermo%'
+        OR lower(filename) LIKE 'bildschirmfoto%' OR lower(filename) LIKE 'captura de pantalla%'
+        OR lower(filename) LIKE 'capture d%' OR lower(filename) LIKE 'schermafbeelding%'
+        OR lower(filename) LIKE 'skärmavbild%');
+    CREATE VIRTUAL TABLE assets_fts USING fts5(
+        filename, title, caption, camera,
+        tokenize = 'unicode61 remove_diacritics 2'
+    );
+    INSERT INTO assets_fts(rowid, filename, title, caption, camera)
+        SELECT id, filename, COALESCE(title,''), COALESCE(caption,''),
+               trim(COALESCE(make,'') || ' ' || COALESCE(model,'') || ' ' || COALESCE(lens,''))
+        FROM assets;
+    CREATE TRIGGER assets_fts_ins AFTER INSERT ON assets BEGIN
+        INSERT INTO assets_fts(rowid, filename, title, caption, camera) VALUES (new.id, new.filename,
+            COALESCE(new.title,''), COALESCE(new.caption,''),
+            trim(COALESCE(new.make,'') || ' ' || COALESCE(new.model,'') || ' ' || COALESCE(new.lens,'')));
+    END;
+    CREATE TRIGGER assets_fts_del AFTER DELETE ON assets BEGIN
+        DELETE FROM assets_fts WHERE rowid = old.id;
+    END;
+    CREATE TRIGGER assets_fts_upd AFTER UPDATE OF filename, title, caption, make, model, lens ON assets BEGIN
+        UPDATE assets_fts SET filename = new.filename, title = COALESCE(new.title,''),
+            caption = COALESCE(new.caption,''),
+            camera = trim(COALESCE(new.make,'') || ' ' || COALESCE(new.model,'') || ' ' || COALESCE(new.lens,''))
+        WHERE rowid = new.id;
+    END;
+    CREATE INDEX IF NOT EXISTS assets_screenshot ON assets(taken_at DESC) WHERE screenshot = 1;
+    "#,
+];
 
 impl Db {
     pub fn open(path: &Path) -> Result<Self> {
         let conn = Connection::open(path)?;
         Self::tune(&conn)?;
+        let fresh = !conn
+            .prepare("SELECT 1 FROM sqlite_master WHERE name='assets'")?
+            .exists([])?;
         conn.execute_batch(SCHEMA)?;
         conn.execute(
             "INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', '1')",
@@ -224,7 +343,7 @@ impl Db {
                 "questa libreria è stata creata con una versione più recente di PhotoApp: aggiorna l'app per aprirla"
             );
         }
-        // Migrazioni leggere: colonne aggiunte dopo la prima versione.
+        // Colonna aggiunta nella 0.1.0 prima che esistessero le migrazioni.
         let has_col = |c: &str| -> bool {
             conn.prepare("SELECT 1 FROM pragma_table_info('assets') WHERE name=?1")
                 .and_then(|mut st| st.exists([c]))
@@ -233,13 +352,42 @@ impl Db {
         if !has_col("adj_ver") {
             conn.execute_batch("ALTER TABLE assets ADD COLUMN adj_ver INTEGER NOT NULL DEFAULT 0")?;
         }
+        if version < SCHEMA_VERSION {
+            // Copia di sicurezza prima di toccare la struttura (non serve per
+            // un catalogo appena creato, che è vuoto).
+            if !fresh {
+                backup_to(&conn, &backup_dir(path), &format!("prima-della-v{SCHEMA_VERSION}"))?;
+            }
+            let db = Self { conn };
+            db.atomic(|| {
+                for (i, sql) in MIGRATIONS.iter().enumerate().skip((version - 1) as usize) {
+                    db.conn.execute_batch(sql)?;
+                    db.conn.execute(
+                        "UPDATE meta SET value=?1 WHERE key='schema_version'",
+                        [(i as i64 + 2).to_string()],
+                    )?;
+                }
+                Ok(())
+            })?;
+            return db.finish_open();
+        }
+        Self { conn }.finish_open()
+    }
+
+    fn finish_open(self) -> Result<Self> {
         // Indice "coprente" per la griglia principale: la query non deve
         // leggere le righe complete (decine di migliaia di accessi casuali).
-        conn.execute_batch(
+        self.conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS assets_grid ON assets(taken_at DESC, id DESC, width, height, kind,
                favorite, live_video_id, adj_ver) WHERE trashed_at IS NULL AND hidden=0 AND is_component=0",
         )?;
-        Ok(Self { conn })
+        Ok(self)
+    }
+
+    /// Copia coerente del catalogo nella cartella dei backup (funziona anche
+    /// da una connessione di sola lettura, mentre l'app lavora).
+    pub fn backup(&self, db_path: &Path, label: &str) -> Result<std::path::PathBuf> {
+        backup_to(&self.conn, &backup_dir(db_path), label)
     }
 
     /// Connessione di sola lettura (WAL permette letture in parallelo alla
@@ -293,14 +441,16 @@ impl Db {
         self.conn.execute(
             "INSERT INTO assets(id, hash, kind, filename, ext, width, height, orientation, taken_at,
                tz_offset, lat, lon, make, model, lens, duration_ms, favorite, hidden,
-               imported_at, title, caption)
+               imported_at, title, caption, iso, exposure, fnumber, focal, screenshot, exif_read)
              VALUES (MAX(COALESCE((SELECT MAX(id) FROM assets), 0),
                          COALESCE((SELECT CAST(value AS INTEGER) FROM meta WHERE key='last_asset_id'), 0)) + 1,
-                     ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)",
+                     ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,
+                     ?21,?22,?23,?24,?25,1)",
             params![
                 a.hash, a.kind, a.filename, a.ext, a.width, a.height, a.orientation, a.taken_at,
                 a.tz_offset, a.lat, a.lon, a.make, a.model, a.lens,
-                a.duration_ms.map(|d| d as i64), a.favorite, a.hidden, now, a.title, a.caption
+                a.duration_ms.map(|d| d as i64), a.favorite, a.hidden, now, a.title, a.caption,
+                a.iso, a.exposure, a.fnumber, a.focal, a.screenshot
             ],
         )?;
         Ok((self.conn.last_insert_rowid(), true))
@@ -316,6 +466,16 @@ impl Db {
                 |r| r.get(0),
             )
             .optional()?)
+    }
+
+    /// Nomi degli album (non cartelle) che contengono l'elemento.
+    pub fn albums_of(&self, id: i64) -> Result<Vec<String>> {
+        let mut st = self.conn.prepare_cached(
+            "SELECT al.name FROM album_assets aa JOIN albums al ON al.id = aa.album_id
+             WHERE aa.asset_id = ?1 AND al.is_folder = 0 ORDER BY al.name COLLATE NOCASE",
+        )?;
+        let v = st.query_map([id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(v)
     }
 
     /// Durata di un video, se nota.
@@ -490,8 +650,16 @@ impl Db {
             Filter::Videos => (format!("{base} WHERE a.trashed_at IS NULL AND a.hidden=0 AND a.kind='video' AND a.is_component=0 ORDER BY a.taken_at DESC, a.id DESC"), None),
             Filter::Raw => (format!("{base} WHERE a.trashed_at IS NULL AND a.hidden=0 AND a.kind='raw' ORDER BY a.taken_at DESC, a.id DESC"), None),
             Filter::Hidden => (format!("{base} WHERE a.trashed_at IS NULL AND a.hidden=1 ORDER BY a.taken_at DESC, a.id DESC"), None),
+            Filter::Screenshots => (format!("{base} WHERE a.trashed_at IS NULL AND a.hidden=0 AND a.screenshot=1 ORDER BY a.taken_at DESC, a.id DESC"), None),
             Filter::Trash => (format!("{base} WHERE a.trashed_at IS NOT NULL ORDER BY a.trashed_at DESC"), None),
-            Filter::Album(id) => (format!("{base} JOIN album_assets aa ON aa.asset_id=a.id WHERE aa.album_id=?1 AND a.trashed_at IS NULL AND a.hidden=0 ORDER BY a.taken_at DESC, a.id DESC"), Some(id)),
+            Filter::Album(id) => {
+                let order = match self.album_sort(id)? {
+                    AlbumSort::Oldest => "a.taken_at ASC, a.id ASC",
+                    AlbumSort::Manual => "aa.position ASC, a.id ASC",
+                    AlbumSort::Newest => "a.taken_at DESC, a.id DESC",
+                };
+                (format!("{base} JOIN album_assets aa ON aa.asset_id=a.id WHERE aa.album_id=?1 AND a.trashed_at IS NULL AND a.hidden=0 ORDER BY {order}"), Some(id))
+            }
         };
         let mut stmt = self.conn.prepare_cached(&sql)?;
         let map = |r: &rusqlite::Row| -> rusqlite::Result<GridItem> {
@@ -502,6 +670,71 @@ impl Db {
             Some(id) => stmt.query_map([id], map)?.collect::<rusqlite::Result<Vec<_>>>()?,
             None => stmt.query_map([], map)?.collect::<rusqlite::Result<Vec<_>>>()?,
         };
+        Ok(rows)
+    }
+
+    /// Ricerca libera. Ogni parola deve corrispondere (AND): un anno ("2023"),
+    /// un mese ("agosto"), un tipo ("video", "raw", "screenshot", "preferiti"),
+    /// oppure testo cercato all'inizio delle parole di nome file, titolo,
+    /// didascalia, fotocamera/obiettivo e nome degli album.
+    pub fn search(&self, query: &str) -> Result<Vec<GridItem>> {
+        let mut sql = String::from(
+            "SELECT a.id, a.taken_at, COALESCE(a.width,0), COALESCE(a.height,0), a.kind,
+                    a.favorite, a.live_video_id IS NOT NULL, a.adj_ver FROM assets a
+             WHERE a.trashed_at IS NULL AND a.hidden=0 AND a.is_component=0",
+        );
+        let mut args: Vec<rusqlite::types::Value> = vec![];
+        let mut any = false;
+        for word in query.split_whitespace() {
+            let w = word.to_lowercase();
+            let w = w.trim_matches(|c: char| !c.is_alphanumeric());
+            if w.is_empty() {
+                continue;
+            }
+            any = true;
+            if let Some(month) = month_number(w) {
+                sql.push_str(" AND CAST(strftime('%m', a.taken_at, 'unixepoch') AS INTEGER) = ?");
+                args.push((month as i64).into());
+                continue;
+            }
+            if w.len() == 4 && w.chars().all(|c| c.is_ascii_digit()) && (1826..=2200).contains(&w.parse::<i32>().unwrap_or(0)) {
+                sql.push_str(" AND strftime('%Y', a.taken_at, 'unixepoch') = ?");
+                args.push(w.to_string().into());
+                continue;
+            }
+            let kind = match w {
+                "video" | "filmati" | "filmato" => Some(" AND a.kind = 'video'"),
+                "raw" => Some(" AND a.kind = 'raw'"),
+                "screenshot" | "schermate" | "schermata" => Some(" AND a.screenshot = 1"),
+                "preferiti" | "preferita" | "preferite" | "preferito" => Some(" AND a.favorite = 1"),
+                "live" => Some(" AND a.live_video_id IS NOT NULL"),
+                _ => None,
+            };
+            if let Some(k) = kind {
+                sql.push_str(k);
+                continue;
+            }
+            // Prefisso FTS (la parola tra virgolette: niente sintassi FTS dall'utente).
+            sql.push_str(
+                " AND (a.id IN (SELECT rowid FROM assets_fts WHERE assets_fts MATCH ?)
+                   OR a.id IN (SELECT aa.asset_id FROM album_assets aa JOIN albums al ON al.id = aa.album_id
+                               WHERE al.name LIKE ? ESCAPE '\\'))",
+            );
+            args.push(format!("\"{}\"*", w.replace('"', "")).into());
+            let like = w.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+            args.push(format!("%{like}%").into());
+        }
+        if !any {
+            return Ok(vec![]);
+        }
+        sql.push_str(" ORDER BY a.taken_at DESC, a.id DESC LIMIT 20000");
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(args), |r| {
+                let kind: String = r.get(4)?;
+                Ok(GridItem(r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, kind_static(&kind), r.get(5)?, r.get(6)?, r.get(7)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
 
@@ -523,7 +756,9 @@ impl Db {
                 "SELECT a.id, a.hash, a.kind, a.filename, a.ext, a.width, a.height, a.taken_at,
                         a.lat, a.lon, a.make, a.model, a.lens, a.duration_ms, a.favorite,
                         b.codec, b.orig_size, b.stored_size, a.live_video_id, a.edited_hash,
-                        a.adjustments, a.edited_ext, a.orientation
+                        a.adjustments, a.edited_ext, a.orientation, a.tz_offset, a.title, a.caption,
+                        a.hidden, a.screenshot, a.iso, a.exposure, a.fnumber, a.focal, a.exif_read,
+                        a.use_original
                  FROM assets a JOIN blobs b ON b.hash=a.hash WHERE a.id=?1",
                 [id],
                 |r| {
@@ -551,6 +786,24 @@ impl Db {
                         adjustments: r.get(20)?,
                         edited_ext: r.get(21)?,
                         orientation: r.get(22)?,
+                        tz_offset: r.get(23)?,
+                        title: r.get(24)?,
+                        caption: r.get(25)?,
+                        hidden: r.get(26)?,
+                        screenshot: r.get(27)?,
+                        shot: ShotInfo { iso: r.get(28)?, exposure: r.get(29)?, fnumber: r.get(30)?, focal: r.get(31)? },
+                        exif_read: r.get(32)?,
+                        has_apple_edit: false,
+                    })
+                    .map(|mut d: AssetDetail| {
+                        // Versione modificata in Apple Foto messa da parte: per
+                        // tutto il resto dell'app si vede l'originale.
+                        d.has_apple_edit = d.edited_hash.is_some();
+                        if r.get::<_, bool>(33).unwrap_or(false) {
+                            d.edited_hash = None;
+                            d.edited_ext = None;
+                        }
+                        d
                     })
                 },
             )
@@ -609,6 +862,38 @@ impl Db {
         self.update_each("UPDATE assets SET lat=?2, lon=?3 WHERE id=?1", ids, |st, id| st.execute(params![id, lat, lon]))
     }
 
+    /// Titolo e didascalia (vuoti = nessuno).
+    pub fn set_text(&self, id: i64, title: Option<&str>, caption: Option<&str>) -> Result<()> {
+        let clean = |s: Option<&str>| s.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        self.conn.execute(
+            "UPDATE assets SET title=?2, caption=?3 WHERE id=?1",
+            params![id, clean(title), clean(caption)],
+        )?;
+        Ok(())
+    }
+
+    /// Sposta la data di scatto: a un valore preciso (un elemento) oppure di
+    /// `shift` secondi (più elementi, es. fotocamera con l'ora sbagliata).
+    pub fn set_taken_at(&self, ids: &[i64], at: Option<i64>, shift: i64) -> Result<()> {
+        match at {
+            Some(t) => self.update_each("UPDATE assets SET taken_at=?2 WHERE id=?1", ids, |st, id| st.execute(params![id, t])),
+            None => self.update_each("UPDATE assets SET taken_at=taken_at+?2 WHERE id=?1", ids, |st, id| st.execute(params![id, shift])),
+        }
+    }
+
+    pub fn set_screenshot(&self, ids: &[i64], value: bool) -> Result<()> {
+        self.update_each("UPDATE assets SET screenshot=?2 WHERE id=?1", ids, |st, id| st.execute(params![id, value]))
+    }
+
+    /// Salva i dati di scatto letti a posteriori dal file.
+    pub fn set_shot_info(&self, id: i64, s: &ShotInfo) -> Result<()> {
+        self.conn.execute(
+            "UPDATE assets SET iso=?2, exposure=?3, fnumber=?4, focal=?5, exif_read=1 WHERE id=?1",
+            params![id, s.iso, s.exposure, s.fnumber, s.focal],
+        )?;
+        Ok(())
+    }
+
     // ---- Album ----
 
     pub fn create_album(&self, name: &str, parent: Option<i64>, is_folder: bool, now: i64, source_uuid: Option<&str>) -> Result<i64> {
@@ -634,8 +919,91 @@ impl Db {
     }
 
     pub fn delete_album(&self, id: i64) -> Result<()> {
-        // Elimina solo l'album: le foto restano nella libreria.
-        self.conn.execute("DELETE FROM albums WHERE id=?1", [id])?;
+        // Elimina solo l'album: le foto restano nella libreria. Il contenuto
+        // di una cartella sale di un livello invece di sparire con lei.
+        self.atomic(|| {
+            self.conn.execute(
+                "UPDATE albums SET parent_id=(SELECT parent_id FROM albums WHERE id=?1) WHERE parent_id=?1",
+                [id],
+            )?;
+            self.conn.execute("DELETE FROM albums WHERE id=?1", [id])?;
+            Ok(())
+        })
+    }
+
+    /// Sposta un album o una cartella dentro una cartella (`None` = primo livello).
+    pub fn move_album(&self, id: i64, parent: Option<i64>) -> Result<()> {
+        if let Some(p) = parent {
+            // La destinazione deve essere una cartella e non stare dentro l'album stesso.
+            let ok: bool = self.conn.query_row(
+                "WITH RECURSIVE up(id) AS (SELECT ?2 UNION SELECT al.parent_id FROM albums al JOIN up ON al.id = up.id WHERE al.parent_id IS NOT NULL)
+                 SELECT (SELECT is_folder FROM albums WHERE id=?2) = 1 AND NOT EXISTS (SELECT 1 FROM up WHERE id = ?1)",
+                params![id, p],
+                |r| r.get(0),
+            )?;
+            anyhow::ensure!(ok, "non si può spostare qui");
+        }
+        self.conn.execute("UPDATE albums SET parent_id=?2 WHERE id=?1", params![id, parent])?;
+        Ok(())
+    }
+
+    pub fn album_sort(&self, album: i64) -> Result<AlbumSort> {
+        let v: Option<i64> = self.conn.query_row("SELECT sort FROM albums WHERE id=?1", [album], |r| r.get(0)).optional()?;
+        Ok(AlbumSort::from_i64(v.unwrap_or(0)))
+    }
+
+    pub fn set_album_sort(&self, album: i64, sort: AlbumSort) -> Result<()> {
+        self.conn.execute("UPDATE albums SET sort=?2 WHERE id=?1", params![album, sort.to_i64()])?;
+        Ok(())
+    }
+
+    /// Ordine personalizzato: sposta gli elementi (nell'ordine dato) prima di
+    /// `before`, o in fondo se `None`. Passa l'album all'ordine personalizzato.
+    pub fn reorder_album(&self, album: i64, ids: &[i64], before: Option<i64>) -> Result<()> {
+        self.atomic(|| {
+            let mut cur: Vec<i64> = {
+                let mut st = self.conn.prepare(
+                    "SELECT aa.asset_id FROM album_assets aa JOIN assets a ON a.id=aa.asset_id
+                     WHERE aa.album_id=?1 ORDER BY aa.position, a.id",
+                )?;
+                let v = st.query_map([album], |r| r.get(0))?.collect::<rusqlite::Result<Vec<i64>>>()?;
+                v
+            };
+            // Se l'album era ordinato per data, si parte dall'ordine che l'utente vede.
+            let sort = self.album_sort(album)?;
+            if sort != AlbumSort::Manual {
+                let shown: Vec<i64> = self.grid(Filter::Album(album))?.iter().map(|g| g.0).collect();
+                let set: std::collections::HashSet<i64> = shown.iter().copied().collect();
+                cur.retain(|x| !set.contains(x));
+                let mut v = shown;
+                v.extend(cur);
+                cur = v;
+            }
+            let moving: std::collections::HashSet<i64> = ids.iter().copied().collect();
+            cur.retain(|x| !moving.contains(x));
+            let at = before.and_then(|b| cur.iter().position(|&x| x == b)).unwrap_or(cur.len());
+            let tail = cur.split_off(at);
+            cur.extend(ids.iter().copied().filter(|id| !tail.contains(id)));
+            cur.extend(tail);
+            let mut st = self.conn.prepare("UPDATE album_assets SET position=?3 WHERE album_id=?1 AND asset_id=?2")?;
+            for (i, id) in cur.iter().enumerate() {
+                st.execute(params![album, id, i as i64])?;
+            }
+            self.set_album_sort(album, AlbumSort::Manual)
+        })
+    }
+
+    pub fn set_album_cover(&self, album: i64, asset: Option<i64>) -> Result<()> {
+        self.conn.execute("UPDATE albums SET cover_id=?2 WHERE id=?1", params![album, asset])?;
+        Ok(())
+    }
+
+    /// Mostra l'originale invece della versione modificata in Apple Foto (o viceversa).
+    pub fn set_use_original(&self, id: i64, value: bool) -> Result<()> {
+        self.conn.execute(
+            "UPDATE assets SET use_original=?2, adj_ver=adj_ver+1 WHERE id=?1",
+            params![id, value],
+        )?;
         Ok(())
     }
 
@@ -667,9 +1035,13 @@ impl Db {
             "SELECT al.id, al.name, al.parent_id, al.is_folder,
                     (SELECT COUNT(*) FROM album_assets aa JOIN assets a ON a.id=aa.asset_id
                        WHERE aa.album_id=al.id AND a.trashed_at IS NULL AND a.hidden=0),
-                    (SELECT aa.asset_id FROM album_assets aa JOIN assets a ON a.id=aa.asset_id
-                       WHERE aa.album_id=al.id AND a.trashed_at IS NULL AND a.hidden=0
-                       ORDER BY a.taken_at DESC LIMIT 1)
+                    COALESCE(
+                      (SELECT a.id FROM assets a JOIN album_assets aa ON aa.asset_id=a.id
+                         WHERE a.id=al.cover_id AND aa.album_id=al.id AND a.trashed_at IS NULL AND a.hidden=0),
+                      (SELECT aa.asset_id FROM album_assets aa JOIN assets a ON a.id=aa.asset_id
+                         WHERE aa.album_id=al.id AND a.trashed_at IS NULL AND a.hidden=0
+                         ORDER BY a.taken_at DESC LIMIT 1)),
+                    al.sort
              FROM albums al ORDER BY al.is_folder DESC, al.name COLLATE NOCASE",
         )?;
         let rows = stmt
@@ -681,6 +1053,7 @@ impl Db {
                     is_folder: r.get(3)?,
                     count: r.get(4)?,
                     cover: r.get(5)?,
+                    sort: AlbumSort::from_i64(r.get(6)?),
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -711,6 +1084,46 @@ impl Db {
             },
         )?)
     }
+}
+
+/// Mese da un nome in italiano o inglese (anche abbreviato: "ago", "aug").
+fn month_number(w: &str) -> Option<u32> {
+    const IT: [&str; 12] = ["gennaio", "febbraio", "marzo", "aprile", "maggio", "giugno", "luglio", "agosto", "settembre", "ottobre", "novembre", "dicembre"];
+    const EN: [&str; 12] = ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"];
+    // Nome intero oppure abbreviazione di 3 lettere ("ago", "dic").
+    let find = |names: &[&str; 12]| {
+        names.iter().position(|n| *n == w || (w.len() == 3 && n.starts_with(w)))
+    };
+    find(&IT).or_else(|| find(&EN)).map(|i| i as u32 + 1)
+}
+
+/// Cartella dei backup del catalogo, accanto a `library.db`.
+pub fn backup_dir(db_path: &Path) -> std::path::PathBuf {
+    db_path.parent().unwrap_or(Path::new(".")).join("backups")
+}
+
+/// Quanti backup automatici tenere (i più vecchi vengono eliminati).
+pub const BACKUPS_KEPT: usize = 7;
+
+fn backup_to(conn: &Connection, dir: &Path, label: &str) -> Result<std::path::PathBuf> {
+    std::fs::create_dir_all(dir)?;
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let dest = dir.join(format!("library-{stamp}-{label}.db"));
+    let tmp = dir.join(format!(".library-{stamp}-{label}.tmp"));
+    let _ = std::fs::remove_file(&tmp);
+    conn.execute("VACUUM INTO ?1", [tmp.to_string_lossy()])?;
+    std::fs::rename(&tmp, &dest)?;
+    // Rotazione: solo quelli automatici ("giornaliero"); gli altri restano.
+    let mut daily: Vec<_> = std::fs::read_dir(dir)?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with("-giornaliero.db")))
+        .collect();
+    daily.sort();
+    while daily.len() > BACKUPS_KEPT {
+        let _ = std::fs::remove_file(daily.remove(0));
+    }
+    Ok(dest)
 }
 
 #[cfg(test)]
@@ -770,6 +1183,140 @@ mod tests {
         db.delete_album(al1).unwrap();
         assert_eq!(db.grid(Filter::All).unwrap().len(), 1);
         assert_eq!(db.stats().unwrap().orig_bytes, 10);
+    }
+
+    fn v1_catalog(path: &Path) {
+        let c = Connection::open(path).unwrap();
+        c.execute_batch(SCHEMA).unwrap();
+        c.execute_batch(
+            "ALTER TABLE assets ADD COLUMN adj_ver INTEGER NOT NULL DEFAULT 0;
+             INSERT INTO meta VALUES ('schema_version','1');
+             INSERT INTO blobs VALUES ('h1','raw',1,1), ('h2','raw',1,1);
+             INSERT INTO assets(id,hash,kind,filename,ext,taken_at,imported_at,make,model,title)
+               VALUES (1,'h1','image','IMG_0042.JPG','jpg',1692000000,0,'Canon','EOS R6','Tramonto a Positano');
+             INSERT INTO assets(id,hash,kind,filename,ext,taken_at,imported_at)
+               VALUES (2,'h2','image','IMG_0043.PNG','png',1700000000,0);
+             INSERT INTO albums(id,name,created_at) VALUES (1,'Vacanze Costiera',0);
+             INSERT INTO album_assets(album_id,asset_id) VALUES (1,1);",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn migration_from_v1_backs_up_and_indexes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("library.db");
+        v1_catalog(&path);
+        let db = Db::open(&path).unwrap();
+        let v: String = db.conn.query_row("SELECT value FROM meta WHERE key='schema_version'", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, SCHEMA_VERSION.to_string());
+        let backups: Vec<_> = std::fs::read_dir(backup_dir(&path)).unwrap().flatten().collect();
+        assert_eq!(backups.len(), 1, "un backup prima della migrazione");
+        assert!(backups[0].file_name().to_string_lossy().contains("prima-della-v2"));
+        // Il backup è il catalogo v1, apribile.
+        let old = Db::open_reader(&backups[0].path()).unwrap();
+        let ov: String = old.conn.query_row("SELECT value FROM meta WHERE key='schema_version'", [], |r| r.get(0)).unwrap();
+        assert_eq!(ov, "1");
+        // Screenshot riconosciuto dal PNG senza fotocamera.
+        assert_eq!(db.grid(Filter::Screenshots).unwrap().iter().map(|g| g.0).collect::<Vec<_>>(), [2]);
+        // Ricerca su dati già presenti.
+        let ids = |q: &str| db.search(q).unwrap().iter().map(|g| g.0).collect::<Vec<_>>();
+        assert_eq!(ids("positano"), [1]);
+        assert_eq!(ids("canon"), [1]);
+        assert_eq!(ids("costiera"), [1], "nome dell'album");
+        assert_eq!(ids("img_004"), [2, 1]);
+        assert_eq!(ids("tramonto 2023"), [1]);
+        assert_eq!(ids("tramonto 2022"), Vec::<i64>::new());
+        assert_eq!(ids("agosto"), [1]);
+        assert_eq!(ids("screenshot"), [2]);
+        assert_eq!(ids("\"*) OR"), Vec::<i64>::new(), "la sintassi FTS dell'utente non rompe la query");
+        // Riaprire non rifà la migrazione né altri backup.
+        drop(db);
+        Db::open(&path).unwrap();
+        assert_eq!(std::fs::read_dir(backup_dir(&path)).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn search_follows_edits_and_new_items() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("t.db")).unwrap();
+        db.insert_blob("h1", "raw", 1, 1).unwrap();
+        let a = NewAsset { hash: "h1".into(), kind: "image".into(), filename: "DSC_1.JPG".into(), ext: "jpg".into(), taken_at: 5, ..Default::default() };
+        let (id, _) = db.insert_asset(&a, 0).unwrap();
+        assert_eq!(db.search("dsc").unwrap().len(), 1);
+        db.set_text(id, Some("Compleanno di Anna"), Some("torta")).unwrap();
+        assert_eq!(db.search("anna").unwrap().len(), 1);
+        assert_eq!(db.search("torta").unwrap().len(), 1);
+        db.set_text(id, None, None).unwrap();
+        assert!(db.search("anna").unwrap().is_empty());
+        db.conn.execute("UPDATE assets SET trashed_at=1 WHERE id=?1", [id]).unwrap();
+        assert!(db.search("dsc").unwrap().is_empty(), "il cestino non compare nella ricerca");
+    }
+
+    #[test]
+    fn screenshot_heuristics() {
+        assert!(looks_like_screenshot("Schermata 2024-01-02 alle 10.00.00.png", "png", None, None));
+        assert!(looks_like_screenshot("Screenshot_20240101-101010.jpg", "jpg", None, None));
+        assert!(looks_like_screenshot("IMG_0001.PNG", "png", None, None));
+        assert!(looks_like_screenshot("IMG_0001.JPG", "jpg", Some("Apple"), Some("Screenshot")));
+        assert!(!looks_like_screenshot("IMG_0001.JPG", "jpg", Some("Apple"), None));
+        assert!(!looks_like_screenshot("logo.png", "png", Some("Canon"), None));
+    }
+
+    #[test]
+    fn folders_covers_and_original_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("t.db")).unwrap();
+        let folder = db.create_album("Viaggi", None, true, 0, None).unwrap();
+        let sub = db.create_album("Europa", Some(folder), true, 0, None).unwrap();
+        let al = db.create_album("Parigi", Some(sub), false, 0, None).unwrap();
+        assert!(db.move_album(folder, Some(sub)).is_err(), "una cartella non va dentro se stessa");
+        assert!(db.move_album(sub, Some(al)).is_err(), "solo dentro una cartella");
+        db.move_album(al, Some(folder)).unwrap();
+        // Eliminando una cartella il contenuto sale di livello.
+        db.delete_album(folder).unwrap();
+        let list = db.albums().unwrap();
+        assert_eq!(list.iter().find(|a| a.id == al).unwrap().parent_id, None);
+        assert_eq!(list.iter().find(|a| a.id == sub).unwrap().parent_id, None);
+
+        db.insert_blob("o", "raw", 1, 1).unwrap();
+        db.insert_blob("e", "raw", 1, 1).unwrap();
+        let mk = |h: &str, t: i64| NewAsset { hash: h.into(), kind: "image".into(), filename: "a.jpg".into(), ext: "jpg".into(), taken_at: t, ..Default::default() };
+        let (a, _) = db.insert_asset(&mk("o", 10), 0).unwrap();
+        db.insert_blob("o2", "raw", 1, 1).unwrap();
+        let (b, _) = db.insert_asset(&mk("o2", 20), 0).unwrap();
+        db.add_to_album(al, &[a, b]).unwrap();
+        let cover = |db: &Db| db.albums().unwrap().into_iter().find(|x| x.id == al).unwrap().cover;
+        assert_eq!(cover(&db), Some(b), "di base la più recente");
+        db.set_album_cover(al, Some(a)).unwrap();
+        assert_eq!(cover(&db), Some(a));
+        db.trash(&[a], Some(1)).unwrap();
+        assert_eq!(cover(&db), Some(b), "copertina nel cestino: si torna alla più recente");
+
+        // Ordinamento: per data e personalizzato.
+        db.trash(&[a], None).unwrap();
+        let order = |db: &Db| db.grid(Filter::Album(al)).unwrap().iter().map(|g| g.0).collect::<Vec<_>>();
+        db.set_album_sort(al, AlbumSort::Oldest).unwrap();
+        assert_eq!(order(&db), vec![a, b]);
+        db.reorder_album(al, &[b], Some(a)).unwrap();
+        assert_eq!(order(&db), vec![b, a]);
+        assert_eq!(db.album_sort(al).unwrap(), AlbumSort::Manual);
+        db.reorder_album(al, &[b], None).unwrap();
+        assert_eq!(order(&db), vec![a, b]);
+
+        db.set_edited(b, "e", "jpg").unwrap();
+        assert_eq!(db.asset(b).unwrap().unwrap().edited_hash.as_deref(), Some("e"));
+        db.set_use_original(b, true).unwrap();
+        let d = db.asset(b).unwrap().unwrap();
+        assert!(d.edited_hash.is_none() && d.has_apple_edit);
+    }
+
+    #[test]
+    fn newer_catalog_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("library.db");
+        Db::open(&path).unwrap().conn.execute("UPDATE meta SET value='99' WHERE key='schema_version'", []).unwrap();
+        assert!(Db::open(&path).is_err());
     }
 
     #[test]

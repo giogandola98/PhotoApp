@@ -2,6 +2,7 @@
 pub mod applephotos;
 pub mod db;
 pub mod edits;
+pub mod export;
 pub mod import;
 pub mod library;
 pub mod meta;

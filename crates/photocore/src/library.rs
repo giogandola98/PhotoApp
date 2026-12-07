@@ -55,9 +55,95 @@ impl Library {
         Ok(Self { root, db: Mutex::new(db), readers, store, store_gate: RwLock::new(()) })
     }
 
+    /// Backup automatico del catalogo, al massimo uno al giorno (ne tiene
+    /// gli ultimi `BACKUPS_KEPT`). Usa una connessione propria di sola
+    /// lettura: l'app resta utilizzabile mentre copia.
+    pub fn backup_if_due(&self) -> Result<Option<PathBuf>> {
+        let path = self.root.join("library.db");
+        let dir = crate::db::backup_dir(&path);
+        let newest = std::fs::read_dir(&dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with("-giornaliero.db"))
+            .filter_map(|e| e.metadata().and_then(|m| m.modified()).ok())
+            .max();
+        if newest.and_then(|t| t.elapsed().ok()).is_some_and(|age| age.as_secs() < 24 * 3600) {
+            return Ok(None);
+        }
+        if self.reader().stats()?.assets == 0 {
+            return Ok(None);
+        }
+        let conn = Db::open_reader(&path)?;
+        Ok(Some(conn.backup(&path, "giornaliero")?))
+    }
+
+    /// Backup disponibili, dal più recente: (nome del file, byte).
+    pub fn backups(&self) -> Vec<(String, u64)> {
+        let dir = crate::db::backup_dir(&self.root.join("library.db"));
+        let mut v: Vec<(String, u64)> = std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| {
+                let n = e.file_name().to_string_lossy().into_owned();
+                (n.starts_with("library-") && n.ends_with(".db")).then(|| (n, e.metadata().map(|m| m.len()).unwrap_or(0)))
+            })
+            .collect();
+        v.sort_by(|a, b| b.0.cmp(&a.0));
+        v
+    }
+
+    /// Dati di scatto: per gli elementi importati prima della v2 del catalogo
+    /// vengono letti dal file la prima volta che servono, poi ricordati.
+    pub fn shot_info(&self, a: &AssetDetail) -> Result<crate::db::ShotInfo> {
+        if a.exif_read || a.kind == "video" {
+            return Ok(a.shot.clone());
+        }
+        let m = self.materialize(&a.hash, &a.ext)?;
+        let meta = crate::meta::read(&m.path, kind_of(&a.kind));
+        let s = crate::db::ShotInfo { iso: meta.iso, exposure: meta.exposure, fnumber: meta.fnumber, focal: meta.focal };
+        self.db().set_shot_info(a.id, &s)?;
+        Ok(s)
+    }
+
     /// Da tenere per tutta la scrittura di un blocco di import.
     pub(crate) fn import_guard(&self) -> RwLockReadGuard<'_, ()> {
         self.store_gate.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Rimette un backup al posto del catalogo. Va chiamato a libreria
+    /// chiusa; il catalogo attuale viene conservato tra i backup.
+    pub fn restore_backup(root: &Path, name: &str) -> Result<()> {
+        let path = root.join("library.db");
+        let dir = crate::db::backup_dir(&path);
+        // Solo un nome di file della cartella dei backup, niente percorsi.
+        if name.contains(['/', '\\']) || !name.ends_with(".db") {
+            anyhow::bail!("backup non valido");
+        }
+        let src = dir.join(name);
+        anyhow::ensure!(src.is_file(), "backup «{name}» non trovato");
+        // Il backup deve essere un catalogo leggibile prima di toccare nulla.
+        Db::open_reader(&src)?.stats().context("il backup non è un catalogo valido")?;
+        // Il catalogo attuale finisce tra i backup. Se è troppo danneggiato
+        // per aprirlo, se ne conserva comunque una copia grezza.
+        let saved = Db::open(&path).and_then(|db| {
+            db.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+            db.backup(&path, "prima-del-ripristino")
+        });
+        if saved.is_err() && path.exists() {
+            std::fs::create_dir_all(&dir)?;
+            let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+            std::fs::copy(&path, dir.join(format!("library-{stamp}-danneggiato.db")))?;
+        }
+        let tmp = root.join("library.db.restore");
+        std::fs::copy(&src, &tmp)?;
+        std::fs::File::open(&tmp)?.sync_all()?;
+        for ext in ["-wal", "-shm"] {
+            let _ = std::fs::remove_file(root.join(format!("library.db{ext}")));
+        }
+        std::fs::rename(&tmp, &path)?;
+        Ok(())
     }
 
     pub fn db(&self) -> MutexGuard<'_, Db> {
@@ -111,6 +197,21 @@ impl Library {
         }
     }
 
+    /// Miniatura piccola (lato lungo `thumbs::SMALL_THUMB`), ricavata da quella
+    /// normale: per le celle piccole della griglia, 4 volte meno pixel.
+    pub fn thumbnail_small(&self, id: i64) -> Result<PathBuf> {
+        let big = self.thumbnail(id)?;
+        let name = big.file_name().ok_or_else(|| anyhow!("miniatura senza nome"))?;
+        let hash_dir = big.parent().and_then(|p| p.file_name()).ok_or_else(|| anyhow!("miniatura senza cartella"))?;
+        let dest = self.root.join("cache/thumbs-s").join(hash_dir).join(name);
+        if !dest.exists() {
+            let img = image::open(&big)?;
+            let small = img.thumbnail(thumbs::SMALL_THUMB, thumbs::SMALL_THUMB);
+            thumbs::save_jpeg(&small, &dest, 78)?;
+        }
+        Ok(dest)
+    }
+
     /// Percorso della miniatura, generandola se manca. Se la foto ha
     /// regolazioni, la miniatura le riflette.
     pub fn thumbnail(&self, id: i64) -> Result<PathBuf> {
@@ -155,7 +256,7 @@ impl Library {
 
     /// Immagine a piena risoluzione da usare come base per l'export delle
     /// modifiche (i RAW vengono sviluppati dal file originale).
-    fn full_image(&self, a: &AssetDetail) -> Result<image::DynamicImage> {
+    pub(crate) fn full_image(&self, a: &AssetDetail) -> Result<image::DynamicImage> {
         let (hash, ext, kind, orientation) = Self::display(a);
         let m = self.materialize(&hash, &ext)?;
         if kind == Kind::Raw {
@@ -165,36 +266,6 @@ impl Library {
             }
         }
         thumbs::render(&m.path, kind, &ext, orientation, u32::MAX)
-    }
-
-    /// Esporta le foto con le modifiche applicate (JPEG alta qualità).
-    /// Le foto senza modifiche vengono esportate come originali identici.
-    pub fn export_edited(&self, ids: &[i64], dest: &Path) -> Result<usize> {
-        std::fs::create_dir_all(dest)?;
-        let mut n = 0;
-        for &id in ids {
-            let a = self.asset(id)?;
-            let adj = a.adjustments.as_deref().and_then(Adjustments::parse);
-            let stem = Path::new(&a.filename).file_stem().and_then(|s| s.to_str()).unwrap_or("foto").to_string();
-            match adj {
-                Some(adj) if a.kind != "video" => {
-                    let img = self.full_image(&a)?;
-                    let out = image::DynamicImage::ImageRgb8(edits::apply(&img, &adj));
-                    let mut target = dest.join(format!("{stem}.jpg"));
-                    let mut i = 1;
-                    while target.exists() {
-                        target = dest.join(format!("{stem} ({i}).jpg"));
-                        i += 1;
-                    }
-                    thumbs::save_jpeg(&out, &target, 95)?;
-                }
-                _ => {
-                    self.export(&[id], dest)?;
-                }
-            }
-            n += 1;
-        }
-        Ok(n)
     }
 
     /// Anteprima grande per il visualizzatore. `None` se il webview può
@@ -259,7 +330,7 @@ impl Library {
         Ok(n)
     }
 
-    fn export_blob(&self, a: &AssetDetail, target: &Path) -> Result<()> {
+    pub(crate) fn export_blob(&self, a: &AssetDetail, target: &Path) -> Result<()> {
         let mut f = std::io::BufWriter::new(std::fs::OpenOptions::new().write(true).create_new(true).open(target)?);
         let res = self
             .store
@@ -300,6 +371,15 @@ impl Library {
             let _ = std::fs::remove_file(self.preview_path(hash));
             let thumb = self.thumb_path(hash);
             let prefix = format!("{hash}-");
+            // Miniature piccole (stessi nomi di quelle normali, in un'altra cartella).
+            let small_dir = self.root.join("cache/thumbs-s").join(&hash[..2]);
+            for e in std::fs::read_dir(&small_dir).into_iter().flatten().flatten() {
+                let n = e.file_name();
+                let n = n.to_string_lossy();
+                if n.starts_with(&prefix) || n == format!("{hash}.jpg") {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
             if let Some(dir) = thumb.parent() {
                 let _ = std::fs::remove_file(&thumb);
                 for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
@@ -320,6 +400,91 @@ impl Library {
         self.purge(&ids)
     }
 
+    /// Originali su disco che il catalogo non conosce più (es. dopo il
+    /// ripristino di un backup o un import interrotto). Esclude quelli
+    /// scritti negli ultimi minuti, che potrebbero appartenere a un import
+    /// ancora in corso.
+    pub fn orphans(&self) -> Result<Vec<(String, u64)>> {
+        let known: std::collections::HashSet<String> = self.reader().blobs()?.into_iter().map(|(h, _)| h).collect();
+        Ok(self
+            .store
+            .list()
+            .into_iter()
+            .filter(|(h, _)| !known.contains(h))
+            .filter_map(|(h, p)| {
+                let md = std::fs::metadata(&p).ok()?;
+                let recent = md.modified().ok()?.elapsed().map(|a| a.as_secs() < 600).unwrap_or(true);
+                (!recent).then_some((h, md.len()))
+            })
+            .collect())
+    }
+
+    /// Riporta gli originali orfani nella libreria come nuovi elementi
+    /// (date e posizione si rileggono dai file). Restituisce l'esito dell'import.
+    pub fn recover_orphans(
+        &self,
+        cancel: &std::sync::atomic::AtomicBool,
+        on_progress: &mut dyn FnMut(&crate::import::Progress),
+    ) -> Result<crate::import::Progress> {
+        let dir = tempfile::tempdir_in(self.root.join("cache"))?;
+        for (hash, _) in self.orphans()? {
+            let src = self.store.path_for(&hash);
+            let codec = crate::store::detect_codec(&src)?;
+            let mut bytes = Vec::new();
+            self.store.copy_to(&hash, codec, &mut bytes)?;
+            let ext = sniff_ext(&bytes).unwrap_or("bin");
+            std::fs::write(dir.path().join(format!("recuperato-{}.{ext}", &hash[..12])), bytes)?;
+        }
+        crate::import::import_folder(self, dir.path(), cancel, on_progress)
+    }
+
+    /// Elimina gli originali orfani e i file temporanei rimasti.
+    /// Restituisce (file eliminati, byte liberati).
+    pub fn delete_orphans(&self) -> Result<(usize, u64)> {
+        let _gate = self.store_gate.write().unwrap_or_else(|e| e.into_inner());
+        let mut n = 0;
+        let mut bytes = 0;
+        for (hash, size) in self.orphans()? {
+            // Ricontrollo sotto il lucchetto: nel frattempo potrebbe essere stato reimportato.
+            if self.reader().blob_codec(&hash)?.is_some() {
+                continue;
+            }
+            if std::fs::remove_file(self.store.path_for(&hash)).is_ok() {
+                n += 1;
+                bytes += size;
+            }
+        }
+        for p in self.store.stale_temps() {
+            let size = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+            if std::fs::remove_file(&p).is_ok() {
+                n += 1;
+                bytes += size;
+            }
+        }
+        Ok((n, bytes))
+    }
+
+    /// Controllo a campione di `n` originali scelti a caso: per accorgersi
+    /// presto di un disco che si sta guastando senza rileggere tutto.
+    pub fn verify_sample(&self, n: usize) -> Result<Vec<String>> {
+        let mut blobs = self.reader().blobs()?;
+        let seed = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0) as u64;
+        // Mescolamento leggero (xorshift), basta per scegliere un campione.
+        let mut x = seed | 1;
+        for i in (1..blobs.len()).rev() {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            blobs.swap(i, (x % (i as u64 + 1)) as usize);
+        }
+        blobs.truncate(n);
+        Ok(blobs
+            .into_iter()
+            .filter(|(h, c)| !Codec::parse(c).and_then(|c| self.store.verify(h, c)).unwrap_or(false))
+            .map(|(h, _)| h)
+            .collect())
+    }
+
     /// Verifica l'integrità di tutti gli originali. Restituisce gli hash corrotti.
     pub fn verify_all(&self) -> Result<Vec<String>> {
         let blobs = self.reader().blobs()?;
@@ -332,4 +497,63 @@ impl Library {
             .map(|(h, _)| h.clone())
             .collect())
     }
+}
+
+/// Estensione dai primi byte del contenuto (per recuperare file senza nome).
+pub fn sniff_ext(b: &[u8]) -> Option<&'static str> {
+    let at = |i: usize, sig: &[u8]| b.get(i..i + sig.len()) == Some(sig);
+    if at(0, &[0xFF, 0xD8, 0xFF]) {
+        return Some("jpg");
+    }
+    if at(0, b"\x89PNG") {
+        return Some("png");
+    }
+    if at(0, b"GIF8") {
+        return Some("gif");
+    }
+    if at(0, b"RIFF") && at(8, b"WEBP") {
+        return Some("webp");
+    }
+    if at(0, b"BM") {
+        return Some("bmp");
+    }
+    if at(4, b"ftyp") {
+        let brand = b.get(8..12)?;
+        return Some(match brand {
+            b"heic" | b"heix" | b"hevc" | b"heim" | b"heis" | b"mif1" | b"msf1" => "heic",
+            b"avif" | b"avis" => "avif",
+            b"crx " => "cr3",
+            b"qt  " => "mov",
+            _ => "mp4",
+        });
+    }
+    if at(0, b"FUJIFILMCCD-RAW") {
+        return Some("raf");
+    }
+    if at(0, b"II*\0") || at(0, b"MM\0*") {
+        // TIFF e molti RAW hanno la stessa intestazione: si distingue dal
+        // produttore scritto nei primi KB (il lettore RAW guarda il contenuto).
+        let head = &b[..b.len().min(8192)];
+        let has = |s: &[u8]| head.windows(s.len()).any(|w| w == s);
+        return Some(if at(8, b"CR") || has(b"Canon") {
+            "cr2"
+        } else if has(b"NIKON") {
+            "nef"
+        } else if has(b"SONY") {
+            "arw"
+        } else if has(b"PENTAX") {
+            "pef"
+        } else if has(b"Leica") || has(b"DNG") {
+            "dng"
+        } else {
+            "tif"
+        });
+    }
+    if at(0, b"IIRO") || at(0, b"IIU\0") {
+        return Some(if at(0, b"IIRO") { "orf" } else { "rw2" });
+    }
+    if at(4, b"moov") || at(4, b"mdat") || at(4, b"wide") {
+        return Some("mov");
+    }
+    None
 }

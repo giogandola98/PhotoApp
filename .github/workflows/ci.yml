@@ -1,4 +1,4 @@
-# Test e controlli a ogni push / pull request.
+# Test e controlli a ogni push / pull request, su Linux, macOS e Windows.
 name: ci
 
 on:
@@ -8,10 +8,15 @@ on:
 
 jobs:
   test:
-    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [ubuntu-22.04, macos-latest, windows-latest]
+    runs-on: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v4
       - name: Dipendenze Linux
+        if: matrix.platform == 'ubuntu-22.04'
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
@@ -20,9 +25,27 @@ jobs:
           node-version: 22
           cache: npm
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: swatinem/rust-cache@v2
       - run: npm ci
       - run: npx tsc --noEmit
       - run: npm run build
       - run: cargo test -p photocore --release
-      - run: cargo check -p photoapp
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+
+  checks:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Versione unica (Cargo = package.json)
+        run: |
+          cargo_v=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+          npm_v=$(node -p "require('./package.json').version")
+          echo "Cargo $cargo_v, package.json $npm_v"
+          test "$cargo_v" = "$npm_v"
+          if [ "${GITHUB_REF_TYPE}" = tag ]; then test "v$cargo_v" = "${GITHUB_REF_NAME}"; fi
+      - name: Vulnerabilità note nelle dipendenze
+        uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}

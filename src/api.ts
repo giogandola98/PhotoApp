@@ -16,7 +16,8 @@ export interface Stats {
   geotagged: number;
 }
 export interface LibraryInfo { path: string; stats: Stats }
-export interface Album { id: number; name: string; parent_id: number | null; is_folder: boolean; count: number; cover: number | null }
+export type AlbumSort = "newest" | "oldest" | "manual";
+export interface Album { id: number; name: string; parent_id: number | null; is_folder: boolean; count: number; cover: number | null; sort: AlbumSort }
 export interface AssetDetail {
   id: number; hash: string; kind: string; filename: string; ext: string;
   width: number | null; height: number | null; taken_at: number;
@@ -24,16 +25,25 @@ export interface AssetDetail {
   duration_ms: number | null; favorite: boolean; codec: string; orig_size: number; stored_size: number;
   live_video_id: number | null; edited_hash: string | null; edited_ext: string | null;
   orientation: number | null; adjustments: string | null;
+  tz_offset: number | null; title: string | null; caption: string | null;
+  hidden: boolean; screenshot: boolean; shot: ShotInfo; exif_read: boolean; has_apple_edit: boolean;
 }
+export interface ShotInfo { iso: number | null; exposure: number | null; fnumber: number | null; focal: number | null }
+export interface BackupInfo { name: string; size: number }
 export interface Progress {
   phase: string; total: number; done: number; imported: number; duplicates: number; failed: number;
   bytes_in: number; bytes_stored: number; current: string; errors: string[]; skipped: number;
+  log_file: string | null;
 }
 export interface AppleReport { progress: Progress; missing_originals: number; albums: number; live_photos: number; edited: number; missing_examples: string[] }
-export interface ExportReport { done: number; errors: string[] }
+export interface ExportOptions {
+  format: "original" | "jpeg" | "png"; apply_edits: boolean; quality: number; max_side: number | null;
+  folders: "flat" | "date" | "album"; xmp: boolean; set_mtime: boolean; live_video: boolean;
+}
+export interface ExportProgress { total: number; done: number; current: string; errors: string[]; cancelled: boolean }
 export interface Editor { id: string; name: string; path: string }
 
-export type FilterName = "all" | "favorites" | "videos" | "raw" | "hidden" | "trash";
+export type FilterName = "all" | "favorites" | "videos" | "raw" | "screenshots" | "hidden" | "trash";
 
 export const api = {
   purge: (ids: number[]) => invoke<[number, number]>("purge", { ids }),
@@ -48,11 +58,25 @@ export const api = {
   openLibrary: (path: string, create = true) => invoke<LibraryInfo>("open_library", { path, create }).then(withLib),
   grid: (filter: FilterName, album?: number) => invoke<GridItem[]>("grid", { filter, album: album ?? null }),
   mapPoints: () => invoke<MapPoint[]>("map_points"),
+  search: (query: string) => invoke<GridItem[]>("search", { query }),
+  shotInfo: (id: number) => invoke<ShotInfo>("shot_info", { id }),
+  setText: (id: number, title: string | null, caption: string | null) => invoke<void>("set_text", { id, title, caption }),
+  /** `at`: nuova data (ora locale "ingenua", secondi); altrimenti `shift` secondi. */
+  setTakenAt: (ids: number[], at: number | null, shift = 0) => invoke<void>("set_taken_at", { ids, at, shift }),
+  setScreenshot: (ids: number[], value: boolean) => invoke<void>("set_screenshot", { ids, value }),
+  backups: () => invoke<BackupInfo[]>("backups"),
+  backupNow: () => invoke<string>("backup_now"),
+  restoreBackup: (name: string) => invoke<LibraryInfo>("restore_backup", { name }).then(withLib),
   asset: (id: number) => invoke<AssetDetail>("asset", { id }),
   albums: () => invoke<Album[]>("albums"),
   createAlbum: (name: string, parent?: number | null, folder = false) => invoke<number>("create_album", { name, parent: parent ?? null, folder }),
   renameAlbum: (id: number, name: string) => invoke<void>("rename_album", { id, name }),
   deleteAlbum: (id: number) => invoke<void>("delete_album", { id }),
+  moveAlbum: (id: number, parent: number | null) => invoke<void>("move_album", { id, parent }),
+  setAlbumSort: (album: number, sort: AlbumSort) => invoke<void>("set_album_sort", { album, sort }),
+  reorderAlbum: (album: number, ids: number[], before: number | null) => invoke<void>("reorder_album", { album, ids, before }),
+  setAlbumCover: (album: number, asset: number | null) => invoke<void>("set_album_cover", { album, asset }),
+  setUseOriginal: (id: number, value: boolean) => invoke<void>("set_use_original", { id, value }),
   addToAlbum: (album: number, ids: number[]) => invoke<void>("add_to_album", { album, ids }),
   removeFromAlbum: (album: number, ids: number[]) => invoke<void>("remove_from_album", { album, ids }),
   setFavorite: (ids: number[], value: boolean) => invoke<void>("set_favorite", { ids, value }),
@@ -63,9 +87,19 @@ export const api = {
   importFolder: (path: string) => invoke<Progress>("import_folder", { path }),
   importApple: (path?: string | null) => invoke<AppleReport>("import_apple", { path: path ?? null }),
   cancelImport: () => invoke<void>("cancel_import"),
-  export: (ids: number[], dest: string) => invoke<ExportReport>("export", { ids, dest }),
-  exportEdited: (ids: number[], dest: string) => invoke<ExportReport>("export_edited", { ids, dest }),
+  reveal: (path: string) => invoke<void>("reveal", { path }),
+  checkUpdate: () => invoke<{ version: string; notes: string | null } | null>("check_update"),
+  installUpdate: () => invoke<void>("install_update"),
+  onUpdateProgress: (cb: (got: number, total: number | null) => void): Promise<UnlistenFn> =>
+    listen<[number, number | null]>("update-progress", (e) => cb(e.payload[0], e.payload[1])),
+  export: (ids: number[], dest: string, options: ExportOptions) => invoke<ExportProgress>("export", { ids, dest, options }),
+  cancelExport: () => invoke<void>("cancel_export"),
+  onExportProgress: (cb: (p: ExportProgress) => void): Promise<UnlistenFn> => listen<ExportProgress>("export-progress", (e) => cb(e.payload)),
   verify: () => invoke<string[]>("verify"),
+  orphans: () => invoke<[number, number]>("orphans"),
+  recoverOrphans: () => invoke<Progress>("recover_orphans"),
+  deleteOrphans: () => invoke<[number, number]>("delete_orphans"),
+  onIntegrityWarning: (cb: (bad: number) => void): Promise<UnlistenFn> => listen<number>("integrity-warning", (e) => cb(e.payload)),
   externalEditors: () => invoke<Editor[]>("external_editors"),
   openInEditor: (id: number, editor: string) => invoke<void>("open_in_editor", { id, editor }),
   onImportProgress: (cb: (p: Progress) => void): Promise<UnlistenFn> =>
@@ -83,7 +117,8 @@ const base = isWindows ? "http://media.localhost/" : "media://localhost/";
 export const media = {
   // `l` distingue le librerie (gli id ripartono da 1 in ognuna) e `v` la
   // versione: la cache del webview non mostra mai contenuti vecchi.
-  thumb: (id: number, ver = 0) => `${base}thumb/${id}?l=${libToken}&v=${ver}`,
+  /** `small`: miniatura da 256 px per celle piccole. */
+  thumb: (id: number, ver = 0, small = false) => `${base}thumb/${id}?l=${libToken}&v=${ver}${small ? "&s=1" : ""}`,
   view: (id: number, ver = "") => `${base}view/${id}?l=${libToken}&v=${ver.slice(0, 12)}`,
   video: (id: number) => `${base}video/${id}?l=${libToken}`,
   /** Da chiamare quando si apre una libreria. */
@@ -113,6 +148,23 @@ const fullFmt = new Intl.DateTimeFormat("it-IT", { weekday: "long", day: "numeri
 const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 export const fmtMonth = (ts: number) => cap(monthFmt.format(dateOf(ts)));
 export const fmtFull = (ts: number) => cap(fullFmt.format(dateOf(ts)));
+/** Data per un campo di testo: "AAAA-MM-GG HH:MM". */
+export const fmtInputDate = (ts: number) => new Date(ts * 1000).toISOString().slice(0, 16).replace("T", " ");
+/** Interpreta "AAAA-MM-GG[ HH:MM[:SS]]" come ora locale "ingenua" (secondi). */
+export function parseInputDate(v: string): number | null {
+  const m = v.trim().match(/^(\d{4})-(\d{1,2})-(\d{1,2})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2}))?)?$/);
+  if (!m || +m[2] < 1 || +m[2] > 12 || +m[3] < 1 || +m[3] > 31 || +(m[4] ?? 0) > 23) return null;
+  return Date.UTC(+m[1], +m[2] - 1, +m[3], +(m[4] ?? 0), +(m[5] ?? 0), +(m[6] ?? 0)) / 1000;
+}
+/** Dati di scatto in una riga: "ISO 100 · 1/250 s · f/2,8 · 35 mm". */
+export function fmtShot(s: ShotInfo): string | null {
+  const parts: string[] = [];
+  if (s.iso) parts.push(`ISO ${s.iso}`);
+  if (s.exposure) parts.push(s.exposure >= 1 ? `${+s.exposure.toFixed(1)} s` : `1/${Math.round(1 / s.exposure)} s`);
+  if (s.fnumber) parts.push(`f/${s.fnumber.toFixed(1).replace(".0", "").replace(".", ",")}`);
+  if (s.focal) parts.push(`${Math.round(s.focal)} mm`);
+  return parts.length ? parts.join(" · ") : null;
+}
 export function fmtDuration(ms: number): string {
   const s = Math.round(ms / 1000);
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;

@@ -31,6 +31,8 @@ pub struct ImportItem {
     pub hidden: bool,
     pub title: Option<String>,
     pub caption: Option<String>,
+    /// La sorgente sa già che è uno screenshot (Apple Foto).
+    pub screenshot: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -46,7 +48,49 @@ pub struct Progress {
     pub bytes_in: u64,
     pub bytes_stored: u64,
     pub current: String,
+    /// I primi errori (quelli mostrati nell'interfaccia durante l'import).
     pub errors: Vec<String>,
+    /// Tutti gli errori, per il file di registro.
+    #[serde(skip)]
+    pub all_errors: Vec<String>,
+    /// File di registro scritto a fine import, se ci sono stati errori.
+    pub log_file: Option<String>,
+}
+
+/// Scrive l'elenco completo degli errori in `logs/import-<data>.txt` nella
+/// libreria. Restituisce il percorso, o `None` se non ci sono errori.
+pub fn write_log(lib: &Library, p: &mut Progress, source: &str) -> Option<String> {
+    if p.all_errors.is_empty() {
+        return None;
+    }
+    let dir = lib.root.join("logs");
+    std::fs::create_dir_all(&dir).ok()?;
+    let now = chrono::Local::now();
+    let path = dir.join(format!("import-{}.txt", now.format("%Y%m%d-%H%M%S")));
+    let mut text = format!(
+        "PhotoApp {} — import del {}\nSorgente: {source}\nNuovi: {}  Già presenti: {}  Eliminati in passato: {}  Errori: {}\n\n",
+        env!("CARGO_PKG_VERSION"),
+        now.format("%d/%m/%Y %H:%M"),
+        p.imported,
+        p.duplicates,
+        p.skipped,
+        p.failed,
+    );
+    for e in &p.all_errors {
+        text.push_str(e);
+        text.push('\n');
+    }
+    std::fs::write(&path, text).ok()?;
+    // Si tengono gli ultimi 50 registri.
+    let mut logs: Vec<_> = std::fs::read_dir(&dir).ok()?.flatten().map(|e| e.path())
+        .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("import-"))).collect();
+    logs.sort();
+    while logs.len() > 50 {
+        let _ = std::fs::remove_file(logs.remove(0));
+    }
+    let s = path.display().to_string();
+    p.log_file = Some(s.clone());
+    Some(s)
 }
 
 /// Stato di un elemento prima dell'import.
@@ -143,6 +187,9 @@ fn process(lib: &Library, item: &ImportItem) -> Result<Processed> {
         .or_else(|| path.file_name().map(|f| f.to_string_lossy().into_owned()))
         .unwrap_or_default();
 
+    let screenshot = kind == Kind::Image
+        && (item.screenshot
+            || crate::db::looks_like_screenshot(&filename, &ext, m.make.as_deref(), m.user_comment.as_deref()));
     let asset = NewAsset {
         hash: blob.hash.clone(),
         kind: kind.as_str().into(),
@@ -155,10 +202,15 @@ fn process(lib: &Library, item: &ImportItem) -> Result<Processed> {
         tz_offset: item.tz_offset.or(m.tz_offset),
         lat: item.lat.or(m.lat),
         lon: item.lon.or(m.lon),
+        screenshot,
         make: m.make,
         model: m.model,
         lens: m.lens,
         duration_ms: m.duration_ms,
+        iso: m.iso,
+        exposure: m.exposure,
+        fnumber: m.fnumber,
+        focal: m.focal,
         favorite: item.favorite,
         hidden: item.hidden,
         title: item.title.clone(),
@@ -219,6 +271,11 @@ pub fn import_items(
                 progress.current = it.path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
                 let res = match (st, res) {
                     (Slot::Known(id), _) => {
+                        // Reimport da Apple Foto: recupera la marcatura degli
+                        // screenshot anche per gli elementi già presenti.
+                        if it.screenshot {
+                            db.set_screenshot(&[id], true)?;
+                        }
                         out[idx] = Some(id);
                         progress.duplicates += 1;
                         continue;
@@ -248,8 +305,12 @@ pub fn import_items(
                     }
                     Err(e) => {
                         progress.failed += 1;
+                        let msg = format!("{}: {e:#}", it.path.display());
+                        if progress.all_errors.len() < 100_000 {
+                            progress.all_errors.push(msg.clone());
+                        }
                         if progress.errors.len() < 200 {
-                            progress.errors.push(format!("{}: {e:#}", it.path.display()));
+                            progress.errors.push(msg);
                         }
                     }
                 }
@@ -353,6 +414,7 @@ pub fn import_folder(
         }
     }
     drop(db);
+    write_log(lib, &mut progress, &root.display().to_string());
     progress.phase = "Completato".into();
     on_progress(&progress);
     Ok(progress)

@@ -63,7 +63,7 @@ pub fn zstd_worth_trying(ext: &str) -> bool {
 }
 
 /// Riconosce il codec di un blob già scritto dai primi byte.
-fn detect_codec(path: &Path) -> Result<Codec> {
+pub fn detect_codec(path: &Path) -> Result<Codec> {
     let mut head = [0u8; 12];
     let n = File::open(path)?.read(&mut head)?;
     let h = &head[..n];
@@ -112,6 +112,35 @@ impl BlobStore {
         let root = root.into();
         fs::create_dir_all(&root)?;
         Ok(Self { root })
+    }
+
+    /// Tutti i file di originali presenti su disco: (hash, percorso).
+    /// Ignora i file temporanei di scritture in corso o interrotte.
+    pub fn list(&self) -> Vec<(String, PathBuf)> {
+        walkdir::WalkDir::new(&self.root)
+            .min_depth(2)
+            .max_depth(2)
+            .into_iter()
+            .flatten()
+            .filter(|e| e.file_type().is_file())
+            .filter_map(|e| {
+                let name = e.file_name().to_str()?.to_string();
+                (name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit())).then(|| (name, e.into_path()))
+            })
+            .collect()
+    }
+
+    /// File temporanei rimasti da scritture interrotte (più vecchi di un'ora).
+    pub fn stale_temps(&self) -> Vec<PathBuf> {
+        walkdir::WalkDir::new(&self.root)
+            .min_depth(2)
+            .max_depth(2)
+            .into_iter()
+            .flatten()
+            .filter(|e| e.file_type().is_file() && e.file_name().to_string_lossy().starts_with(".tmp"))
+            .filter(|e| e.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).is_some_and(|a| a.as_secs() > 3600))
+            .map(|e| e.into_path())
+            .collect()
     }
 
     pub fn path_for(&self, hash: &str) -> PathBuf {

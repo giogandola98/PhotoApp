@@ -51,7 +51,23 @@ function show(o: Opts): Promise<string | null> {
   });
 }
 
+/** Scelta tra più pulsanti: restituisce l'indice premuto, o -1 (Esc). */
+function choose(title: string, message: string, buttons: { label: string; primary?: boolean; danger?: boolean }[]): Promise<number> {
+  return new Promise((resolve) => {
+    const prev = document.activeElement as HTMLElement | null;
+    const done = (i: number) => { back.remove(); document.removeEventListener("keydown", onKey, true); prev?.focus(); resolve(i); };
+    const row = h("div", { class: "dlg-buttons" },
+      ...buttons.map((b, i) => h("button", { class: `btn${b.primary ? " primary" : ""}${b.danger ? " danger" : ""}`, onclick: () => done(i) }, b.label)));
+    const back = h("div", { class: "dlg-back" }, h("div", { class: "dlg", role: "dialog" }, h("h3", {}, title), h("p", { class: "dlg-msg" }, message), row));
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") { e.stopPropagation(); e.preventDefault(); done(-1); } };
+    document.addEventListener("keydown", onKey, true);
+    document.body.append(back);
+    (row.querySelector(".primary") as HTMLElement | null)?.focus();
+  });
+}
+
 export const dialog = {
+  choose,
   /** Messaggio informativo. */
   alert: (title: string, message?: string) => show({ title, message, cancel: null }).then(() => undefined),
   /** Conferma sì/no. */

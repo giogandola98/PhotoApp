@@ -40,6 +40,8 @@ export class Grid {
   onContext: (ev: MouseEvent, index: number) => void = () => {};
   /** Clic sul cuore di una miniatura. */
   onFavorite: (id: number, value: boolean) => void = () => {};
+  /** Se impostato (album in ordine personalizzato), le foto si riordinano trascinandole. */
+  onReorder: ((ids: number[], before: number | null) => void) | null = null;
 
   constructor() {
     this.inner = h("div", { class: "grid-inner" });
@@ -169,6 +171,8 @@ export class Grid {
     const top = this.el.scrollTop - OVERSCAN;
     const bottom = this.el.scrollTop + this.el.clientHeight + OVERSCAN;
     const keep = new Set<string>();
+    // Celle piccole: miniatura da 256 px (riempie la cella sul lato corto).
+    const small = this.cell * devicePixelRatio <= 170;
     for (let ri = this.rowAt(Math.max(0, top)); ri < this.rows.length && this.rows[ri].y < bottom; ri++) {
       const r = this.rows[ri];
       if (r.header) {
@@ -185,11 +189,11 @@ export class Grid {
       }
       for (let i = r.start; i < r.end; i++) {
         const it = this.items[i];
-        const key = `c${it[0]}.${it[7]}.${it[5] ? 1 : 0}.${it[4]}`;
+        const key = `c${it[0]}.${it[7]}.${it[5] ? 1 : 0}.${it[4]}.${small ? "s" : "l"}`;
         keep.add(key);
         let n = this.nodes.get(key);
         if (!n) {
-          n = this.makeCell(it);
+          n = this.makeCell(it, small);
           this.inner.append(n);
           this.nodes.set(key, n);
         }
@@ -204,9 +208,9 @@ export class Grid {
     for (const [k, n] of this.nodes) if (!keep.has(k)) { n.remove(); this.nodes.delete(k); }
   }
 
-  private makeCell(it: GridItem): HTMLElement {
+  private makeCell(it: GridItem, small: boolean): HTMLElement {
     const [id, , , , kind, fav, live, ver] = it;
-    const img = h("img", { src: media.thumb(id, ver), loading: "lazy", decoding: "async", draggable: "false" });
+    const img = h("img", { src: media.thumb(id, ver, small), loading: "lazy", decoding: "async", draggable: "false" });
     img.addEventListener("error", () => img.classList.add("broken"), { once: true });
     img.addEventListener("load", () => img.classList.add("loaded"), { once: true });
     const cell = h("div", { class: "cell", draggable: "true" }, img);
@@ -214,6 +218,25 @@ export class Grid {
     cell.addEventListener("dragstart", (e) => {
       if (!this.selection.has(id)) { this.selection.clear(); this.selection.add(id); this.render(); this.onSelect(); }
       e.dataTransfer?.setData("text/plain", `${this.selection.size} foto`);
+      e.dataTransfer?.setData("application/x-photos", "1");
+    });
+    // Riordino: rilasciando su una foto, la selezione va prima (metà sinistra) o dopo (metà destra).
+    const side = (e: DragEvent) => e.offsetX < cell.clientWidth / 2 ? "before" : "after";
+    cell.addEventListener("dragover", (e) => {
+      if (!this.onReorder || !e.dataTransfer?.types.includes("application/x-photos") || this.selection.has(id)) return;
+      e.preventDefault();
+      cell.classList.toggle("drop-before", side(e) === "before");
+      cell.classList.toggle("drop-after", side(e) === "after");
+    });
+    cell.addEventListener("dragleave", () => cell.classList.remove("drop-before", "drop-after"));
+    cell.addEventListener("drop", (e) => {
+      cell.classList.remove("drop-before", "drop-after");
+      if (!this.onReorder || this.selection.has(id)) return;
+      e.preventDefault();
+      const order = this.ids();
+      const i = order.indexOf(id) + (side(e) === "after" ? 1 : 0);
+      const before = order.slice(i).find((x) => !this.selection.has(x)) ?? null;
+      this.onReorder(order.filter((x) => this.selection.has(x)), before);
     });
     if (kind === "video") cell.append(h("span", { class: "badge bl" }, icon("play", 15)));
     if (kind === "raw") cell.append(h("span", { class: "badge tr" }, "RAW"));

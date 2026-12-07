@@ -1,6 +1,6 @@
 [package]
 name = "photocore"
-version = "0.1.1"
+version.workspace = true
 edition = "2021"
 
 [dependencies]
@@ -20,5 +20,6 @@ chrono = "0.4"
 tempfile = "3"
 jpegxl-rs = { version = "0.17.0", features = ["vendored"] }
 jpeg-decoder = { version = "0.3", default-features = false }
+zune-heic = "0.5"
 
 [dev-dependencies]

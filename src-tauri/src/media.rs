@@ -65,7 +65,8 @@ fn handle_inner(app: &AppHandle, req: &Request<Vec<u8>>) -> anyhow::Result<Respo
 
     match kind {
         "thumb" => {
-            let p = lib.thumbnail(id)?;
+            let small = req.uri().query().is_some_and(|q| q.split('&').any(|kv| kv == "s=1"));
+            let p = if small { lib.thumbnail_small(id)? } else { lib.thumbnail(id)? };
             Ok(ok(std::fs::read(p)?, "image/jpeg", true))
         }
         "view" => {

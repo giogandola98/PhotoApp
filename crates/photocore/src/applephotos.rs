@@ -47,6 +47,7 @@ struct PAsset {
     has_adjustments: bool,
     title: Option<String>,
     caption: Option<String>,
+    screenshot: bool,
 }
 
 /// Apre il catalogo di Apple Foto in sola lettura. Se non si riesce (Foto
@@ -138,11 +139,13 @@ fn read_assets(c: &Connection) -> Result<Vec<PAsset>> {
     } else { "" };
     let trashed = if has("ZTRASHEDSTATE") { "COALESCE(a.ZTRASHEDSTATE,0) = 0" } else { "1" };
     let adjusted = if has("ZHASADJUSTMENTS") { "a.ZHASADJUSTMENTS" } else { "0" };
+    // Apple marca gli screenshot con il sottotipo 10.
+    let screenshot = if has("ZKINDSUBTYPE") { "COALESCE(a.ZKINDSUBTYPE,0) = 10" } else { "0" };
 
     let sql = format!(
         "SELECT a.Z_PK, a.ZUUID, a.ZDIRECTORY, a.ZFILENAME, aa.ZORIGINALFILENAME, a.ZDATECREATED,
                 {tz}, a.ZLATITUDE, a.ZLONGITUDE, COALESCE(a.ZFAVORITE,0), COALESCE(a.ZHIDDEN,0),
-                COALESCE({adjusted},0), {title}, {caption}
+                COALESCE({adjusted},0), {title}, {caption}, {screenshot}
          FROM {asset_table} a
          LEFT JOIN ZADDITIONALASSETATTRIBUTES aa ON aa.ZASSET = a.Z_PK
          {join_desc}
@@ -175,6 +178,7 @@ fn read_assets(c: &Connection) -> Result<Vec<PAsset>> {
                 has_adjustments: r.get::<_, i64>(11)? != 0,
                 title: r.get(12)?,
                 caption: r.get(13)?,
+                screenshot: r.get::<_, i64>(14)? != 0,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -338,6 +342,7 @@ pub fn import_apple_photos(
             hidden: a.hidden,
             title: a.title.clone(),
             caption: a.caption.clone(),
+            screenshot: a.screenshot,
             ..base.clone()
         });
         roles.push(Role::Main(i));
@@ -448,6 +453,7 @@ pub fn import_apple_photos(
 
     progress.phase = "Completato".into();
     on_progress(&progress);
+    crate::import::write_log(lib, &mut progress, &format!("Apple Foto: {}", photos_lib.display()));
     report.progress = progress;
     Ok(report)
 }

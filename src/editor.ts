@@ -15,15 +15,22 @@ export interface Adjustments {
   vignette: number;   // -100..100
   rot: number;        // 0, 90, 180, 270
   flip: boolean;
+  /** Raddrizzamento in gradi (-45..45), dopo rotazione e ribaltamento. */
+  angle: number;
+  /** Ritaglio [x, y, larghezza, altezza] in frazioni dell'immagine raddrizzata. */
+  crop: [number, number, number, number];
 }
+
+export const FULL_CROP: [number, number, number, number] = [0, 0, 1, 1];
 
 export const DEFAULT_ADJ: Adjustments = {
   exposure: 0, contrast: 0, highlights: 0, shadows: 0, whites: 0, blacks: 0,
   temp: 0, tint: 0, saturation: 0, vibrance: 0, vignette: 0, rot: 0, flip: false,
+  angle: 0, crop: FULL_CROP,
 };
 
-/** Regolazioni numeriche (tutte tranne il ribaltamento). */
-export type NumericKey = Exclude<keyof Adjustments, "flip">;
+/** Regolazioni numeriche dei cursori. */
+export type NumericKey = Exclude<keyof Adjustments, "flip" | "crop">;
 
 export const SLIDERS: { key: NumericKey; label: string; min: number; max: number; step: number; group: string }[] = [
   { key: "exposure", label: "Esposizione", min: -3, max: 3, step: 0.01, group: "Luce" },
@@ -52,41 +59,80 @@ export function parseAdj(json: string | null): Adjustments | null {
   }
   if (typeof raw.rot === "number" && [0, 90, 180, 270].includes(raw.rot)) a.rot = raw.rot;
   a.flip = raw.flip === true;
+  if (typeof raw.angle === "number" && Number.isFinite(raw.angle)) a.angle = Math.max(-45, Math.min(45, raw.angle));
+  a.crop = validCrop(raw.crop) ?? FULL_CROP;
   return a;
 }
 
+function validCrop(c: unknown): [number, number, number, number] | null {
+  if (!Array.isArray(c) || c.length !== 4 || !c.every((v) => typeof v === "number" && Number.isFinite(v))) return null;
+  const [x, y, w, h] = c as number[];
+  if (w < 0.01 || h < 0.01 || x < 0 || y < 0 || x + w > 1.0001 || y + h > 1.0001) return null;
+  return [x, y, w, h];
+}
+
+const isFullCrop = (c: readonly number[]) => c[0] === 0 && c[1] === 0 && c[2] === 1 && c[3] === 1;
+
 export function isIdentity(a: Adjustments): boolean {
-  return (Object.keys(DEFAULT_ADJ) as (keyof Adjustments)[]).every((k) => a[k] === DEFAULT_ADJ[k]);
+  return (Object.keys(DEFAULT_ADJ) as (keyof Adjustments)[]).every((k) =>
+    k === "crop" ? isFullCrop(a.crop) : a[k] === DEFAULT_ADJ[k]);
+}
+
+/** Copia indipendente (il ritaglio è un array). */
+export const cloneAdj = (a: Adjustments): Adjustments => ({ ...a, crop: [...a.crop] as Adjustments["crop"] });
+
+/**
+ * Ingrandimento necessario perché l'immagine ruotata di `angle` gradi copra
+ * ancora tutto il riquadro (niente angoli vuoti). `aspect` = larghezza/altezza.
+ */
+export function fillScale(angle: number, aspect: number): number {
+  const t = (Math.abs(angle) * Math.PI) / 180;
+  const c = Math.cos(t), s = Math.sin(t);
+  return Math.max(c + s / aspect, c + s * aspect);
 }
 
 const VS = `#version 300 es
 in vec2 pos;
-uniform int rot;
-uniform bool flip;
-out vec2 uv;
+out vec2 q;
 void main() {
-  vec2 t = pos * 0.5 + 0.5;
-  t.y = 1.0 - t.y;
-  if (flip) t.x = 1.0 - t.x;
-  if (rot == 90) t = vec2(t.y, 1.0 - t.x);
-  else if (rot == 180) t = vec2(1.0 - t.x, 1.0 - t.y);
-  else if (rot == 270) t = vec2(1.0 - t.y, t.x);
-  uv = t;
+  q = pos * 0.5 + 0.5;
+  q.y = 1.0 - q.y;
   gl_Position = vec4(pos, 0.0, 1.0);
 }`;
 
 const FS = `#version 300 es
 precision highp float;
-in vec2 uv;
+in vec2 q;
 out vec4 color;
 uniform sampler2D img;
+uniform int rot;
+uniform bool flip;
+uniform vec4 crop;     // x, y, w, h nello spazio raddrizzato
+uniform float angle;   // radianti
+uniform float aspect;  // larghezza/altezza dopo la rotazione a 90°
+uniform float fill;    // ingrandimento per coprire il riquadro
 uniform float exposure, contrast, highlights, shadows, whites, blacks, temp, tint, saturation, vibrance, vignette;
 
 vec3 toLin(vec3 c) { return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(0.04045, c)); }
 vec3 toSrgb(vec3 c) { c = max(c, 0.0); return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, c)); }
 float luma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
 
+// Stessa mappatura di edits.rs: ritaglio -> raddrizzamento -> orientamento.
+vec2 sourceUv(vec2 q) {
+  vec2 o = crop.xy + q * crop.zw;
+  vec2 p = (o - 0.5) * vec2(aspect, 1.0);
+  float c = cos(angle), s = sin(angle);
+  p = vec2(c * p.x + s * p.y, -s * p.x + c * p.y) / fill;
+  vec2 t = p / vec2(aspect, 1.0) + 0.5;
+  if (flip) t.x = 1.0 - t.x;
+  if (rot == 90) t = vec2(t.y, 1.0 - t.x);
+  else if (rot == 180) t = vec2(1.0 - t.x, 1.0 - t.y);
+  else if (rot == 270) t = vec2(1.0 - t.y, t.x);
+  return t;
+}
+
 void main() {
+  vec2 uv = sourceUv(q);
   vec3 c = toLin(texture(img, uv).rgb);
   // Bilanciamento del bianco (moltiplicatori sui canali, in lineare).
   c *= vec3(1.0 + temp * 0.25, 1.0 - tint * 0.2, 1.0 - temp * 0.25);
@@ -177,10 +223,18 @@ export class GlRenderer {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
   }
 
-  render(a: Adjustments) {
-    const gl = this.gl;
+  /** Dimensioni dell'immagine dopo rotazione a 90° e ribaltamento. */
+  orientedSize(a: Adjustments): [number, number] {
     const swap = a.rot === 90 || a.rot === 270;
-    const w = swap ? this.imgH : this.imgW, hh = swap ? this.imgW : this.imgH;
+    return swap ? [this.imgH, this.imgW] : [this.imgW, this.imgH];
+  }
+
+  /** `crop` = null per disegnare tutto (mentre si sceglie il ritaglio). */
+  render(a: Adjustments, crop: readonly number[] | null = a.crop) {
+    const gl = this.gl;
+    const [ow, oh] = this.orientedSize(a);
+    const c = crop ?? FULL_CROP;
+    const w = Math.max(1, Math.round(ow * c[2])), hh = Math.max(1, Math.round(oh * c[3]));
     // Riassegnare le dimensioni rialloca il buffer: solo se cambiano.
     if (this.canvas.width !== w) this.canvas.width = w;
     if (this.canvas.height !== hh) this.canvas.height = hh;
@@ -192,8 +246,12 @@ export class GlRenderer {
     };
     gl.uniform1i(u("rot"), a.rot);
     gl.uniform1i(u("flip"), a.flip ? 1 : 0);
+    gl.uniform4f(u("crop"), c[0], c[1], c[2], c[3]);
+    gl.uniform1f(u("angle"), (a.angle * Math.PI) / 180);
+    gl.uniform1f(u("aspect"), ow / oh);
+    gl.uniform1f(u("fill"), fillScale(a.angle, ow / oh));
     gl.uniform1f(u("exposure"), a.exposure);
-    for (const s of SLIDERS) if (s.key !== "exposure") gl.uniform1f(u(s.key), a[s.key] / 100);
+    for (const s of SLIDERS) if (s.key !== "exposure" && s.key !== "angle") gl.uniform1f(u(s.key), a[s.key] / 100);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   }
 

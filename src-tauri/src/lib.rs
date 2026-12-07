@@ -17,6 +17,7 @@ pub struct AppState {
     lib: RwLock<Option<Arc<Library>>>,
     cancel: Arc<AtomicBool>,
     importing: AtomicBool,
+    export_cancel: Arc<AtomicBool>,
 }
 
 type R<T> = Result<T, String>;
@@ -50,6 +51,25 @@ struct Config {
 
 fn config_path(app: &AppHandle) -> Option<PathBuf> {
     app.path().app_config_dir().ok().map(|d| d.join("config.json"))
+}
+
+/// Identificativo usato fino alla 0.1.1: la configurazione (ultima libreria
+/// aperta) viene ripresa da lì la prima volta.
+const OLD_IDENTIFIER: &str = "io.github.photoapp";
+
+fn migrate_config(app: &AppHandle) {
+    let Some(new) = config_path(app) else { return };
+    if new.exists() {
+        return;
+    }
+    let Some(base) = new.parent().and_then(|d| d.parent()) else { return };
+    let old = base.join(OLD_IDENTIFIER).join("config.json");
+    if old.exists() {
+        if let Some(d) = new.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        let _ = std::fs::copy(&old, &new);
+    }
 }
 
 fn load_config(app: &AppHandle) -> Config {
@@ -131,7 +151,7 @@ async fn open_library(app: AppHandle, state: State<'_, AppState>, path: String, 
     let stats = lib.db().stats().map_err(e)?;
     state.set_lib(lib);
     if let Ok(l) = state.lib() {
-        purge_expired(l);
+        maintenance(&app, l);
     }
     save_config(&app, &Config { library: Some(p.clone()) });
     Ok(LibraryInfo { path: p.display().to_string(), stats })
@@ -145,6 +165,7 @@ fn parse_filter(filter: &str, album: Option<i64>) -> Filter {
         ("raw", _) => Filter::Raw,
         ("hidden", _) => Filter::Hidden,
         ("trash", _) => Filter::Trash,
+        ("screenshots", _) => Filter::Screenshots,
         _ => Filter::All,
     }
 }
@@ -154,6 +175,83 @@ async fn grid(state: State<'_, AppState>, filter: String, album: Option<i64>) ->
     let lib = state.lib()?;
     let f = parse_filter(&filter, album);
     blocking(move || lib.reader().grid(f)).await
+}
+
+#[tauri::command]
+async fn search(state: State<'_, AppState>, query: String) -> R<Vec<GridItem>> {
+    let lib = state.lib()?;
+    blocking(move || lib.reader().search(&query)).await
+}
+
+/// Dati di scatto (letti dal file la prima volta, per le foto importate
+/// prima che PhotoApp li salvasse).
+#[tauri::command]
+async fn shot_info(state: State<'_, AppState>, id: i64) -> R<photocore::db::ShotInfo> {
+    let lib = state.lib()?;
+    blocking(move || {
+        let a = lib.asset(id)?;
+        lib.shot_info(&a)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn set_text(state: State<'_, AppState>, id: i64, title: Option<String>, caption: Option<String>) -> R<()> {
+    state.lib()?.db().set_text(id, title.as_deref(), caption.as_deref()).map_err(e)
+}
+
+#[tauri::command]
+async fn set_taken_at(state: State<'_, AppState>, ids: Vec<i64>, at: Option<i64>, shift: Option<i64>) -> R<()> {
+    state.lib()?.db().set_taken_at(&ids, at, shift.unwrap_or(0)).map_err(e)
+}
+
+#[tauri::command]
+async fn set_screenshot(state: State<'_, AppState>, ids: Vec<i64>, value: bool) -> R<()> {
+    state.lib()?.db().set_screenshot(&ids, value).map_err(e)
+}
+
+#[derive(Serialize)]
+struct BackupInfo {
+    name: String,
+    size: u64,
+}
+
+#[tauri::command]
+async fn backups(state: State<'_, AppState>) -> R<Vec<BackupInfo>> {
+    Ok(state.lib()?.backups().into_iter().map(|(name, size)| BackupInfo { name, size }).collect())
+}
+
+#[tauri::command]
+async fn backup_now(state: State<'_, AppState>) -> R<String> {
+    let lib = state.lib()?;
+    blocking(move || {
+        let path = lib.root.join("library.db");
+        let p = lib.reader().backup(&path, "manuale")?;
+        Ok(p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
+    })
+    .await
+}
+
+/// Ripristina un backup del catalogo: chiude la libreria, sostituisce il
+/// catalogo (conservando quello attuale tra i backup) e la riapre.
+#[tauri::command]
+async fn restore_backup(state: State<'_, AppState>, name: String) -> R<LibraryInfo> {
+    if state.importing.load(Ordering::SeqCst) {
+        return Err("Attendi la fine dell'import prima di ripristinare un backup".into());
+    }
+    let root = state.lib()?.root.clone();
+    *state.lib.write().unwrap_or_else(|p| p.into_inner()) = None;
+    let r = blocking({
+        let root = root.clone();
+        move || Library::restore_backup(&root, &name)
+    })
+    .await;
+    // Si riapre comunque, anche se il ripristino non è riuscito.
+    let lib = Library::open(&root).map_err(e)?;
+    let stats = lib.db().stats().map_err(e)?;
+    state.set_lib(lib);
+    r?;
+    Ok(LibraryInfo { path: root.display().to_string(), stats })
 }
 
 #[tauri::command]
@@ -191,6 +289,31 @@ async fn rename_album(state: State<'_, AppState>, id: i64, name: String) -> R<()
 #[tauri::command]
 async fn delete_album(state: State<'_, AppState>, id: i64) -> R<()> {
     state.lib()?.db().delete_album(id).map_err(e)
+}
+
+#[tauri::command]
+async fn move_album(state: State<'_, AppState>, id: i64, parent: Option<i64>) -> R<()> {
+    state.lib()?.db().move_album(id, parent).map_err(e)
+}
+
+#[tauri::command]
+async fn set_album_sort(state: State<'_, AppState>, album: i64, sort: photocore::db::AlbumSort) -> R<()> {
+    state.lib()?.db().set_album_sort(album, sort).map_err(e)
+}
+
+#[tauri::command]
+async fn reorder_album(state: State<'_, AppState>, album: i64, ids: Vec<i64>, before: Option<i64>) -> R<()> {
+    state.lib()?.db().reorder_album(album, &ids, before).map_err(e)
+}
+
+#[tauri::command]
+async fn set_album_cover(state: State<'_, AppState>, album: i64, asset: Option<i64>) -> R<()> {
+    state.lib()?.db().set_album_cover(album, asset).map_err(e)
+}
+
+#[tauri::command]
+async fn set_use_original(state: State<'_, AppState>, id: i64, value: bool) -> R<()> {
+    state.lib()?.db().set_use_original(id, value).map_err(e)
 }
 
 #[tauri::command]
@@ -235,10 +358,27 @@ async fn empty_trash(state: State<'_, AppState>) -> R<(usize, u64)> {
 /// Come Apple Foto: ciò che è nel cestino da più di 30 giorni se ne va.
 const TRASH_DAYS: i64 = 30;
 
-fn purge_expired(lib: Arc<Library>) {
+/// Originali ricontrollati a caso a ogni apertura.
+const SAMPLE_VERIFY: usize = 40;
+
+/// Manutenzione all'apertura, in background: pulizia del cestino, backup
+/// giornaliero del catalogo e controllo a campione degli originali (se
+/// qualcosa non torna, l'interfaccia riceve l'evento "integrity-warning").
+fn maintenance(app: &AppHandle, lib: Arc<Library>) {
+    let app = app.clone();
     std::thread::spawn(move || {
         if let Err(err) = lib.empty_trash(Some(TRASH_DAYS * 86_400)) {
             eprintln!("pulizia del cestino non riuscita: {err:#}");
+        }
+        if let Err(err) = lib.backup_if_due() {
+            eprintln!("backup del catalogo non riuscito: {err:#}");
+        }
+        match lib.verify_sample(SAMPLE_VERIFY) {
+            Ok(bad) if !bad.is_empty() => {
+                let _ = app.emit("integrity-warning", bad.len());
+            }
+            Ok(_) => {}
+            Err(err) => eprintln!("controllo a campione non riuscito: {err:#}"),
         }
     });
 }
@@ -295,42 +435,125 @@ async fn import_apple(app: AppHandle, state: State<'_, AppState>, path: Option<S
     res.map_err(e)?.map_err(|err| format!("{err:#}"))
 }
 
+/// Originali su disco che il catalogo non conosce: [quanti, byte].
+#[tauri::command]
+async fn orphans(state: State<'_, AppState>) -> R<(usize, u64)> {
+    let lib = state.lib()?;
+    blocking(move || {
+        let o = lib.orphans()?;
+        Ok((o.len(), o.iter().map(|x| x.1).sum()))
+    })
+    .await
+}
+
+/// Riporta gli orfani nella libreria (come un import, con avanzamento).
+#[tauri::command]
+async fn recover_orphans(app: AppHandle, state: State<'_, AppState>) -> R<Progress> {
+    let lib = state.lib()?;
+    begin_import(&state)?;
+    let cancel = state.cancel.clone();
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        lib.recover_orphans(&cancel, &mut |p: &Progress| {
+            let _ = app.emit("import-progress", p);
+        })
+    })
+    .await;
+    state.importing.store(false, Ordering::SeqCst);
+    res.map_err(e)?.map_err(|err| format!("{err:#}"))
+}
+
+#[tauri::command]
+async fn delete_orphans(state: State<'_, AppState>) -> R<(usize, u64)> {
+    if state.importing.load(Ordering::SeqCst) {
+        return Err("Attendi la fine dell'import".into());
+    }
+    let lib = state.lib()?;
+    blocking(move || lib.delete_orphans()).await
+}
+
+/// Mostra un file nel Finder / Esplora risorse / gestore file. Solo file
+/// dentro la libreria aperta (es. registri degli import).
+#[tauri::command]
+async fn reveal(state: State<'_, AppState>, path: String) -> R<()> {
+    let lib = state.lib()?;
+    let p = PathBuf::from(&path);
+    let root = lib.root.canonicalize().map_err(e)?;
+    let canon = p.canonicalize().map_err(e)?;
+    if !canon.starts_with(&root) {
+        return Err("percorso non consentito".into());
+    }
+    #[cfg(target_os = "macos")]
+    let r = std::process::Command::new("open").arg("-R").arg(&canon).spawn();
+    #[cfg(target_os = "windows")]
+    let r = std::process::Command::new("explorer").arg(format!("/select,{}", canon.display())).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let r = std::process::Command::new("xdg-open").arg(canon.parent().unwrap_or(&canon)).spawn();
+    r.map(|_| ()).map_err(e)
+}
+
+#[derive(Serialize)]
+struct UpdateInfo {
+    version: String,
+    notes: Option<String>,
+}
+
+/// Controlla se su GitHub c'è una versione più recente (firmata).
+#[tauri::command]
+async fn check_update(app: AppHandle) -> R<Option<UpdateInfo>> {
+    use tauri_plugin_updater::UpdaterExt;
+    let up = app.updater().map_err(e)?.check().await.map_err(e)?;
+    Ok(up.map(|u| UpdateInfo { version: u.version, notes: u.body }))
+}
+
+/// Scarica e installa l'aggiornamento, poi riavvia l'app.
+#[tauri::command]
+async fn install_update(app: AppHandle) -> R<()> {
+    use tauri_plugin_updater::UpdaterExt;
+    let Some(up) = app.updater().map_err(e)?.check().await.map_err(e)? else {
+        return Err("nessun aggiornamento disponibile".into());
+    };
+    let a = app.clone();
+    let mut got = 0u64;
+    up.download_and_install(
+        move |chunk, total| {
+            got += chunk as u64;
+            let _ = a.emit("update-progress", (got, total));
+        },
+        || {},
+    )
+    .await
+    .map_err(e)?;
+    app.restart();
+}
+
 #[tauri::command]
 fn cancel_import(state: State<'_, AppState>) {
     state.cancel.store(true, Ordering::SeqCst);
 }
 
+/// Export con opzioni; l'avanzamento arriva come evento "export-progress".
 #[tauri::command]
-async fn export(state: State<'_, AppState>, ids: Vec<i64>, dest: String) -> R<ExportReport> {
+async fn export(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    ids: Vec<i64>,
+    dest: String,
+    options: photocore::export::ExportOptions,
+) -> R<photocore::export::ExportProgress> {
     let lib = state.lib()?;
-    blocking(move || Ok(export_each(&lib, &ids, |l, id| l.export(&[id], &PathBuf::from(&dest))))).await
+    let cancel = state.export_cancel.clone();
+    cancel.store(false, Ordering::SeqCst);
+    blocking(move || {
+        photocore::export::export(&lib, &ids, &PathBuf::from(dest), &options, &cancel, &mut |p| {
+            let _ = app.emit("export-progress", p);
+        })
+    })
+    .await
 }
 
 #[tauri::command]
-async fn export_edited(state: State<'_, AppState>, ids: Vec<i64>, dest: String) -> R<ExportReport> {
-    let lib = state.lib()?;
-    blocking(move || Ok(export_each(&lib, &ids, |l, id| l.export_edited(&[id], &PathBuf::from(&dest))))).await
-}
-
-#[derive(Serialize)]
-struct ExportReport {
-    done: usize,
-    errors: Vec<String>,
-}
-
-/// Un elemento che non si riesce a esportare non ferma gli altri.
-fn export_each(lib: &Library, ids: &[i64], f: impl Fn(&Library, i64) -> anyhow::Result<usize>) -> ExportReport {
-    let mut r = ExportReport { done: 0, errors: vec![] };
-    for &id in ids {
-        match f(lib, id) {
-            Ok(n) => r.done += n,
-            Err(err) => {
-                let name = lib.asset(id).map(|a| a.filename).unwrap_or_else(|_| format!("#{id}"));
-                r.errors.push(format!("{name}: {err:#}"));
-            }
-        }
-    }
-    r
+fn cancel_export(state: State<'_, AppState>) {
+    state.export_cancel.store(true, Ordering::SeqCst);
 }
 
 #[tauri::command]
@@ -376,6 +599,7 @@ pub fn run() {
     tauri::Builder::default()
         // Una sola istanza: due finestre sulla stessa libreria si darebbero
         // fastidio. Riaprendo l'app si porta in primo piano quella già aperta.
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             if let Some(w) = app.get_webview_window("main") {
                 let _ = w.unminimize();
@@ -388,6 +612,7 @@ pub fn run() {
             lib: RwLock::new(None),
             cancel: Arc::new(AtomicBool::new(false)),
             importing: AtomicBool::new(false),
+            export_cancel: Arc::new(AtomicBool::new(false)),
         })
         .register_asynchronous_uri_scheme_protocol("media", |ctx, req, responder| {
             let app = ctx.app_handle().clone();
@@ -396,6 +621,7 @@ pub fn run() {
             media_pool().spawn(move || responder.respond(media::handle(&app, &req)));
         })
         .setup(|app| {
+            migrate_config(app.handle());
             // Riapre l'ultima libreria usata, se raggiungibile (es. disco esterno collegato).
             if let Some(path) = load_config(app.handle()).library {
                 if path.join("library.db").exists() {
@@ -403,7 +629,7 @@ pub fn run() {
                         let state = app.state::<AppState>();
                         state.set_lib(lib);
                         if let Ok(l) = state.lib() {
-                            purge_expired(l);
+                            maintenance(app.handle(), l);
                         }
                     }
                 }
@@ -411,10 +637,11 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            library_info, default_library_path, offline_library, apple_library_path, open_library, grid, grid_ids, map_points,
+            library_info, default_library_path, offline_library, apple_library_path, search, shot_info,
+            set_text, set_taken_at, set_screenshot, backups, backup_now, restore_backup, orphans, recover_orphans, delete_orphans, move_album, set_album_sort, reorder_album, set_album_cover, set_use_original, reveal, check_update, install_update, open_library, grid, grid_ids, map_points,
             asset, albums, create_album, rename_album, delete_album, add_to_album, remove_from_album,
             set_favorite, set_hidden, trash, purge, empty_trash, set_adjustments, set_location, import_folder,
-            import_apple, cancel_import, export, export_edited, verify, external_editors, open_in_editor
+            import_apple, cancel_import, export, cancel_export, verify, external_editors, open_in_editor
         ])
         .run(tauri::generate_context!())
         .expect("errore all'avvio di PhotoApp");

@@ -1,6 +1,6 @@
 [package]
 name = "photoapp"
-version = "0.1.1"
+version.workspace = true
 license = "MIT"
 edition = "2021"
 description = "Libreria foto multipiattaforma"
@@ -22,3 +22,4 @@ anyhow = "1"
 rayon = "1"
 tempfile = "3"
 tauri-plugin-single-instance = "2"
+tauri-plugin-updater = "2"

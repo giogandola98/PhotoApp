@@ -18,6 +18,9 @@ const P = {
   flip: '<path d="M12 3v18"/><path d="M8 7L3 17h5zM16 7l5 10h-5z"/>',
   import: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 17v2.5A1.5 1.5 0 005.5 21h13a1.5 1.5 0 001.5-1.5V17"/>',
   live: '<circle cx="12" cy="12" r="3"/><circle cx="12" cy="12" r="6.5"/><circle cx="12" cy="12" r="9.5" stroke-dasharray="1.2 2.3"/>',
+  screenshot: '<path d="M4 8V5.5A1.5 1.5 0 015.5 4H8M16 4h2.5A1.5 1.5 0 0120 5.5V8M20 16v2.5a1.5 1.5 0 01-1.5 1.5H16M8 20H5.5A1.5 1.5 0 014 18.5V16"/><rect x="8" y="8" width="8" height="8" rx="1"/>',
+  search: '<circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5L21 21"/>',
+  close: '<path d="M6 6l12 12M18 6L6 18"/>',
   play: '<path fill="currentColor" stroke="none" d="M8 5.5v13l10.5-6.5z"/>',
 } as const satisfies Record<string, string>;
 

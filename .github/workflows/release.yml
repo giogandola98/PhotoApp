@@ -48,6 +48,9 @@ jobs:
       - uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Firma degli aggiornamenti automatici (chiave senza password).
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
         with:
           tagName: ${{ github.ref_name }}
           releaseName: "PhotoApp ${{ github.ref_name }}"
@@ -61,7 +64,9 @@ jobs:
             **Windows**: SmartScreen → Ulteriori informazioni → Esegui comunque.
             **Linux**: AppImage, .deb o .rpm.
 
-            Su Windows e Linux le miniature HEIC e video richiedono `ffmpeg` nel PATH.
+            Su Windows e Linux le miniature dei video richiedono `ffmpeg` nel PATH (le foto HEIC no).
+            Dalla 0.1.2 l'app si aggiorna da sola: all'avvio propone le nuove versioni.
             Windows e Linux non sono ancora stati provati a fondo: segnala i problemi nelle Issues.
           releaseDraft: true
+          includeUpdaterJson: true
           args: ${{ matrix.args }}
