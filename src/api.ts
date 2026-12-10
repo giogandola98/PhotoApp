@@ -1,9 +1,69 @@
 // Ponte verso il backend Rust (comandi Tauri) e URL del protocollo media://.
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { locale, t } from "./i18n";
 
-/** [id, takenAt, width, height, kind, favorite, live, adjVersion] */
-export type GridItem = [number, number, number, number, "image" | "raw" | "video", boolean, boolean, number];
+/**
+ * Elementi della griglia in formato binario (16 byte ciascuno, little-endian):
+ * 0 f64 taken_at, 8 u32 id, 12 u16 versione delle modifiche, 14 u8 flag
+ * (bit 0-1 tipo: 0 foto, 1 RAW, 2 video; bit 2 preferito; bit 3 Live Photo).
+ * Niente oggetti per elemento: anche 500 000 foto sono 8 MB di array.
+ */
+export class GridData {
+  readonly n: number;
+  readonly buf: ArrayBuffer;
+  private f64: Float64Array;
+  private u32: Uint32Array;
+  private u16: Uint16Array;
+  private u8: Uint8Array;
+  constructor(buf: ArrayBuffer) {
+    this.n = Math.floor(buf.byteLength / 16);
+    this.buf = buf;
+    this.f64 = new Float64Array(buf, 0, this.n * 2);
+    this.u32 = new Uint32Array(buf, 0, this.n * 4);
+    this.u16 = new Uint16Array(buf, 0, this.n * 8);
+    this.u8 = new Uint8Array(buf, 0, this.n * 16);
+  }
+  static empty() { return new GridData(new ArrayBuffer(0)); }
+  /** Dalla risposta del backend (byte grezzi). */
+  static from(raw: unknown): GridData {
+    if (raw instanceof ArrayBuffer) return new GridData(raw);
+    if (ArrayBuffer.isView(raw)) {
+      const v = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+      return new GridData(v.slice().buffer);
+    }
+    return GridData.empty();
+  }
+  takenAt(i: number) { return this.f64[2 * i]; }
+  id(i: number) { return this.u32[4 * i + 2]; }
+  ver(i: number) { return this.u16[8 * i + 6]; }
+  flags(i: number) { return this.u8[16 * i + 14]; }
+  setFav(i: number, v: boolean) {
+    const k = 16 * i + 14;
+    this.u8[k] = v ? this.u8[k] | 4 : this.u8[k] & ~4;
+  }
+  /** Copia l'elemento `j` di `other` sopra l'elemento `i` (stesso id, dati aggiornati). */
+  copyFrom(i: number, other: GridData, j: number) {
+    this.u8.set(other.u8.subarray(16 * j, 16 * j + 16), 16 * i);
+  }
+  /** Nuovo elenco con i soli elementi per cui `keep` è vero (ordine invariato). */
+  filter(keep: (i: number) => boolean): GridData {
+    const out = new Uint32Array(this.n * 4);
+    let m = 0;
+    for (let i = 0; i < this.n; i++) {
+      if (!keep(i)) continue;
+      out.set(this.u32.subarray(4 * i, 4 * i + 4), 4 * m);
+      m++;
+    }
+    return new GridData(out.buffer.slice(0, m * 16));
+  }
+  /** Elenco degli id (array normale: serve al visualizzatore e al riordino). */
+  ids(): number[] {
+    const out = new Array<number>(this.n);
+    for (let i = 0; i < this.n; i++) out[i] = this.u32[4 * i + 2];
+    return out;
+  }
+}
 export type MapPoint = [number, number, number]; // id, lat, lon
 
 export interface Stats {
@@ -15,7 +75,11 @@ export interface Stats {
   stored_bytes: number;
   geotagged: number;
 }
-export interface LibraryInfo { path: string; stats: Stats }
+export interface LibraryInfo {
+  path: string; stats: Stats;
+  /** Cambia quando i contenuti in cache non valgono più (ripristino, eliminazione, verifica). */
+  cache_gen: number;
+}
 export type AlbumSort = "newest" | "oldest" | "manual";
 export interface Album { id: number; name: string; parent_id: number | null; is_folder: boolean; count: number; cover: number | null; sort: AlbumSort }
 export interface AssetDetail {
@@ -34,7 +98,16 @@ export interface Progress {
   phase: string; total: number; done: number; imported: number; duplicates: number; failed: number;
   bytes_in: number; bytes_stored: number; current: string; errors: string[]; skipped: number;
   log_file: string | null;
+  /** File importati la cui copia nella libreria non corrisponde all'originale. */
+  unverified?: string[];
+  /** Import interrotto con Stop. */
+  cancelled?: boolean;
+  /** Foto già nel cestino tornate nella libreria perché importate di nuovo. */
+  restored?: number;
+  /** Recupero degli originali orfani: file non riconosciuti. */
+  unrecognized?: number;
 }
+export interface RebuildProgress { phase: "verify" | "caches"; done: number; total: number }
 export interface AppleReport { progress: Progress; missing_originals: number; albums: number; live_photos: number; edited: number; missing_examples: string[] }
 export interface ExportOptions {
   format: "original" | "jpeg" | "png"; apply_edits: boolean; quality: number; max_side: number | null;
@@ -52,7 +125,7 @@ export type FilterName = "all" | "favorites" | "videos" | "raw" | "screenshots" 
 export const api = {
   purge: (ids: number[]) => invoke<[number, number]>("purge", { ids }),
   emptyTrash: () => invoke<[number, number]>("empty_trash"),
-  gridIds: (ids: number[]) => invoke<GridItem[]>("grid_ids", { ids }),
+  gridIds: (ids: number[]) => invoke<unknown>("grid_ids", { ids }).then(GridData.from),
   libraryInfo: () => invoke<LibraryInfo | null>("library_info").then(withLib),
   defaultLibraryPath: () => invoke<string>("default_library_path"),
   /** Ultima libreria usata che ora non è raggiungibile (disco scollegato). */
@@ -60,9 +133,9 @@ export const api = {
   appleLibraryPath: () => invoke<string | null>("apple_library_path"),
   /** `create=false`: errore se il percorso non è già una libreria. */
   openLibrary: (path: string, create = true) => invoke<LibraryInfo>("open_library", { path, create }).then(withLib),
-  grid: (filter: FilterName, album?: number) => invoke<GridItem[]>("grid", { filter, album: album ?? null }),
+  grid: (filter: FilterName, album?: number) => invoke<unknown>("grid", { filter, album: album ?? null }).then(GridData.from),
   mapPoints: () => invoke<MapPoint[]>("map_points"),
-  search: (query: string) => invoke<GridItem[]>("search", { query }),
+  search: (query: string) => invoke<unknown>("search", { query }).then(GridData.from),
   shotInfo: (id: number) => invoke<ShotInfo>("shot_info", { id }),
   setText: (id: number, title: string | null, caption: string | null) => invoke<void>("set_text", { id, title, caption }),
   /** `at`: nuova data (ora locale "ingenua", secondi); altrimenti `shift` secondi. */
@@ -99,7 +172,13 @@ export const api = {
   export: (ids: number[], dest: string, options: ExportOptions) => invoke<ExportProgress>("export", { ids, dest, options }),
   cancelExport: () => invoke<void>("cancel_export"),
   onExportProgress: (cb: (p: ExportProgress) => void): Promise<UnlistenFn> => listen<ExportProgress>("export-progress", (e) => cb(e.payload)),
-  verify: () => invoke<string[]>("verify"),
+  /** Verifica tutti gli originali e rigenera anteprime e miniature. */
+  rebuildLibrary: () => invoke<{ bad: string[] }>("rebuild_library"),
+  cancelRebuild: () => invoke<void>("cancel_rebuild"),
+  onRebuildProgress: (cb: (p: RebuildProgress) => void): Promise<UnlistenFn> => listen<RebuildProgress>("rebuild-progress", (e) => cb(e.payload)),
+  /** Esporta tutta la libreria (originali, cartelle per data, .xmp, video Live). */
+  exportLibrary: (dest: string) => invoke<ExportProgress>("export_library", { dest }),
+  onMenuExportLibrary: (cb: () => void): Promise<UnlistenFn> => listen("menu-export-library", () => cb()),
   orphans: () => invoke<[number, number]>("orphans"),
   recoverOrphans: () => invoke<Progress>("recover_orphans"),
   deleteOrphans: () => invoke<[number, number]>("delete_orphans"),
@@ -110,7 +189,9 @@ export const api = {
   facesEnable: (enabled: boolean) => invoke<void>("faces_enable", { enabled }),
   onFacesProgress: (cb: (p: FacesProgress) => void): Promise<UnlistenFn> => listen<FacesProgress>("faces-progress", (e) => cb(e.payload)),
   persons: () => invoke<Person[]>("persons"),
-  personGrid: (id: number) => invoke<GridItem[]>("person_grid", { id }),
+  personGrid: (id: number) => invoke<unknown>("person_grid", { id }).then(GridData.from),
+  /** Toglie la persona dai volti di queste foto ("non è lei/lui"). */
+  removeFromPerson: (person: number, assets: number[]) => invoke<void>("remove_from_person", { person, assets }),
   /** Restituisce l'id della persona (diverso se unita a una con lo stesso nome). */
   namePerson: (id: number, name: string | null) => invoke<number>("name_person", { id, name }),
   mergePersons: (from: number, into: number) => invoke<void>("merge_persons", { from, into }),
@@ -125,7 +206,7 @@ export const api = {
 const isWindows = navigator.userAgent.includes("Windows");
 let libToken = "0";
 function withLib<T extends LibraryInfo | null>(i: T): T {
-  if (i) media.setLibrary(i.path);
+  if (i) media.setLibrary(i.path, i.cache_gen ?? 0);
   return i;
 }
 const base = isWindows ? "http://media.localhost/" : "media://localhost/";
@@ -133,57 +214,98 @@ export const media = {
   // `l` distingue le librerie (gli id ripartono da 1 in ognuna) e `v` la
   // versione: la cache del webview non mostra mai contenuti vecchi.
   /** `small`: miniatura da 256 px per celle piccole. */
-  thumb: (id: number, ver = 0, small = false) => `${base}thumb/${id}?l=${libToken}&v=${ver}${small ? "&s=1" : ""}`,
+  thumb: (id: number, ver = 0, small = false, retry = 0) => `${base}thumb/${id}?l=${libToken}&v=${ver}${small ? "&s=1" : ""}${retry ? `&r=${retry}` : ""}`,
   view: (id: number, ver = "") => `${base}view/${id}?l=${libToken}&v=${ver.slice(0, 12)}`,
   video: (id: number) => `${base}video/${id}?l=${libToken}`,
   face: (id: number) => `${base}face/${id}?l=${libToken}`,
-  /** Da chiamare quando si apre una libreria. */
-  setLibrary(path: string) {
+  /**
+   * Cresce a ogni cambio di libreria o di generazione della cache: chi tiene
+   * immagini già caricate (griglia, mappa, persone) le richiede di nuovo.
+   */
+  epoch: 0,
+  /** Da chiamare quando si apre una libreria (o cambia `cache_gen`). */
+  setLibrary(path: string, gen: number) {
     let x = 5381;
     for (let i = 0; i < path.length; i++) x = ((x * 33) ^ path.charCodeAt(i)) >>> 0;
-    libToken = x.toString(36);
+    const tok = `${x.toString(36)}.${gen}`;
+    if (tok !== libToken) { libToken = tok; media.epoch++; }
   },
 };
 
 /** Numero intero con separatori delle migliaia. */
-export const fmtInt = (n: number) => n.toLocaleString("it-IT");
+export const fmtInt = (n: number) => n.toLocaleString(locale);
 
-export function formatBytes(n: number): string {
-  const u = ["B", "KB", "MB", "GB", "TB"];
-  let i = 0;
-  while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
-  return `${n.toFixed(i ? 1 : 0)} ${u[i]}`;
+const decFmts = new Map<number, Intl.NumberFormat>();
+/** Numero con esattamente `digits` decimali, nella lingua attiva. */
+export function fmtDec(n: number, digits: number): string {
+  let f = decFmts.get(digits);
+  if (!f) decFmts.set(digits, (f = new Intl.NumberFormat(locale, { minimumFractionDigits: digits, maximumFractionDigits: digits })));
+  return f.format(n);
 }
+
+const BYTE_UNITS = ["unit.B", "unit.KB", "unit.MB", "unit.GB", "unit.TB"] as const;
+export function formatBytes(n: number): string {
+  let i = 0;
+  while (n >= 1024 && i < BYTE_UNITS.length - 1) { n /= 1024; i++; }
+  return `${fmtDec(n, i ? 1 : 0)}\u00a0${t(BYTE_UNITS[i])}`;
+}
+/** Coordinate geografiche con i decimali della lingua ("45.46420, 9.19000" / "45,46420; 9,19000"). */
+export const fmtCoords = (lat: number, lon: number) =>
+  `${fmtDec(lat, 5)}${fmtDec(0.5, 1).includes(",") ? "; " : ", "}${fmtDec(lon, 5)}`;
 
 /** taken_at è l'ora locale "naive" in secondi: si formatta come UTC per non spostarla. */
-export function dateOf(ts: number): Date {
+function dateOf(ts: number): Date {
   return new Date(ts * 1000);
 }
-const monthFmt = new Intl.DateTimeFormat("it-IT", { month: "long", year: "numeric", timeZone: "UTC" });
-const fullFmt = new Intl.DateTimeFormat("it-IT", { weekday: "long", day: "numeric", month: "long", year: "numeric", hour: "2-digit", minute: "2-digit", timeZone: "UTC" });
-const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
-export const fmtMonth = (ts: number) => cap(monthFmt.format(dateOf(ts)));
-export const fmtFull = (ts: number) => cap(fullFmt.format(dateOf(ts)));
+// Formattatori creati al primo uso, dopo initLang(), nella lingua attiva.
+let monthFmt: Intl.DateTimeFormat | undefined;
+let fullFmt: Intl.DateTimeFormat | undefined;
+let shortFmt: Intl.DateTimeFormat | undefined;
+let decFmt: Intl.NumberFormat | undefined;
+const cap = (s: string) => s.charAt(0).toLocaleUpperCase(locale) + s.slice(1);
+export const fmtMonth = (ts: number) =>
+  cap((monthFmt ??= new Intl.DateTimeFormat(locale, { month: "long", year: "numeric", timeZone: "UTC" })).format(dateOf(ts)));
+export const fmtFull = (ts: number) =>
+  cap((fullFmt ??= new Intl.DateTimeFormat(locale, { weekday: "long", day: "numeric", month: "long", year: "numeric", hour: "2-digit", minute: "2-digit", timeZone: "UTC" })).format(dateOf(ts)));
+/** Data e ora brevi (es. elenco dei backup). */
+export const fmtShortDate = (ts: number) =>
+  (shortFmt ??= new Intl.DateTimeFormat(locale, { dateStyle: "short", timeStyle: "short", timeZone: "UTC" })).format(dateOf(ts));
 /** Data per un campo di testo: "AAAA-MM-GG HH:MM". */
 export const fmtInputDate = (ts: number) => new Date(ts * 1000).toISOString().slice(0, 16).replace("T", " ");
-/** Interpreta "AAAA-MM-GG[ HH:MM[:SS]]" come ora locale "ingenua" (secondi). */
+/** Interpreta "AAAA-MM-GG[ HH:MM[:SS]]" come ora locale "ingenua" (secondi); `null` se non è una data valida. */
 export function parseInputDate(v: string): number | null {
   const m = v.trim().match(/^(\d{4})-(\d{1,2})-(\d{1,2})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2}))?)?$/);
-  if (!m || +m[2] < 1 || +m[2] > 12 || +m[3] < 1 || +m[3] > 31 || +(m[4] ?? 0) > 23) return null;
-  return Date.UTC(+m[1], +m[2] - 1, +m[3], +(m[4] ?? 0), +(m[5] ?? 0), +(m[6] ?? 0)) / 1000;
+  if (!m) return null;
+  const [y, mo, d, hh, mi, ss] = [+m[1], +m[2], +m[3], +(m[4] ?? 0), +(m[5] ?? 0), +(m[6] ?? 0)];
+  if (y < 1000 || hh > 23 || mi > 59 || ss > 59) return null;
+  const ms = Date.UTC(y, mo - 1, d, hh, mi, ss);
+  // Niente 31 aprile o 30 febbraio: la data deve restare quella scritta.
+  const back = new Date(ms);
+  if (back.getUTCFullYear() !== y || back.getUTCMonth() !== mo - 1 || back.getUTCDate() !== d) return null;
+  return ms / 1000;
 }
 /** Dati di scatto in una riga: "ISO 100 · 1/250 s · f/2,8 · 35 mm". */
 export function fmtShot(s: ShotInfo): string | null {
   const parts: string[] = [];
   if (s.iso) parts.push(`ISO ${s.iso}`);
-  if (s.exposure) parts.push(s.exposure >= 1 ? `${+s.exposure.toFixed(1)} s` : `1/${Math.round(1 / s.exposure)} s`);
-  if (s.fnumber) parts.push(`f/${s.fnumber.toFixed(1).replace(".0", "").replace(".", ",")}`);
+  const dec = (decFmt ??= new Intl.NumberFormat(locale, { maximumFractionDigits: 1 }));
+  if (s.exposure) parts.push(s.exposure >= 1 ? `${dec.format(s.exposure)} s` : `1/${Math.round(1 / s.exposure)} s`);
+  if (s.fnumber) parts.push(`f/${dec.format(s.fnumber)}`);
   if (s.focal) parts.push(`${Math.round(s.focal)} mm`);
   return parts.length ? parts.join(" · ") : null;
 }
 export function fmtDuration(ms: number): string {
   const s = Math.round(ms / 1000);
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+}
+
+/**
+ * Tasto per le scorciatoie: le lettere latine per carattere ("KeyF" anche su
+ * tastiere Dvorak/AZERTY), le altre per posizione (e.code), così funzionano
+ * anche con un layout cirillico.
+ */
+export function keyCode(e: KeyboardEvent): string {
+  return /^[a-z]$/i.test(e.key) ? `Key${e.key.toUpperCase()}` : e.code;
 }
 
 /** Piccolo helper per creare elementi DOM. */
@@ -203,4 +325,15 @@ export function h<K extends keyof HTMLElementTagNameMap>(
   }
   for (const c of children) if (c != null && c !== false) el.append(c);
   return el;
+}
+
+/**
+ * Elenco per un messaggio: le prime `max` righe e, se ce ne sono altre,
+ * "… e altri N" (`total`: numero reale, se l'elenco è già troncato).
+ */
+export function fmtList(items: readonly string[], max = 10, total = items.length): { list: string; more: string } {
+  return {
+    list: items.slice(0, max).join("\n"),
+    more: total > max ? `\n${t("common.andMore", { count: total - max })}` : "",
+  };
 }

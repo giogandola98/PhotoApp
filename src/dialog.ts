@@ -1,77 +1,129 @@
 // Finestre di dialogo nello stile dell'app (al posto di alert/confirm/prompt
 // del browser, che nei webview di Tauri non sono garantiti su ogni sistema).
+// Tutte passano da `custom()`: stessi tasti (Esc annulla, Invio conferma,
+// Tab resta dentro la finestra) e il focus torna dov'era alla chiusura.
 import { h } from "./api";
+import { t } from "./i18n";
 
-interface Opts {
+interface DialogButton<T> { label: string; value: T; primary?: boolean; danger?: boolean }
+
+interface DialogSpec<T> {
   title: string;
   message?: string;
-  input?: string;          // presente => campo di testo
-  placeholder?: string;
-  ok?: string;
-  cancel?: string | null;  // null => nessun pulsante Annulla
-  danger?: boolean;
+  /** Contenuto tra il messaggio e i pulsanti. */
+  body?: (Node | null | false)[];
+  /** Pulsanti in fondo (a destra), oppure elementi già pronti. */
+  buttons: (DialogButton<T> | HTMLElement | null)[];
+  /** Valore restituito con Esc o con un clic fuori dalla finestra. */
+  cancel: T;
+  /** Classe in più per la finestra (es. "wide"). */
+  cls?: string;
+  /** Invio fuori da un pulsante: valore da restituire (`undefined` = nulla). */
+  enter?: () => T | undefined;
+  /** Elemento che riceve il focus all'apertura (altrimenti il pulsante principale). */
+  focus?: HTMLElement;
+  /** Chiamata alla chiusura, prima di restituire il valore. */
+  onClose?: () => void;
 }
 
-function show(o: Opts): Promise<string | null> {
+/** Finestre aperte, l'ultima sopra: solo quella risponde ai tasti. */
+const stack: { box: HTMLElement; key: (e: KeyboardEvent) => void }[] = [];
+document.addEventListener("keydown", (e) => stack[stack.length - 1]?.key(e), true);
+
+const FOCUSABLE = "button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex='-1'])";
+
+/**
+ * Finestra modale generica. `spec` può essere una funzione che riceve
+ * `close` per i pulsanti costruiti a mano.
+ */
+function custom<T>(spec: DialogSpec<T> | ((close: (v: T) => void) => DialogSpec<T>)): Promise<T> {
   return new Promise((resolve) => {
     const prev = document.activeElement as HTMLElement | null;
-    const input = o.input !== undefined
-      ? h("input", { class: "dlg-input", value: o.input, placeholder: o.placeholder ?? "", spellcheck: false })
-      : null;
-    const done = (v: string | null) => {
+    let closed = false;
+    const close = (v: T) => {
+      if (closed) return;
+      closed = true;
+      const i = stack.indexOf(entry);
+      if (i >= 0) stack.splice(i, 1);
       back.remove();
-      document.removeEventListener("keydown", onKey, true);
-      prev?.focus();
+      s.onClose?.();
+      prev?.focus?.();
       resolve(v);
     };
-    const okBtn = h("button", { class: `btn ${o.danger ? "danger" : "primary"}`, onclick: () => done(input ? input.value : "ok") }, o.ok ?? "OK");
-    const buttons = h("div", { class: "dlg-buttons" });
-    if (o.cancel !== null) buttons.append(h("button", { class: "btn", onclick: () => done(null) }, o.cancel ?? "Annulla"));
-    buttons.append(okBtn);
-    const box = h("div", { class: "dlg", role: "dialog" },
-      h("h3", {}, o.title),
-      o.message ? h("p", { class: "dlg-msg" }, o.message) : null,
-      input,
-      buttons,
+    const s = typeof spec === "function" ? spec(close) : spec;
+    const buttons = s.buttons.map((b) => !b || b instanceof HTMLElement ? b
+      : h("button", { class: `btn${b.primary ? " primary" : ""}${b.danger ? " danger" : ""}`, onclick: () => close(b.value) }, b.label));
+    const box = h("div", { class: `dlg${s.cls ? ` ${s.cls}` : ""}`, role: "dialog", "aria-modal": "true" },
+      h("h3", {}, s.title),
+      s.message ? h("p", { class: "dlg-msg" }, s.message) : null,
+      ...(s.body ?? []),
+      h("div", { class: "dlg-buttons" }, ...buttons),
     );
     const back = h("div", { class: "dlg-back" }, box);
-    back.addEventListener("mousedown", (e) => { if (e.target === back && o.cancel !== null) done(null); });
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") { e.stopPropagation(); e.preventDefault(); done(o.cancel === null ? "ok" : null); }
-      else if (e.key === "Enter") {
-        // Su un pulsante con il focus, Invio attiva quel pulsante (es. Annulla).
-        if ((e.target as HTMLElement).tagName === "BUTTON" && box.contains(e.target as Node)) return;
-        e.stopPropagation(); e.preventDefault(); okBtn.click();
+    back.addEventListener("mousedown", (e) => { if (e.target === back) close(s.cancel); });
+    const key = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement;
+      if (e.key === "Escape") {
+        e.stopPropagation(); e.preventDefault();
+        close(s.cancel);
+      } else if (e.key === "Enter" && !e.isComposing) {
+        // Un pulsante con il focus si attiva da sé; nelle aree di testo Invio va a capo.
+        if (box.contains(target) && /^(BUTTON|TEXTAREA|SELECT)$/.test(target.tagName)) return;
+        e.stopPropagation(); e.preventDefault();
+        const v = s.enter?.();
+        if (v !== undefined) close(v);
+      } else if (e.key === "Tab") {
+        // Il focus non esce dalla finestra.
+        const list = [...box.querySelectorAll<HTMLElement>(FOCUSABLE)].filter((el) => el.offsetParent !== null);
+        if (!list.length) { e.preventDefault(); return; }
+        const first = list[0], last = list[list.length - 1];
+        if (!box.contains(target)) { e.preventDefault(); first.focus(); }
+        else if (e.shiftKey && target === first) { e.preventDefault(); last.focus(); }
+        else if (!e.shiftKey && target === last) { e.preventDefault(); first.focus(); }
       }
     };
-    document.addEventListener("keydown", onKey, true);
+    const entry = { box, key };
+    stack.push(entry);
     document.body.append(back);
-    (input ?? okBtn).focus();
-    input?.select();
+    const focus = s.focus ?? box.querySelector<HTMLElement>(".dlg-buttons .primary")
+      ?? box.querySelector<HTMLElement>(".dlg-buttons .danger") ?? box.querySelector<HTMLElement>(".dlg-buttons button");
+    focus?.focus();
   });
 }
 
-/** Scelta tra più pulsanti: restituisce l'indice premuto, o -1 (Esc). */
-function choose(title: string, message: string, buttons: { label: string; primary?: boolean; danger?: boolean }[]): Promise<number> {
-  return new Promise((resolve) => {
-    const prev = document.activeElement as HTMLElement | null;
-    const done = (i: number) => { back.remove(); document.removeEventListener("keydown", onKey, true); prev?.focus(); resolve(i); };
-    const row = h("div", { class: "dlg-buttons" },
-      ...buttons.map((b, i) => h("button", { class: `btn${b.primary ? " primary" : ""}${b.danger ? " danger" : ""}`, onclick: () => done(i) }, b.label)));
-    const back = h("div", { class: "dlg-back" }, h("div", { class: "dlg", role: "dialog" }, h("h3", {}, title), h("p", { class: "dlg-msg" }, message), row));
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") { e.stopPropagation(); e.preventDefault(); done(-1); } };
-    document.addEventListener("keydown", onKey, true);
-    document.body.append(back);
-    (row.querySelector(".primary") as HTMLElement | null)?.focus();
+/** Messaggio, conferma o richiesta di testo. */
+function show(o: { title: string; message?: string; input?: string; placeholder?: string; ok?: string; cancel?: boolean; danger?: boolean }): Promise<string | null> {
+  const input = o.input !== undefined
+    ? h("input", { class: "dlg-input", value: o.input, placeholder: o.placeholder ?? "", spellcheck: false })
+    : null;
+  const ok = () => (input ? input.value : "ok");
+  const okBtn = h("button", { class: `btn ${o.danger ? "danger" : "primary"}` }, o.ok ?? t("common.ok"));
+  const p = custom<string | null>((close) => {
+    okBtn.addEventListener("click", () => close(ok()));
+    return {
+      title: o.title,
+      message: o.message,
+      body: [input],
+      buttons: [o.cancel === false ? null : { label: t("common.cancel"), value: null }, okBtn],
+      // Un messaggio informativo si chiude con Esc come con OK.
+      cancel: o.cancel === false ? "ok" : null,
+      enter: ok,
+      focus: input ?? okBtn,
+    };
   });
+  input?.select();
+  return p;
 }
 
 export const dialog = {
-  choose,
+  custom,
+  /** Scelta tra più pulsanti: restituisce l'indice premuto, o -1 (Esc). */
+  choose: (title: string, message: string, buttons: { label: string; primary?: boolean; danger?: boolean }[]) =>
+    custom<number>({ title, message, buttons: buttons.map((b, i) => ({ ...b, value: i })), cancel: -1 }),
   /** Messaggio informativo. */
-  alert: (title: string, message?: string) => show({ title, message, cancel: null }).then(() => undefined),
+  alert: (title: string, message?: string) => show({ title, message, cancel: false }).then(() => undefined),
   /** Conferma sì/no. */
-  confirm: async (title: string, message?: string, ok = "OK", danger = false) =>
+  confirm: async (title: string, message?: string, ok?: string, danger = false) =>
     (await show({ title, message, ok, danger })) !== null,
   /** Richiesta di un testo; `null` se annullato. */
   prompt: (title: string, value = "", opts: { message?: string; placeholder?: string; ok?: string } = {}) =>

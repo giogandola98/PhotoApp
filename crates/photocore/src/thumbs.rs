@@ -5,6 +5,7 @@
 //! - HEIC/AVIF: `sips` su macOS, altrimenti `ffmpeg` se presente.
 //! - Video: Quick Look su macOS, altrimenti un fotogramma con `ffmpeg` se presente.
 
+use crate::tr;
 use crate::meta::Kind;
 use anyhow::{anyhow, bail, Context, Result};
 use image::{imageops::FilterType, DynamicImage, ImageDecoder, ImageReader};
@@ -45,20 +46,22 @@ pub fn decode_heic(path: &Path) -> Result<DynamicImage> {
     let opts = DecoderOptions::default().hvec_set_use_videotoolbox(false).set_max_width(1 << 16).set_max_height(1 << 16);
     let mut dec = zune_heic::HeifDecoder::new_with_options(ZCursor::new(data.as_slice()), opts);
     let px = dec.decode().map_err(|e| anyhow!("heic: {e:?}"))?;
-    let (w, h) = (dec.width().context("heic: larghezza")? as u32, dec.height().context("heic: altezza")? as u32);
-    let cs = dec.colorspace().context("heic: spazio colore")?;
+    let (w, h) = (dec.width().context(tr!(HeicNoWidth))? as u32, dec.height().context(tr!(HeicNoHeight))? as u32);
+    let cs = dec.colorspace().context(tr!(HeicNoColorSpace))?;
     Ok(match cs {
         ColorSpace::RGB => DynamicImage::ImageRgb8(image::RgbImage::from_raw(w, h, px).context("heic rgb")?),
         ColorSpace::RGBA => DynamicImage::ImageRgba8(image::RgbaImage::from_raw(w, h, px).context("heic rgba")?),
         ColorSpace::Luma => DynamicImage::ImageLuma8(image::GrayImage::from_raw(w, h, px).context("heic luma")?),
         ColorSpace::LumaA => DynamicImage::ImageLumaA8(image::GrayAlphaImage::from_raw(w, h, px).context("heic luma+a")?),
-        other => bail!("heic: spazio colore {other:?} non gestito"),
+        other => bail!(tr!(HeicColorSpace, cs = format!("{other:?}"))),
     })
 }
 
 /// JPEG ridotto già in decodifica (scala DCT 1/2, 1/4, 1/8): per miniature
 /// e anteprime è molte volte più veloce che decodificare a piena risoluzione.
-fn decode_jpeg_scaled(path: &Path, max: u32) -> Result<DynamicImage> {
+/// `orientation`: quella già nota (letta all'import o dal catalogo); se
+/// manca si rilegge dall'EXIF del file.
+fn decode_jpeg_scaled(path: &Path, max: u32, orientation: Option<u16>) -> Result<DynamicImage> {
     let file = std::io::BufReader::new(std::fs::File::open(path)?);
     let mut dec = jpeg_decoder::Decoder::new(file);
     dec.read_info()?;
@@ -78,8 +81,10 @@ fn decode_jpeg_scaled(path: &Path, max: u32) -> Result<DynamicImage> {
         jpeg_decoder::PixelFormat::L8 => DynamicImage::ImageLuma8(image::GrayImage::from_raw(w, h, px).context("jpeg luma")?),
         other => bail!("jpeg: formato {other:?} non gestito dal percorso veloce"),
     };
-    // Orientamento dall'EXIF del file stesso (come fa il decoder di `image`).
-    img.apply_orientation(orientation_from_exif(crate::meta::read(path, Kind::Image).orientation));
+    // Orientamento dall'EXIF del file stesso (come fa il decoder di `image`):
+    // se chi chiama l'ha già letto non si analizza l'EXIF una seconda volta.
+    let o = orientation.or_else(|| crate::meta::read(path, Kind::Image).orientation);
+    img.apply_orientation(orientation_from_exif(o));
     Ok(img)
 }
 
@@ -87,17 +92,28 @@ fn decode_raw(path: &Path, orientation: Option<u16>, want: u32) -> Result<Dynami
     let src = rawler::rawsource::RawSource::new(path)?;
     let dec = rawler::get_decoder(&src).map_err(|e| anyhow!("rawler: {e:?}"))?;
     let params = rawler::decoders::RawDecodeParams::default();
-    // Prima prova le anteprime incorporate (millisecondi invece di secondi).
-    let mut img = None;
-    if want <= THUMB_SIZE {
-        img = dec.thumbnail_image(&src, &params).ok().flatten().filter(|i| i.width().max(i.height()) >= 256);
-    }
-    if img.is_none() {
-        img = dec.preview_image(&src, &params).ok().flatten();
-    }
-    if img.as_ref().map(|i| i.width().max(i.height()) < want.min(1600)).unwrap_or(true) {
-        if let Ok(Some(full)) = dec.full_image(&src, &params) {
-            img = Some(full);
+    // Prima le anteprime incorporate (millisecondi invece di secondi), dalla
+    // più piccola alla più grande: ci si ferma alla prima abbastanza grande,
+    // altrimenti si tiene la più grande trovata. La miniatura incorporata
+    // (spesso 160 px) serve solo per richieste piccole; quella "full" è la
+    // più costosa da leggere e viene per ultima.
+    let enough = want.min(1600);
+    let long = |i: &DynamicImage| i.width().max(i.height());
+    let mut img: Option<DynamicImage> = None;
+    for step in 0..3 {
+        let got = match step {
+            0 if want <= THUMB_SIZE => dec.thumbnail_image(&src, &params).ok().flatten(),
+            0 => None,
+            1 => dec.preview_image(&src, &params).ok().flatten(),
+            _ => dec.full_image(&src, &params).ok().flatten(),
+        };
+        if let Some(g) = got {
+            if img.as_ref().is_none_or(|i| long(&g) > long(i)) {
+                img = Some(g);
+            }
+        }
+        if img.as_ref().is_some_and(|i| long(i) >= enough) {
+            break;
         }
     }
     let mut img = match img {
@@ -115,8 +131,8 @@ pub fn develop_raw(path: &Path) -> Result<DynamicImage> {
     let raw = rawler::decode_file(path).map_err(|e| anyhow!("rawler decode: {e:?}"))?;
     let dev = rawler::imgop::develop::RawDevelop::default();
     let inter = dev.develop_intermediate(&raw).map_err(|e| anyhow!("develop: {e:?}"))?;
-    let img = inter.to_dynamic_image().context("develop: immagine vuota")?;
-    Ok(DynamicImage::ImageRgb8(raw_base_look(&img.to_rgb8())))
+    let img = inter.to_dynamic_image().context(tr!(DevelopEmpty))?;
+    Ok(DynamicImage::ImageRgb8(raw_base_look(&img.into_rgb8())))
 }
 
 /// Aspetto di base per un RAW sviluppato: livelli automatici (punto del nero
@@ -201,7 +217,7 @@ fn via_command(path: &Path, max: u32, video: bool) -> Result<DynamicImage> {
         ok = run_with_timeout(&mut cmd, TOOL_TIMEOUT_SECS);
     }
     if !ok {
-        bail!("nessun convertitore disponibile per {}", path.display());
+        bail!(tr!(NoConverter, path = path.display()));
     }
     Ok(image::open(&out_path)?)
 }
@@ -265,7 +281,7 @@ fn via_quicklook(path: &Path, max: u32) -> Result<DynamicImage> {
     let out = std::fs::read_dir(dir.path())?.flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|e| e == "png"));
     match out {
         Some(p) if ok => Ok(image::open(p)?),
-        _ => bail!("Quick Look non ha prodotto una miniatura per {}", path.display()),
+        _ => bail!(tr!(QuickLookFailed, path = path.display())),
     }
 }
 
@@ -280,7 +296,7 @@ pub fn render(path: &Path, kind: Kind, ext: &str, orientation: Option<u16>, max:
             "heic" | "heif" => decode_heic(path).or_else(|_| via_command(path, max, false))?,
             "avif" => via_command(path, max, false)?,
             "jpg" | "jpeg" | "jpe" | "jfif" if max <= PREVIEW_SIZE => {
-                decode_jpeg_scaled(path, max).or_else(|_| decode_with_image(path))?
+                decode_jpeg_scaled(path, max, orientation).or_else(|_| decode_with_image(path))?
             }
             _ => decode_with_image(path)?,
         },
@@ -296,19 +312,82 @@ pub fn render(path: &Path, kind: Kind, ext: &str, orientation: Option<u16>, max:
     Ok(img.resize(tw.max(1), th.max(1), FilterType::CatmullRom))
 }
 
+/// Qualità delle miniature (512 e 256 px).
+pub const THUMB_QUALITY: u8 = 80;
+/// Qualità delle anteprime grandi del visualizzatore.
+pub const PREVIEW_QUALITY: u8 = 90;
+
+/// JPEG progressivo: vedi il test `optimized_huffman_shrinks_thumbnails`.
+const PROGRESSIVE: bool = false;
+
+/// Codifica JPEG con crominanza 4:2:0 (come le fotocamere e i browser): a
+/// parità di qualità percepita file molto più piccoli del 4:4:4. Usa i pixel
+/// così come sono se il formato lo permette, senza copiarli.
+pub fn encode_jpeg(img: &DynamicImage, quality: u8) -> Result<Vec<u8>> {
+    use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
+    let (w, h) = (u16::try_from(img.width())?, u16::try_from(img.height())?);
+    let mut out = Vec::with_capacity(w as usize * h as usize / 4);
+    let mut enc = Encoder::new(&mut out, quality.clamp(1, 100));
+    enc.set_sampling_factor(SamplingFactor::R_4_2_0);
+    // Tabelle di Huffman calcolate sull'immagine: stessi pixel, file più
+    // piccoli (vedi il test `optimized_huffman_shrinks_thumbnails`).
+    enc.set_optimized_huffman_tables(true);
+    enc.set_progressive(PROGRESSIVE);
+    let converted;
+    let (data, color): (&[u8], ColorType) = match img {
+        DynamicImage::ImageRgb8(i) => (i.as_raw(), ColorType::Rgb),
+        DynamicImage::ImageRgba8(i) => (i.as_raw(), ColorType::Rgba),
+        DynamicImage::ImageLuma8(i) => (i.as_raw(), ColorType::Luma),
+        other => {
+            converted = other.to_rgb8();
+            (converted.as_raw(), ColorType::Rgb)
+        }
+    };
+    enc.encode(data, w, h, color).map_err(|e| anyhow!("jpeg: {e}"))?;
+    Ok(out)
+}
+
+/// Salva un JPEG in modo atomico (file temporaneo e rinomina): chi legge
+/// vede sempre il file vecchio o quello nuovo completo, mai uno a metà.
 pub fn save_jpeg(img: &DynamicImage, dest: &Path, quality: u8) -> Result<()> {
-    if let Some(dir) = dest.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let rgb = img.to_rgb8();
-    let tmp = tempfile::NamedTempFile::new_in(dest.parent().unwrap())?;
-    {
-        let mut w = std::io::BufWriter::new(tmp.as_file());
-        let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut w, quality);
-        rgb.write_with_encoder(enc)?;
-    }
+    let dir = dest.parent().context(tr!(InvalidPath))?;
+    std::fs::create_dir_all(dir)?;
+    let bytes = encode_jpeg(img, quality)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    std::io::Write::write_all(&mut tmp, &bytes)?;
     tmp.persist(dest)?;
     Ok(())
+}
+
+/// Miniatura normale e piccola insieme, dalla stessa immagine già in
+/// memoria (lato lungo `THUMB_SIZE`): la piccola non richiede di rileggere
+/// e decodificare la grande.
+pub fn save_thumb_pair(img: &DynamicImage, big: &Path, small: &Path) -> Result<()> {
+    save_jpeg(img, big, THUMB_QUALITY)?;
+    save_small(img, small)
+}
+
+/// Miniatura piccola (lato lungo `SMALL_THUMB`) da un'immagine in memoria.
+pub fn save_small(img: &DynamicImage, small: &Path) -> Result<()> {
+    if img.width().max(img.height()) > SMALL_THUMB {
+        save_jpeg(&img.thumbnail(SMALL_THUMB, SMALL_THUMB), small, THUMB_QUALITY)
+    } else {
+        save_jpeg(img, small, THUMB_QUALITY)
+    }
+}
+
+/// Un file di cache utilizzabile: esiste e non è vuoto (un file a zero
+/// byte resta da una scrittura interrotta su file system senza journaling).
+pub fn usable(p: &Path) -> bool {
+    std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() > 0)
+}
+
+/// Riduce un'immagine già decodificata a lato lungo `max` (se più grande).
+pub fn downscale(img: &DynamicImage, max: u32) -> DynamicImage {
+    if img.width().max(img.height()) <= max {
+        return img.clone();
+    }
+    img.resize(max, max, FilterType::CatmullRom)
 }
 
 #[cfg(test)]
@@ -327,6 +406,62 @@ mod tests {
                 assert!((got[k] as i32 - want[k]).abs() <= 6, "pixel {x},{y}: {got:?} invece di {want:?}");
             }
         }
+    }
+
+    /// Codifica con o senza ottimizzazioni (per confrontare le dimensioni).
+    fn encode_variant(img: &DynamicImage, quality: u8, optimize: bool, progressive: bool) -> usize {
+        use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
+        let rgb = img.to_rgb8();
+        let mut out = Vec::new();
+        let mut enc = Encoder::new(&mut out, quality);
+        enc.set_sampling_factor(SamplingFactor::R_4_2_0);
+        enc.set_optimized_huffman_tables(optimize);
+        enc.set_progressive(progressive);
+        enc.encode(rgb.as_raw(), rgb.width() as u16, rgb.height() as u16, ColorType::Rgb).unwrap();
+        out.len()
+    }
+
+    #[test]
+    fn optimized_huffman_shrinks_thumbnails() {
+        // Foto vere se disponibili (sfondi di macOS), altrimenti un'immagine
+        // sintetica con gradienti e dettaglio.
+        let mut imgs: Vec<DynamicImage> = std::fs::read_dir("/System/Library/Desktop Pictures")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("heic")))
+            .take(4)
+            .filter_map(|p| decode_heic(&p).ok())
+            .collect();
+        if imgs.is_empty() {
+            imgs.push(DynamicImage::ImageRgb8(image::RgbImage::from_fn(1600, 1200, |x, y| {
+                let n = ((x * 7919 + y * 104729) % 31) as u8;
+                image::Rgb([(x / 7) as u8 ^ n, (y / 5) as u8, ((x + y) / 13) as u8])
+            })));
+        }
+        let mut sums = [0usize; 3];
+        for img in &imgs {
+            for (size, q) in [(THUMB_SIZE, THUMB_QUALITY), (SMALL_THUMB, THUMB_QUALITY)] {
+                let t = downscale(img, size);
+                sums[0] += encode_variant(&t, q, false, false);
+                sums[1] += encode_variant(&t, q, true, false);
+                sums[2] += encode_variant(&t, q, true, true);
+            }
+        }
+        eprintln!(
+            "miniature ({} immagini, 512+256 px): standard {} B, Huffman ottimizzato {} B ({:+.1}%), + progressivo {} B ({:+.1}%)",
+            imgs.len(),
+            sums[0],
+            sums[1],
+            100.0 * (sums[1] as f64 / sums[0] as f64 - 1.0),
+            sums[2],
+            100.0 * (sums[2] as f64 / sums[0] as f64 - 1.0),
+        );
+        assert!(sums[1] < sums[0], "le tabelle ottimizzate devono ridurre le dimensioni");
+        // Quella in uso non è più grande dell'alternativa scartata.
+        let t = downscale(&imgs[0], THUMB_SIZE);
+        assert_eq!(encode_jpeg(&t, THUMB_QUALITY).unwrap().len(), encode_variant(&t, THUMB_QUALITY, true, PROGRESSIVE));
     }
 
     #[test]

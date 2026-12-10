@@ -3,10 +3,10 @@
 //! su una copia in `<libreria>/cache/edit/<id>/<nome originale>`, accanto alla
 //! quale salva il proprio file di modifiche (.xmp / .pp3).
 
-use photocore::store::Codec;
+use photocore::tr;
 use photocore::Library;
 use serde::Serialize;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 
 #[derive(Serialize, Clone)]
@@ -50,37 +50,13 @@ pub fn detect() -> Vec<Editor> {
         .collect()
 }
 
-fn working_copy(lib: &Library, id: i64) -> anyhow::Result<PathBuf> {
-    let a = lib.asset(id)?;
-    let dir = lib.root.join("cache/edit").join(id.to_string());
-    std::fs::create_dir_all(&dir)?;
-    let name = Path::new(&a.filename).file_name().map(|n| n.to_owned()).unwrap_or_else(|| format!("{id}.{}", a.ext).into());
-    let dest = dir.join(name);
-    if !dest.exists() {
-        // Copia atomica e verificata: un'interruzione non lascia un file troncato.
-        let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
-        let h = {
-            let mut w = std::io::BufWriter::new(tmp.as_file_mut());
-            let h = lib.store.copy_to(&a.hash, Codec::parse(&a.codec)?, &mut w)?;
-            // Lo svuotamento del buffer può fallire (es. disco pieno): va controllato.
-            std::io::Write::flush(&mut w)?;
-            h
-        };
-        if h != a.hash {
-            anyhow::bail!("copia di lavoro non corrispondente all'originale");
-        }
-        tmp.as_file().sync_all()?;
-        tmp.persist(&dest)?;
-    }
-    Ok(dest)
-}
-
 pub fn open(lib: &Library, id: i64, editor: &str) -> anyhow::Result<()> {
     let ed = detect()
         .into_iter()
         .find(|e| e.id == editor)
-        .ok_or_else(|| anyhow::anyhow!("{editor} non è installato"))?;
-    let file = working_copy(lib, id)?;
+        .ok_or_else(|| anyhow::anyhow!(tr!(EditorNotInstalled, editor = editor)))?;
+    // Copia di lavoro nella libreria (clonata, verificata, scade se non più usata).
+    let file = lib.edit_copy(id)?;
     if cfg!(target_os = "macos") {
         Command::new("open").arg("-a").arg(&ed.path).arg(&file).spawn()?;
     } else {

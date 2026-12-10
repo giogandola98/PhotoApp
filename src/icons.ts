@@ -27,8 +27,23 @@ const P = {
 
 export type IconName = keyof typeof P;
 
-export function icon(name: IconName, size = 18): SVGSVGElement {
-  const t = document.createElement("template");
-  t.innerHTML = `<svg class="ic" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${P[name]}</svg>`;
-  return t.content.firstChild as SVGSVGElement;
+const cache = new Map<string, SVGSVGElement>();
+
+/**
+ * Icona SVG. Il markup si interpreta una volta sola per nome e dimensione:
+ * le chiamate successive clonano il nodo già pronto.
+ * `shadow`: contorno scuro disegnato sotto (per le icone sopra le foto),
+ * molto più leggero di un `filter: drop-shadow` per ogni cella.
+ */
+export function icon(name: IconName, size = 18, shadow = false): SVGSVGElement {
+  const key = `${name}:${size}:${shadow ? 1 : 0}`;
+  let svg = cache.get(key);
+  if (!svg) {
+    const t = document.createElement("template");
+    const under = shadow ? `<g stroke="rgba(0,0,0,0.45)" stroke-width="3.6" fill="none">${P[name].replace(/fill="currentColor"/g, "").replace(/stroke="none"/g, "")}</g>` : "";
+    t.innerHTML = `<svg class="ic" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${under}${P[name]}</svg>`;
+    svg = t.content.firstChild as SVGSVGElement;
+    cache.set(key, svg);
+  }
+  return svg.cloneNode(true) as SVGSVGElement;
 }

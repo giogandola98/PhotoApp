@@ -1,5 +1,6 @@
 // Editing non distruttivo: le regolazioni sono parametri salvati nel catalogo
 // e applicati in tempo reale con WebGL. L'originale non viene mai modificato.
+import type { Key } from "./i18n";
 
 export interface Adjustments {
   exposure: number;   // EV, -3..3
@@ -21,6 +22,9 @@ export interface Adjustments {
   crop: [number, number, number, number];
 }
 
+/** Lato lungo massimo della texture di modifica. */
+const MAX_SIDE = 4096;
+
 export const FULL_CROP: [number, number, number, number] = [0, 0, 1, 1];
 
 export const DEFAULT_ADJ: Adjustments = {
@@ -32,18 +36,19 @@ export const DEFAULT_ADJ: Adjustments = {
 /** Regolazioni numeriche dei cursori. */
 export type NumericKey = Exclude<keyof Adjustments, "flip" | "crop">;
 
-export const SLIDERS: { key: NumericKey; label: string; min: number; max: number; step: number; group: string }[] = [
-  { key: "exposure", label: "Esposizione", min: -3, max: 3, step: 0.01, group: "Luce" },
-  { key: "contrast", label: "Contrasto", min: -100, max: 100, step: 1, group: "Luce" },
-  { key: "highlights", label: "Alte luci", min: -100, max: 100, step: 1, group: "Luce" },
-  { key: "shadows", label: "Ombre", min: -100, max: 100, step: 1, group: "Luce" },
-  { key: "whites", label: "Bianchi", min: -100, max: 100, step: 1, group: "Luce" },
-  { key: "blacks", label: "Neri", min: -100, max: 100, step: 1, group: "Luce" },
-  { key: "temp", label: "Temperatura", min: -100, max: 100, step: 1, group: "Colore" },
-  { key: "tint", label: "Tinta", min: -100, max: 100, step: 1, group: "Colore" },
-  { key: "saturation", label: "Saturazione", min: -100, max: 100, step: 1, group: "Colore" },
-  { key: "vibrance", label: "Vividezza", min: -100, max: 100, step: 1, group: "Colore" },
-  { key: "vignette", label: "Vignettatura", min: -100, max: 100, step: 1, group: "Effetti" },
+/** `label` e `group` sono chiavi di traduzione. */
+export const SLIDERS: { key: NumericKey; label: Key; min: number; max: number; step: number; group: Key }[] = [
+  { key: "exposure", label: "edit.exposure", min: -3, max: 3, step: 0.01, group: "edit.light" },
+  { key: "contrast", label: "edit.contrast", min: -100, max: 100, step: 1, group: "edit.light" },
+  { key: "highlights", label: "edit.highlights", min: -100, max: 100, step: 1, group: "edit.light" },
+  { key: "shadows", label: "edit.shadows", min: -100, max: 100, step: 1, group: "edit.light" },
+  { key: "whites", label: "edit.whites", min: -100, max: 100, step: 1, group: "edit.light" },
+  { key: "blacks", label: "edit.blacks", min: -100, max: 100, step: 1, group: "edit.light" },
+  { key: "temp", label: "edit.temp", min: -100, max: 100, step: 1, group: "edit.color" },
+  { key: "tint", label: "edit.tint", min: -100, max: 100, step: 1, group: "edit.color" },
+  { key: "saturation", label: "edit.saturation", min: -100, max: 100, step: 1, group: "edit.color" },
+  { key: "vibrance", label: "edit.vibrance", min: -100, max: 100, step: 1, group: "edit.color" },
+  { key: "vignette", label: "edit.vignette", min: -100, max: 100, step: 1, group: "edit.effects" },
 ];
 
 /** Legge le regolazioni salvate, scartando valori non validi o fuori scala. */
@@ -85,7 +90,7 @@ export const cloneAdj = (a: Adjustments): Adjustments => ({ ...a, crop: [...a.cr
  * Ingrandimento necessario perché l'immagine ruotata di `angle` gradi copra
  * ancora tutto il riquadro (niente angoli vuoti). `aspect` = larghezza/altezza.
  */
-export function fillScale(angle: number, aspect: number): number {
+function fillScale(angle: number, aspect: number): number {
   const t = (Math.abs(angle) * Math.PI) / 180;
   const c = Math.cos(t), s = Math.sin(t);
   return Math.max(c + s / aspect, c + s * aspect);
@@ -167,8 +172,12 @@ export class GlRenderer {
   private gl: WebGL2RenderingContext;
   private prog: WebGLProgram;
   private tex: WebGLTexture;
+  /** Dimensioni della texture (eventualmente ridotte). */
   private imgW = 1;
   private imgH = 1;
+  /** Dimensioni reali della foto. */
+  private natW = 1;
+  private natH = 1;
   private uniforms = new Map<string, WebGLUniformLocation | null>();
 
   constructor() {
@@ -198,22 +207,33 @@ export class GlRenderer {
     this.tex = gl.createTexture()!;
   }
 
-  setImage(img: HTMLImageElement) {
+  /**
+   * Carica la foto come texture. `limit`: lato lungo massimo (di solito la
+   * scena × DPR × margine per lo zoom): una foto da 48 MP non occupa 200 MB
+   * di GPU per essere mostrata a 2000 px. Le proporzioni restano esatte,
+   * quindi il ritaglio (in frazioni) non cambia.
+   */
+  setImage(img: HTMLImageElement, limit = MAX_SIDE) {
     const gl = this.gl;
     let src: TexImageSource = img;
-    this.imgW = img.naturalWidth;
-    this.imgH = img.naturalHeight;
-    // Oltre il limite della GPU la texture resterebbe nera: si riduce.
-    const max = gl.getParameter(gl.MAX_TEXTURE_SIZE) as number;
+    this.natW = img.naturalWidth;
+    this.natH = img.naturalHeight;
+    this.imgW = this.natW;
+    this.imgH = this.natH;
+    // Oltre il limite (o quello della GPU, dove la texture resterebbe nera) si riduce.
+    const max = Math.min(gl.getParameter(gl.MAX_TEXTURE_SIZE) as number, MAX_SIDE, Math.max(1024, Math.ceil(limit)));
+    let tmp: HTMLCanvasElement | null = null;
     if (this.imgW > max || this.imgH > max) {
       const k = max / Math.max(this.imgW, this.imgH);
-      this.imgW = Math.floor(this.imgW * k);
-      this.imgH = Math.floor(this.imgH * k);
-      const c = document.createElement("canvas");
-      c.width = this.imgW;
-      c.height = this.imgH;
-      c.getContext("2d")!.drawImage(img, 0, 0, this.imgW, this.imgH);
-      src = c;
+      this.imgW = Math.max(1, Math.round(this.imgW * k));
+      this.imgH = Math.max(1, Math.round(this.imgH * k));
+      tmp = document.createElement("canvas");
+      tmp.width = this.imgW;
+      tmp.height = this.imgH;
+      const ctx = tmp.getContext("2d")!;
+      ctx.imageSmoothingQuality = "high";
+      ctx.drawImage(img, 0, 0, this.imgW, this.imgH);
+      src = tmp;
     }
     gl.bindTexture(gl.TEXTURE_2D, this.tex);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, src);
@@ -221,10 +241,18 @@ export class GlRenderer {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    // La copia ridotta non serve più: libera subito la memoria.
+    if (tmp) tmp.width = tmp.height = 0;
   }
 
-  /** Dimensioni dell'immagine dopo rotazione a 90° e ribaltamento. */
+  /** Dimensioni reali della foto dopo rotazione a 90° (per proporzioni e ritaglio). */
   orientedSize(a: Adjustments): [number, number] {
+    const swap = a.rot === 90 || a.rot === 270;
+    return swap ? [this.natH, this.natW] : [this.natW, this.natH];
+  }
+
+  /** Come `orientedSize`, ma della texture: è la risoluzione del canvas. */
+  private textureSize(a: Adjustments): [number, number] {
     const swap = a.rot === 90 || a.rot === 270;
     return swap ? [this.imgH, this.imgW] : [this.imgW, this.imgH];
   }
@@ -232,7 +260,7 @@ export class GlRenderer {
   /** `crop` = null per disegnare tutto (mentre si sceglie il ritaglio). */
   render(a: Adjustments, crop: readonly number[] | null = a.crop) {
     const gl = this.gl;
-    const [ow, oh] = this.orientedSize(a);
+    const [ow, oh] = this.textureSize(a);
     const c = crop ?? FULL_CROP;
     const w = Math.max(1, Math.round(ow * c[2])), hh = Math.max(1, Math.round(oh * c[3]));
     // Riassegnare le dimensioni rialloca il buffer: solo se cambiano.
@@ -248,8 +276,9 @@ export class GlRenderer {
     gl.uniform1i(u("flip"), a.flip ? 1 : 0);
     gl.uniform4f(u("crop"), c[0], c[1], c[2], c[3]);
     gl.uniform1f(u("angle"), (a.angle * Math.PI) / 180);
-    gl.uniform1f(u("aspect"), ow / oh);
-    gl.uniform1f(u("fill"), fillScale(a.angle, ow / oh));
+    const [lw, lh] = this.orientedSize(a);
+    gl.uniform1f(u("aspect"), lw / lh);
+    gl.uniform1f(u("fill"), fillScale(a.angle, lw / lh));
     gl.uniform1f(u("exposure"), a.exposure);
     for (const s of SLIDERS) if (s.key !== "exposure" && s.key !== "angle") gl.uniform1f(u(s.key), a[s.key] / 100);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
@@ -261,7 +290,7 @@ export class GlRenderer {
     gl.bindTexture(gl.TEXTURE_2D, this.tex);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
     this.canvas.width = this.canvas.height = 1;
-    this.imgW = this.imgH = 1;
+    this.imgW = this.imgH = this.natW = this.natH = 1;
   }
 
 }

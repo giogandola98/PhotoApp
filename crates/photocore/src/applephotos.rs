@@ -8,6 +8,7 @@
 //! Nota: con "Ottimizza spazio su Mac" (iCloud) alcuni originali non sono sul
 //! disco. Vengono contati come mancanti e segnalati.
 
+use crate::tr;
 use crate::import::{import_items, ImportItem, Progress};
 use crate::library::Library;
 use crate::meta;
@@ -16,7 +17,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Secondi tra l'epoca Unix e l'epoca Apple (2001-01-01).
 const APPLE_EPOCH: i64 = 978_307_200;
@@ -30,6 +31,10 @@ pub struct AppleImportReport {
     pub live_photos: usize,
     pub edited: usize,
     pub missing_examples: Vec<String>,
+    /// Come in `progress`: interrotto dall'utente.
+    pub cancelled: bool,
+    /// Come in `progress`: file che non hanno superato il controllo finale.
+    pub unverified: Vec<String>,
 }
 
 struct PAsset {
@@ -63,7 +68,7 @@ fn open_ro(path: &Path) -> Result<(Connection, Option<tempfile::TempDir>)> {
         }
     }
     let dir = tempfile::tempdir()?;
-    let name = path.file_name().ok_or_else(|| anyhow::anyhow!("percorso non valido"))?;
+    let name = path.file_name().ok_or_else(|| anyhow::anyhow!(tr!(InvalidPath)))?;
     for suffix in ["", "-wal", "-shm"] {
         let mut src = path.as_os_str().to_owned();
         src.push(suffix);
@@ -76,7 +81,7 @@ fn open_ro(path: &Path) -> Result<(Connection, Option<tempfile::TempDir>)> {
     }
     let c = Connection::open(dir.path().join(name))?;
     if !ok(&c) {
-        anyhow::bail!("impossibile leggere {}", path.display());
+        anyhow::bail!(tr!(CannotRead, path = path.display()));
     }
     Ok((c, Some(dir)))
 }
@@ -123,7 +128,7 @@ fn album_join_table(c: &Connection) -> Option<(String, String, String, Option<St
 
 fn read_assets(c: &Connection) -> Result<Vec<PAsset>> {
     let asset_table = if has_table(c, "ZASSET") { "ZASSET" } else if has_table(c, "ZGENERICASSET") { "ZGENERICASSET" } else {
-        bail!("schema di Photos.sqlite non riconosciuto (manca ZASSET)")
+        bail!(tr!(ApplePhotosSchema))
     };
     let acols = columns(c, asset_table);
     let has = |n: &str| acols.iter().any(|c| c == n);
@@ -152,7 +157,7 @@ fn read_assets(c: &Connection) -> Result<Vec<PAsset>> {
          WHERE {trashed} AND a.ZFILENAME IS NOT NULL
          ORDER BY a.ZDATECREATED"
     );
-    let mut st = c.prepare(&sql).context("query asset Apple Foto")?;
+    let mut st = c.prepare(&sql).context(tr!(AppleQueryAssets))?;
     let rows = st
         .query_map([], |r| {
             let lat: Option<f64> = r.get(7)?;
@@ -278,25 +283,38 @@ pub fn import_apple_photos(
 ) -> Result<AppleImportReport> {
     let dbp = photos_lib.join("database/Photos.sqlite");
     if !dbp.exists() {
-        bail!(
-            "{} non trovato. Su macOS concedi a PhotoApp l'«Accesso completo al disco» \
-             (Impostazioni di Sistema → Privacy e sicurezza).",
-            dbp.display()
-        );
+        bail!(tr!(ApplePhotosNoAccess, path = dbp.display()));
     }
     let mut report = AppleImportReport::default();
-    let mut progress = Progress { phase: "Lettura catalogo Apple Foto".into(), ..Default::default() };
+    let mut progress = Progress { phase: tr!(PhaseReadingApple).into(), ..Default::default() };
     on_progress(&progress);
 
-    let (c, _snapshot) = open_ro(&dbp).context("apertura Photos.sqlite")?;
+    // Annullato durante la preparazione: si esce subito, senza aver scritto nulla.
+    let cancelled = |mut report: AppleImportReport, mut progress: Progress, on_progress: &mut dyn FnMut(&Progress)| -> Result<AppleImportReport> {
+        progress.cancelled = true;
+        progress.phase = tr!(PhaseDone).into();
+        on_progress(&progress);
+        report.cancelled = true;
+        report.progress = progress;
+        Ok(report)
+    };
+    let stop = || cancel.load(Ordering::Relaxed);
+
+    let (c, _snapshot) = open_ro(&dbp).context(tr!(OpeningPhotosDb))?;
+    if stop() {
+        return cancelled(report, progress, on_progress);
+    }
     let assets = read_assets(&c)?;
+    if stop() {
+        return cancelled(report, progress, on_progress);
+    }
     let albums = read_albums(&c)?;
     let join = album_join_table(&c);
 
     // Indice dei file per cartella (una sola lettura per directory).
     let originals = if photos_lib.join("originals").exists() { photos_lib.join("originals") } else { photos_lib.join("Masters") };
     let mut dir_index: HashMap<PathBuf, Vec<String>> = HashMap::new();
-    for e in walkdir::WalkDir::new(&originals).min_depth(1).into_iter().filter_map(|e| e.ok()) {
+    for e in walkdir::WalkDir::new(&originals).min_depth(1).into_iter().take_while(|_| !stop()).filter_map(|e| e.ok()) {
         if e.file_type().is_file() {
             if let Some(parent) = e.path().parent() {
                 dir_index.entry(parent.to_path_buf()).or_default().push(e.file_name().to_string_lossy().into_owned());
@@ -310,6 +328,9 @@ pub fn import_apple_photos(
     let mut items: Vec<ImportItem> = vec![];
     let mut roles: Vec<Role> = vec![];
     for (i, a) in assets.iter().enumerate() {
+        if stop() {
+            return cancelled(report, progress, on_progress);
+        }
         let Some(files) = locate(photos_lib, a, &dir_index) else {
             report.missing_originals += 1;
             if report.missing_examples.len() < 20 {
@@ -364,7 +385,11 @@ pub fn import_apple_photos(
         }
     }
 
-    progress.phase = "Importazione".into();
+    if stop() {
+        return cancelled(report, progress, on_progress);
+    }
+    let guard = crate::import::ImportGuard::begin(lib)?;
+    progress.phase = tr!(PhaseImporting).into();
     let ids = import_items(lib, &items, cancel, &mut progress, on_progress)?;
 
     // Collegamenti: Live Photo, versioni modificate.
@@ -391,12 +416,15 @@ pub fn import_apple_photos(
                     }
                     Role::Edited(i) => {
                         if let Some(&m) = main_id.get(i) {
-                            let hash: String = db.conn.query_row("SELECT hash FROM assets WHERE id=?1", [id], |r| r.get(0))?;
+                            let Some(hash) = db.asset_hash(*id)? else { continue };
                             let ext = meta::normalized_ext(&item.path).unwrap_or_else(|| "jpg".into());
                             db.set_edited(m, &hash, &ext)?;
-                            // La render è un componente della foto, non un elemento a sé.
+                            // La render è un componente della foto, non un
+                            // elemento a sé: a meno che lo stesso file sia
+                            // anche una foto principale o un elemento già
+                            // importato per conto suo (non va nascosto).
                             if !mains.contains(id) {
-                                db.conn.execute("UPDATE assets SET is_component=1 WHERE id=?1", [id])?;
+                                db.mark_render_component(*id)?;
                             }
                             report.edited += 1;
                         }
@@ -451,9 +479,12 @@ pub fn import_apple_photos(
         })?;
     }
 
-    progress.phase = "Completato".into();
+    guard.finish(lib, &mut progress, on_progress);
+    progress.phase = tr!(PhaseDone).into();
     on_progress(&progress);
-    crate::import::write_log(lib, &mut progress, &format!("Apple Foto: {}", photos_lib.display()));
+    crate::import::write_log(lib, &mut progress, &tr!(LogSourceApple, path = photos_lib.display()));
+    report.cancelled = progress.cancelled;
+    report.unverified = progress.unverified.clone();
     report.progress = progress;
     Ok(report)
 }

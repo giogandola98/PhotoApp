@@ -22,5 +22,9 @@ jpegxl-rs = { version = "0.17.0", features = ["vendored"] }
 jpeg-decoder = { version = "0.3", default-features = false }
 zune-heic = "0.5"
 tract-onnx = "0.23"
+jpeg-encoder = { version = "0.6", features = ["simd"] }
 
 [dev-dependencies]
+
+[target."cfg(unix)".dependencies]
+libc = "0.2"

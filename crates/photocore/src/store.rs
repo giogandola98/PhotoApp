@@ -5,6 +5,7 @@
 //! decodifica ridà esattamente gli stessi byte: viene verificato prima di
 //! confermare la scrittura. Due file identici occupano spazio una volta sola.
 
+use crate::tr;
 use anyhow::{bail, Context, Result};
 use std::fs::{self, File};
 use std::io::{BufReader, Read, Write};
@@ -35,9 +36,15 @@ impl Codec {
             "raw" => Codec::Raw,
             "zstd" => Codec::Zstd,
             "jxl" => Codec::JxlJpeg,
-            other => bail!("codec sconosciuto: {other}"),
+            other => bail!(tr!(UnknownCodec, codec = other)),
         })
     }
+}
+
+/// Stato di un blob già su disco (vedi `BlobStore::existing`).
+struct Existing {
+    present: bool,
+    codec: Option<Codec>,
 }
 
 /// Risultato del salvataggio di un blob.
@@ -95,7 +102,7 @@ fn jpeg_from_jxl(data: &[u8]) -> Result<Vec<u8>> {
     let dec = jpegxl_rs::decoder_builder().build().map_err(|e| anyhow::anyhow!("jxl: {e}"))?;
     match dec.reconstruct(data).map_err(|e| anyhow::anyhow!("jxl: {e}"))? {
         (_, jpegxl_rs::decode::Data::Jpeg(j)) => Ok(j),
-        _ => bail!("il file JPEG XL non contiene i dati di ricostruzione JPEG"),
+        _ => bail!(tr!(JxlNoReconstruction)),
     }
 }
 
@@ -130,17 +137,11 @@ impl BlobStore {
             .collect()
     }
 
-    /// File temporanei rimasti da scritture interrotte (più vecchi di un'ora).
+    /// File temporanei rimasti da scritture interrotte (più vecchi di
+    /// un'ora): nelle cartelle dei blob e, per le copie in streaming, nella
+    /// cartella degli originali stessa.
     pub fn stale_temps(&self) -> Vec<PathBuf> {
-        walkdir::WalkDir::new(&self.root)
-            .min_depth(2)
-            .max_depth(2)
-            .into_iter()
-            .flatten()
-            .filter(|e| e.file_type().is_file() && e.file_name().to_string_lossy().starts_with(".tmp"))
-            .filter(|e| e.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).is_some_and(|a| a.as_secs() > 3600))
-            .map(|e| e.into_path())
-            .collect()
+        crate::library::stale_temps_in(&self.root, 2)
     }
 
     pub fn path_for(&self, hash: &str) -> PathBuf {
@@ -153,22 +154,65 @@ impl BlobStore {
 
     /// Salva dei byte già in memoria scegliendo il codec migliore che sia
     /// verificabilmente reversibile. Se il contenuto esiste già non scrive nulla.
+    #[cfg(test)]
     pub fn put_bytes(&self, data: &[u8], ext: &str) -> Result<StoredBlob> {
+        self.put_bytes_known(data, ext, &|_| None)
+    }
+
+    /// Salva dei byte in memoria. `known` dà il codec di un contenuto già in
+    /// catalogo: per un doppione (stessa foto da un'altra sorgente) non serve
+    /// decodificare il blob per capire com'è salvato. Un file già presente
+    /// che il catalogo non conosce (orfano, import interrotto) viene adottato
+    /// solo se ridà davvero quei byte; altrimenti si riscrive dalla sorgente.
+    pub fn put_bytes_known(&self, data: &[u8], ext: &str, known: &dyn Fn(&str) -> Option<Codec>) -> Result<StoredBlob> {
         let hash = Self::hash_bytes(data);
         let orig_size = data.len() as u64;
         let dest = self.path_for(&hash);
-        if dest.exists() {
+        let existing = self.existing(&hash, &dest, known);
+        if let Some(codec) = existing.codec {
             let stored_size = fs::metadata(&dest)?.len();
-            // Il codec si deduce dal contenuto; se l'intestazione sembra
-            // compressa lo si conferma decodificando, così un originale che
-            // per caso inizia con quei byte non viene scambiato.
-            let mut codec = detect_codec(&dest)?;
-            if codec != Codec::Raw && self.copy_to(&hash, codec, &mut std::io::sink()).ok().as_deref() != Some(hash.as_str()) {
-                codec = Codec::Raw;
-            }
             return Ok(StoredBlob { hash, codec, orig_size, stored_size, new: false });
         }
+        self.store_bytes(data, ext, hash, &dest, existing.present)
+    }
 
+    /// Com'è salvato un blob già su disco: dal catalogo se lo conosce,
+    /// altrimenti verificandolo. `present` vero e `codec` assente = file con
+    /// un contenuto che non corrisponde al suo nome, da sostituire.
+    fn existing(&self, hash: &str, dest: &Path, known: &dyn Fn(&str) -> Option<Codec>) -> Existing {
+        if !dest.exists() {
+            return Existing { present: false, codec: None };
+        }
+        if let Some(codec) = known(hash) {
+            return Existing { present: true, codec: Some(codec) };
+        }
+        let codec = self.identify(hash);
+        if codec.is_none() {
+            log::warn!("originale {hash} su disco non corrispondente al suo hash: riscritto dalla sorgente");
+        }
+        Existing { present: true, codec }
+    }
+
+    /// Codec con cui è salvato un blob su disco, verificato decodificandolo:
+    /// `None` se il file non ridà i byte del suo hash con nessun codec (o non
+    /// è leggibile). L'intestazione da sola non basta: un originale può
+    /// cominciare per caso con i byte di un formato compresso.
+    pub fn identify(&self, hash: &str) -> Option<Codec> {
+        let detected = detect_codec(&self.path_for(hash)).ok()?;
+        let ok = |c: Codec| self.verify(hash, c).unwrap_or(false);
+        if ok(detected) {
+            Some(detected)
+        } else if detected != Codec::Raw && ok(Codec::Raw) {
+            Some(Codec::Raw)
+        } else {
+            None
+        }
+    }
+
+    /// Comprime (se conviene e se è reversibile bit per bit) e scrive.
+    /// `replace`: al posto di un file esistente con contenuto sbagliato.
+    fn store_bytes(&self, data: &[u8], ext: &str, hash: String, dest: &Path, replace: bool) -> Result<StoredBlob> {
+        let orig_size = data.len() as u64;
         let mut codec = Codec::Raw;
         let mut compressed = None;
         if is_jpeg(data, ext) {
@@ -194,12 +238,13 @@ impl BlobStore {
         }
 
         let payload: &[u8] = compressed.as_deref().unwrap_or(data);
-        self.write_atomic(&dest, payload)?;
+        self.write_atomic(dest, payload, replace)?;
         Ok(StoredBlob { hash, codec, orig_size, stored_size: payload.len() as u64, new: true })
     }
 
-    /// Salva un file grande (video) in streaming, senza ricompressione.
-    pub fn put_file_streaming(&self, src: &Path) -> Result<StoredBlob> {
+    /// Copia un file in un temporaneo nella cartella degli originali
+    /// calcolandone l'hash, senza caricarlo in memoria.
+    fn stream_to_temp(&self, src: &Path) -> Result<(tempfile::NamedTempFile, String, u64)> {
         let mut hasher = blake3::Hasher::new();
         let mut reader = BufReader::with_capacity(1 << 20, File::open(src)?);
         let mut buf = vec![0u8; 1 << 20];
@@ -218,16 +263,62 @@ impl BlobStore {
             }
             out.flush()?;
         }
-        let hash = hasher.finalize().to_hex().to_string();
-        let dest = self.path_for(&hash);
-        let new = !dest.exists();
-        if new {
-            fs::create_dir_all(dest.parent().unwrap())?;
-            tmp.as_file().sync_all()?;
-            tmp.persist(&dest).context("persist blob")?;
-            sync_dir(dest.parent().unwrap());
+        Ok((tmp, hasher.finalize().to_hex().to_string(), total))
+    }
+
+    /// Porta al suo posto un originale copiato in streaming.
+    fn persist_streamed(&self, tmp: tempfile::NamedTempFile, dest: &Path, replace: bool) -> Result<()> {
+        let dir = dest.parent().context("blob")?;
+        fs::create_dir_all(dir)?;
+        sync_file(tmp.as_file())?;
+        if replace {
+            // Contenuto sbagliato al posto giusto: si sostituisce.
+            tmp.persist(dest).context("persist blob")?;
+        } else {
+            match persist_new(tmp, dest) {
+                Ok(()) => {}
+                // Un altro thread ha scritto lo stesso contenuto nel frattempo: va bene.
+                Err(_) if dest.exists() => {}
+                Err(e) => return Err(e).context("persist blob"),
+            }
         }
-        Ok(StoredBlob { hash, codec: Codec::Raw, orig_size: total, stored_size: total, new })
+        sync_dir(dir);
+        Ok(())
+    }
+
+    /// Salva un file grande (video) in streaming, senza ricompressione; se
+    /// il contenuto c'è già, `known` dà il codec con cui era stato salvato.
+    pub fn put_file_streaming_known(&self, src: &Path, known: &dyn Fn(&str) -> Option<Codec>) -> Result<StoredBlob> {
+        let (tmp, hash, total) = self.stream_to_temp(src)?;
+        let dest = self.path_for(&hash);
+        let existing = self.existing(&hash, &dest, known);
+        if let Some(codec) = existing.codec {
+            // Già presente: com'era stato salvato (es. un TIFF compresso con zstd).
+            let stored_size = fs::metadata(&dest)?.len();
+            return Ok(StoredBlob { hash, codec, orig_size: total, stored_size, new: false });
+        }
+        self.persist_streamed(tmp, &dest, existing.present)?;
+        Ok(StoredBlob { hash, codec: Codec::Raw, orig_size: total, stored_size: total, new: true })
+    }
+
+    /// Riscrive un originale dal file sorgente (riparazione dopo una verifica
+    /// fallita), sostituendo quello su disco. `None` se la sorgente non ha
+    /// più quel contenuto: in quel caso non si scrive nulla.
+    pub fn rewrite_from(&self, src: &Path, ext: &str, hash: &str, streaming: bool) -> Result<Option<StoredBlob>> {
+        let dest = self.path_for(hash);
+        if streaming {
+            let (tmp, got, total) = self.stream_to_temp(src)?;
+            if got != hash {
+                return Ok(None);
+            }
+            self.persist_streamed(tmp, &dest, true)?;
+            return Ok(Some(StoredBlob { hash: got, codec: Codec::Raw, orig_size: total, stored_size: total, new: true }));
+        }
+        let data = fs::read(src)?;
+        if Self::hash_bytes(&data) != hash {
+            return Ok(None);
+        }
+        self.store_bytes(&data, ext, hash.to_string(), &dest, true).map(Some)
     }
 
     /// Restituisce i byte originali, identici a quelli importati.
@@ -270,12 +361,17 @@ impl BlobStore {
         Ok(self.copy_to(hash, codec, &mut std::io::sink())? == hash)
     }
 
-    fn write_atomic(&self, dest: &Path, payload: &[u8]) -> Result<()> {
-        let dir = dest.parent().unwrap();
+    fn write_atomic(&self, dest: &Path, payload: &[u8], replace: bool) -> Result<()> {
+        let dir = dest.parent().context("blob")?;
         fs::create_dir_all(dir)?;
         let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
         tmp.write_all(payload)?;
-        tmp.as_file().sync_all()?;
+        sync_file(tmp.as_file())?;
+        if replace {
+            tmp.persist(dest)?;
+            sync_dir(dir);
+            return Ok(());
+        }
         match persist_new(tmp, dest) {
             Ok(()) => {
                 sync_dir(dir);
@@ -288,13 +384,72 @@ impl BlobStore {
     }
 }
 
+impl BlobStore {
+    /// Barriera di durabilità per un blocco di import, da chiamare prima di
+    /// scrivere il blocco nel catalogo (l'originale deve essere al sicuro
+    /// prima della riga che lo registra). Su macOS `fsync` porta i dati solo
+    /// fino alla cache del disco: un solo F_FULLFSYNC (file e cartella) la
+    /// svuota tutta, per tutti i file del blocco, invece di uno per file
+    /// (che costa decine di millisecondi ciascuno). Altrove ogni file è già
+    /// stato reso durevole da `sync_all` e questa non fa nulla.
+    pub fn durability_barrier(&self, hash: &str) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        {
+            let path = self.path_for(hash);
+            full_sync(&fs::File::open(&path)?)?;
+            if let Some(dir) = path.parent() {
+                full_sync(&fs::File::open(dir)?)?;
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = hash;
+        Ok(())
+    }
+}
+
+/// Porta il contenuto di un file fino al supporto fisico, svuotando anche la
+/// cache del disco. Su macOS `File::sync_all` della libreria standard usa già
+/// F_FULLFSYNC, ma fallisce dove il file system non lo supporta (SMB, NAS,
+/// alcuni dischi esterni): lì si ripiega su un `fsync` semplice invece di
+/// far fallire l'operazione. Altrove equivale a `sync_all`.
+pub fn full_sync(f: &fs::File) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: descrittore valido per tutta la durata della chiamata.
+        if unsafe { libc::fcntl(f.as_raw_fd(), libc::F_FULLFSYNC) } != -1 {
+            return Ok(());
+        }
+        sync_file(f)
+    }
+    #[cfg(not(target_os = "macos"))]
+    f.sync_all()
+}
+
+/// Porta su disco il contenuto di un file appena scritto. Su macOS un
+/// `fsync` semplice (vedi [`BlobStore::durability_barrier`] per lo
+/// svuotamento della cache del disco); altrove `sync_all`.
+fn sync_file(f: &fs::File) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: descrittore valido per tutta la durata della chiamata.
+        if unsafe { libc::fsync(f.as_raw_fd()) } == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    f.sync_all()
+}
+
 /// Rende durevole la rinomina appena fatta: senza, un'interruzione di
 /// corrente può far sparire il file anche se il catalogo lo registra già.
 /// Su Windows le cartelle non si possono aprire così: lì non serve.
 fn sync_dir(dir: &Path) {
     #[cfg(unix)]
     if let Ok(d) = fs::File::open(dir) {
-        let _ = d.sync_all();
+        let _ = sync_file(&d);
     }
     #[cfg(not(unix))]
     let _ = dir;
@@ -358,6 +513,77 @@ mod tests {
         assert_eq!(store.read(&a.hash, a.codec).unwrap(), jpeg);
         // Rilevamento del codec su un blob già presente.
         assert_eq!(store.put_bytes(&jpeg, "jpg").unwrap().codec, Codec::JxlJpeg);
+    }
+
+    #[test]
+    fn unknown_existing_blob_is_verified_before_adoption() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BlobStore::new(dir.path()).unwrap();
+        let data: Vec<u8> = (0..200_000u32).map(|i| (i % 7) as u8).collect();
+        let hash = BlobStore::hash_bytes(&data);
+        // Al posto giusto c'è un file con un contenuto sbagliato (scrittura
+        // interrotta, settore rovinato): non va adottato.
+        let path = store.path_for(&hash);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"spazzatura").unwrap();
+        let b = store.put_bytes(&data, "tiff").unwrap();
+        assert!(b.new, "riscritto, quindi da verificare e registrare come nuovo");
+        assert_eq!(b.codec, Codec::Zstd);
+        assert_eq!(store.read(&hash, b.codec).unwrap(), data);
+
+        // Un blob corretto ma sconosciuto al catalogo si adotta col suo codec.
+        let again = store.put_bytes(&data, "tiff").unwrap();
+        assert!(!again.new);
+        assert_eq!(again.codec, Codec::Zstd);
+
+        // Un originale non compresso che comincia con la firma di zstd resta Raw.
+        let mut tricky = vec![0x28, 0xB5, 0x2F, 0xFD];
+        tricky.extend((0..5000u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8));
+        let h = BlobStore::hash_bytes(&tricky);
+        let p = store.path_for(&h);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, &tricky).unwrap();
+        assert_eq!(store.identify(&h), Some(Codec::Raw));
+        let b = store.put_bytes(&tricky, "bin").unwrap();
+        assert_eq!((b.new, b.codec), (false, Codec::Raw));
+
+        // Lo stesso per i file copiati in streaming.
+        let src = dir.path().join("video.mov");
+        std::fs::write(&src, &data).unwrap();
+        std::fs::write(&path, b"ancora sbagliato").unwrap();
+        let b = store.put_file_streaming_known(&src, &|_| None).unwrap();
+        assert!(b.new && b.codec == Codec::Raw);
+        assert!(store.verify(&hash, Codec::Raw).unwrap());
+    }
+
+    #[test]
+    fn rewrite_from_source_repairs_or_refuses() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BlobStore::new(dir.path()).unwrap();
+        let src = dir.path().join("a.tif");
+        let data: Vec<u8> = (0..100_000u32).map(|i| (i % 11) as u8).collect();
+        std::fs::write(&src, &data).unwrap();
+        let b = store.put_bytes(&data, "tif").unwrap();
+        std::fs::write(store.path_for(&b.hash), b"rovinato").unwrap();
+        for streaming in [false, true] {
+            let r = store.rewrite_from(&src, "tif", &b.hash, streaming).unwrap().unwrap();
+            assert!(store.verify(&b.hash, r.codec).unwrap());
+        }
+        // Sorgente cambiata nel frattempo: niente scrittura, niente orfani.
+        std::fs::write(&src, b"altro").unwrap();
+        let before = store.list().len();
+        assert!(store.rewrite_from(&src, "tif", &b.hash, true).unwrap().is_none());
+        assert!(store.rewrite_from(&src, "tif", &b.hash, false).unwrap().is_none());
+        assert_eq!(store.list().len(), before);
+    }
+
+    #[test]
+    fn full_sync_works_on_files_and_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("x");
+        std::fs::write(&f, b"1").unwrap();
+        full_sync(&File::open(&f).unwrap()).unwrap();
+        full_sync(&File::open(dir.path()).unwrap()).unwrap();
     }
 
     #[test]

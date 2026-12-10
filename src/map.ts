@@ -6,7 +6,9 @@ import type { FeatureCollection, Point } from "geojson";
 // MapLibre 6 carica il worker da un file separato: va indicato al bundler.
 import workerUrl from "maplibre-gl/dist/maplibre-gl-worker.mjs?url";
 import "maplibre-gl/dist/maplibre-gl.css";
-import { api, media, h, type MapPoint } from "./api";
+import { api, media, h, fmtCoords, type MapPoint } from "./api";
+import { dialog } from "./dialog";
+import { t } from "./i18n";
 
 const STYLE = "https://tiles.openfreemap.org/styles/liberty";
 const CLUSTER_MAX_ZOOM = 17;   // oltre, i gruppi si aprono come elenco di foto
@@ -18,6 +20,12 @@ export class PhotoMap {
   private map?: maplibregl.Map;
   private markers = new Map<string, maplibregl.Marker>();
   private points: MapPoint[] = [];
+  /** Versione delle modifiche di ogni foto (per la miniatura giusta nei segnaposto). */
+  private vers = new Map<number, number>();
+  private verQueue = new Map<number, HTMLImageElement[]>();
+  private verTimer = 0;
+  private syncTimer = 0;
+  private epoch = media.epoch;
   onOpenIds: (ids: number[], title: string) => void = () => {};
 
   constructor() {
@@ -29,9 +37,45 @@ export class PhotoMap {
     // Ricostruisce i dati solo se sono cambiati.
     const changed = pts.length !== this.points.length || pts.some((p, i) => p[0] !== this.points[i][0] || p[1] !== this.points[i][1] || p[2] !== this.points[i][2]);
     this.points = pts;
+    // Le foto possono essere state modificate nel frattempo: i segnaposto
+    // nuovi rileggono la versione.
+    this.vers.clear();
+    if (this.epoch !== media.epoch) { this.epoch = media.epoch; this.clearMarkers(); }
     if (!this.map) this.create();
     else if (changed) this.updateData();
     requestAnimationFrame(() => this.map?.resize());
+  }
+
+  /** Libera la mappa (WebGL, tessere in memoria); `show()` la ricrea. */
+  destroy() {
+    clearTimeout(this.syncTimer);
+    this.clearMarkers();
+    this.map?.remove();
+    this.map = undefined;
+  }
+
+  private clearMarkers() {
+    for (const m of this.markers.values()) m.remove();
+    this.markers.clear();
+  }
+
+  /** Miniatura di un segnaposto con la versione delle modifiche (lette a gruppi). */
+  private setThumb(img: HTMLImageElement, id: number) {
+    const v = this.vers.get(id);
+    if (v !== undefined) { img.src = media.thumb(id, v, true); return; }
+    const q = this.verQueue.get(id);
+    if (q) q.push(img); else this.verQueue.set(id, [img]);
+    if (this.verTimer) return;
+    this.verTimer = window.setTimeout(async () => {
+      this.verTimer = 0;
+      const queue = this.verQueue;
+      this.verQueue = new Map();
+      try {
+        const d = await api.gridIds([...queue.keys()]);
+        for (let i = 0; i < d.n; i++) this.vers.set(d.id(i), d.ver(i));
+      } catch { /* versione sconosciuta: miniatura dell'originale */ }
+      for (const [qid, imgs] of queue) for (const im of imgs) im.src = media.thumb(qid, this.vers.get(qid) ?? 0, true);
+    }, 30);
   }
 
   private create() {
@@ -59,9 +103,15 @@ export class PhotoMap {
     });
     // Aggiorna i segnaposto a fine movimento e quando i dati sono pronti,
     // non a ogni fotogramma.
-    map.on("moveend", () => this.syncMarkers());
-    map.on("idle", () => this.syncMarkers());
-    map.on("sourcedata", (e) => { if (e.sourceId === "photos" && e.isSourceLoaded) this.syncMarkers(); });
+    map.on("moveend", () => this.syncSoon());
+    map.on("idle", () => this.syncSoon());
+    map.on("sourcedata", (e) => { if (e.sourceId === "photos" && e.isSourceLoaded) this.syncSoon(); });
+  }
+
+  /** Gli eventi arrivano a raffiche: i segnaposto si aggiornano una volta sola. */
+  private syncSoon() {
+    clearTimeout(this.syncTimer);
+    this.syncTimer = window.setTimeout(() => this.syncMarkers(), 60);
   }
 
   private geojson(): FeatureCollection {
@@ -78,8 +128,7 @@ export class PhotoMap {
   private updateData() {
     const src = this.map?.getSource("photos") as GeoJSONSource | undefined;
     // Gli id dei gruppi cambiano con i nuovi dati: si ricreano i segnaposto.
-    for (const m of this.markers.values()) m.remove();
-    this.markers.clear();
+    this.clearMarkers();
     src?.setData(this.geojson());
   }
 
@@ -124,12 +173,12 @@ export class PhotoMap {
       el.append(h("span", { class: "pin-count" }, String(p.point_count)));
       src.getClusterLeaves(p.cluster_id, 1, 0).then((leaves) => {
         const id = leaves[0]?.properties?.id;
-        if (id) img.src = media.thumb(id);
+        if (id) this.setThumb(img, Number(id));
       }).catch(() => {});
       // Tutte le foto del gruppo, mostrate nella griglia.
       const openCluster = async () => {
         const leaves = await src.getClusterLeaves(p.cluster_id, Math.max(1, p.point_count), 0);
-        this.onOpenIds(leaves.map((l) => Number(l.properties?.id)).filter(Number.isFinite), "Luogo");
+        this.onOpenIds(leaves.map((l) => Number(l.properties?.id)).filter(Number.isFinite), t("map.place"));
       };
       el.addEventListener("click", async (e) => {
         e.stopPropagation();
@@ -145,8 +194,8 @@ export class PhotoMap {
       });
       el.addEventListener("dblclick", (e) => { e.stopPropagation(); openCluster(); });
     } else {
-      img.src = media.thumb(p.id);
-      el.addEventListener("click", (e) => { e.stopPropagation(); this.onOpenIds([p.id], "Luogo"); });
+      this.setThumb(img, p.id);
+      el.addEventListener("click", (e) => { e.stopPropagation(); this.onOpenIds([p.id], t("map.place")); });
     }
     return el;
   }
@@ -158,49 +207,49 @@ export class PhotoMap {
  * `null` se si annulla.
  */
 export function pickLocation(lat: number | null, lon: number | null): Promise<[number, number] | "remove" | null> {
-  return new Promise((resolve) => {
-    let picked: [number, number] | null = lat != null && lon != null ? [lat, lon] : null;
-    const coords = h("span", { class: "muted pick-coords" });
-    const showCoords = () => { coords.textContent = picked ? `${picked[0].toFixed(5)}, ${picked[1].toFixed(5)}` : "Fai clic sulla mappa per scegliere il punto"; };
-    const box = h("div", { class: "pick-map" });
-    const save = h("button", { class: "btn primary", disabled: !picked, onclick: () => done(picked) }, "Salva");
-    const back = h("div", { class: "dlg-back" },
-      h("div", { class: "dlg pick", role: "dialog" },
-        h("h3", {}, "Posizione"),
-        box,
-        h("div", { class: "dlg-buttons" },
-          coords,
-          lat != null ? h("button", { class: "btn danger", onclick: () => done("remove") }, "Rimuovi") : null,
-          h("button", { class: "btn", onclick: () => done(null) }, "Annulla"),
-          save)));
-    const map = new maplibregl.Map({
-      container: box,
-      style: STYLE,
-      center: picked ? [picked[1], picked[0]] : [12.5, 42],
-      zoom: picked ? 12 : 4,
-      attributionControl: { compact: true },
-    });
-    map.addControl(new maplibregl.NavigationControl({ showCompass: false }), "top-right");
-    const marker = new maplibregl.Marker({ draggable: true, color: "#0a84ff" });
-    const place = (p: [number, number]) => {
-      picked = p;
-      marker.setLngLat([p[1], p[0]]).addTo(map);
-      save.disabled = false;
-      showCoords();
+  let picked: [number, number] | null = lat != null && lon != null ? [lat, lon] : null;
+  const coords = h("span", { class: "muted pick-coords" });
+  const showCoords = () => { coords.textContent = picked ? fmtCoords(picked[0], picked[1]) : t("map.clickToPick"); };
+  const box = h("div", { class: "pick-map" });
+  const save = h("button", { class: "btn primary", disabled: !picked }, t("common.save"));
+  let map: maplibregl.Map | undefined;
+  const result = dialog.custom<[number, number] | "remove" | null>((close) => {
+    save.addEventListener("click", () => close(picked));
+    return {
+      title: t("map.title"),
+      cls: "pick",
+      body: [box],
+      buttons: [
+        coords,
+        lat != null ? { label: t("common.remove"), value: "remove", danger: true } : null,
+        { label: t("common.cancel"), value: null },
+        save,
+      ],
+      cancel: null,
+      enter: () => picked ?? undefined,
+      focus: save.disabled ? undefined : save,
+      onClose: () => map?.remove(),
     };
-    if (picked) place(picked);
-    marker.on("dragend", () => { const l = marker.getLngLat(); place([l.lat, l.lng]); });
-    map.on("click", (e) => place([e.lngLat.lat, e.lngLat.lng]));
-    showCoords();
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") { e.stopPropagation(); done(null); } };
-    function done(v: [number, number] | "remove" | null) {
-      document.removeEventListener("keydown", onKey, true);
-      map.remove();
-      back.remove();
-      resolve(v);
-    }
-    document.addEventListener("keydown", onKey, true);
-    document.body.append(back);
-    requestAnimationFrame(() => map.resize());
   });
+  map = new maplibregl.Map({
+    container: box,
+    style: STYLE,
+    center: picked ? [picked[1], picked[0]] : [12.5, 42],
+    zoom: picked ? 12 : 4,
+    attributionControl: { compact: true },
+  });
+  map.addControl(new maplibregl.NavigationControl({ showCompass: false }), "top-right");
+  const marker = new maplibregl.Marker({ draggable: true, color: "#0a84ff" });
+  const place = (p: [number, number]) => {
+    picked = p;
+    marker.setLngLat([p[1], p[0]]).addTo(map!);
+    save.disabled = false;
+    showCoords();
+  };
+  if (picked) place(picked);
+  marker.on("dragend", () => { const l = marker.getLngLat(); place([l.lat, l.lng]); });
+  map.on("click", (e) => place([e.lngLat.lat, e.lngLat.lng]));
+  showCoords();
+  requestAnimationFrame(() => map?.resize());
+  return result;
 }

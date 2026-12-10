@@ -1,9 +1,11 @@
 <!doctype html>
-<html lang="it">
+<html lang="en">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>PhotoApp</title>
+    <!-- Tema applicato prima del primo disegno: niente lampo chiaro all'avvio. -->
+    <script>(function(){try{var v=localStorage.getItem("photoapp.theme");var l=v==="light"||(v==="system"&&matchMedia("(prefers-color-scheme: light)").matches);var d=document.documentElement;d.dataset.theme=l?"light":"dark";d.style.background=l?"#ffffff":"#1c1c1e";}catch(e){}})();</script>
     <link rel="stylesheet" href="/src/styles.css" />
   </head>
   <body>

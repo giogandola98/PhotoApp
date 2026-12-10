@@ -1,9 +1,10 @@
 //! Riconoscimento volti (opzionale): download dei modelli, analisi in
 //! background e comandi per le persone.
 
-use crate::{blocking, e, now, AppState, R};
-use photocore::db::{FaceInfo, GridItem, Person};
+use crate::{blocking, e, grid_response, now, with_db, with_reader, AppState, R};
+use photocore::db::{FaceInfo, Person};
 use photocore::faces::{self, FaceModels};
+use photocore::tr;
 use photocore::Library;
 use serde::Serialize;
 use std::path::PathBuf;
@@ -63,17 +64,25 @@ pub async fn faces_enable(app: AppHandle, state: State<'_, AppState>, enabled: b
     let lib = state.lib()?;
     if !enabled {
         state.faces_cancel.store(true, Ordering::SeqCst);
-        lib.db().meta_set(ENABLED_KEY, "0").map_err(e)?;
-        return Ok(());
+        return with_db(&state, |db| db.meta_set(ENABLED_KEY, "0")).await;
     }
     let dir = models_dir(&app)?;
-    if !faces::models_ready(&dir) {
+    let ready = blocking({
+        let dir = dir.clone();
+        move || Ok(faces::models_ready(&dir))
+    })
+    .await?;
+    if !ready {
         download_models(&app, &dir).await?;
     }
-    lib.db().meta_set(ENABLED_KEY, "1").map_err(e)?;
+    with_db(&state, |db| db.meta_set(ENABLED_KEY, "1")).await?;
     start_scan(&app, lib);
     Ok(())
 }
+
+/// Dimensione massima di un modello scaricato: i modelli veri sono di pochi
+/// MB; un server che manda di più (errore o attacco) non riempie la memoria.
+const MODEL_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
 async fn download_models(app: &AppHandle, dir: &std::path::Path) -> R<()> {
     use futures_util::StreamExt;
@@ -96,6 +105,10 @@ async fn download_models(app: &AppHandle, dir: &std::path::Path) -> R<()> {
                     continue;
                 }
             };
+            if resp.content_length().is_some_and(|n| n > MODEL_MAX_BYTES) {
+                last_err = tr!(ModelTooLarge, name = name);
+                continue;
+            }
             let mut bytes = Vec::new();
             let mut stream = resp.bytes_stream();
             let base = got_total;
@@ -103,6 +116,11 @@ async fn download_models(app: &AppHandle, dir: &std::path::Path) -> R<()> {
             while let Some(chunk) = stream.next().await {
                 match chunk {
                     Ok(c) => {
+                        if (bytes.len() + c.len()) as u64 > MODEL_MAX_BYTES {
+                            last_err = tr!(ModelTooLarge, name = name);
+                            failed = true;
+                            break;
+                        }
                         bytes.extend_from_slice(&c);
                         let _ = app.emit(
                             "faces-progress",
@@ -120,7 +138,7 @@ async fn download_models(app: &AppHandle, dir: &std::path::Path) -> R<()> {
                 continue;
             }
             if !faces::model_bytes_ok(name, &bytes) {
-                last_err = format!("{name}: file scaricato non valido");
+                last_err = tr!(DownloadInvalid, name = name);
                 continue;
             }
             let tmp = dest.with_extension("part");
@@ -131,7 +149,7 @@ async fn download_models(app: &AppHandle, dir: &std::path::Path) -> R<()> {
             break;
         }
         if !ok {
-            return Err(format!("Download dei modelli non riuscito ({last_err}). Controlla la connessione e riprova."));
+            return Err(tr!(ModelDownloadFailed, err = last_err));
         }
     }
     Ok(())
@@ -149,7 +167,7 @@ pub fn start_scan(app: &AppHandle, lib: Arc<Library>) {
         let state = app.state::<AppState>();
         let r = (|| -> anyhow::Result<()> {
             let dir = app.path().app_data_dir()?.join("models");
-            anyhow::ensure!(faces::models_ready(&dir), "modelli dei volti mancanti");
+            anyhow::ensure!(faces::models_ready(&dir), tr!(FaceModelsMissing));
             let models = {
                 let mut slot = state.faces_models.lock().unwrap_or_else(|p| p.into_inner());
                 match slot.as_ref() {
@@ -173,53 +191,67 @@ pub fn start_scan(app: &AppHandle, lib: Arc<Library>) {
         let msg = r.err().map(|err| format!("{err:#}"));
         let phase = if msg.is_some() { "error" } else { "done" };
         let _ = app.emit("faces-progress", FacesProgress { phase, done: 0, total: 0, message: msg });
+        // Nel frattempo è stata aperta un'altra libreria (l'analisi di questa
+        // non si era fermata in tempo, e la nuova non è potuta partire):
+        // si riparte su quella.
+        if let Some(cur) = state.lib_opt() {
+            if !Arc::ptr_eq(&cur, &lib) {
+                start_scan(&app, cur);
+            }
+        }
     });
 }
 
 #[tauri::command]
 pub async fn persons(state: State<'_, AppState>) -> R<Vec<Person>> {
-    let lib = state.lib()?;
-    blocking(move || lib.reader().persons(MIN_PHOTOS_UNNAMED)).await
+    with_reader(&state, |db| db.persons(MIN_PHOTOS_UNNAMED)).await
 }
 
+/// Foto di una persona, nella stessa forma binaria della griglia.
 #[tauri::command]
-pub async fn person_grid(state: State<'_, AppState>, id: i64) -> R<Vec<GridItem>> {
-    let lib = state.lib()?;
-    blocking(move || lib.reader().grid(photocore::db::Filter::Person(id))).await
+pub async fn person_grid(state: State<'_, AppState>, id: i64) -> R<tauri::ipc::Response> {
+    with_reader(&state, move |db| grid_response(db.grid(photocore::db::Filter::Person(id)))).await
 }
 
 /// Dà un nome; se esiste già una persona con quel nome le unisce.
 /// Restituisce l'id della persona risultante.
 #[tauri::command]
 pub async fn name_person(state: State<'_, AppState>, id: i64, name: Option<String>) -> R<i64> {
-    state.lib()?.db().name_person(id, name.as_deref()).map_err(e)
+    with_db(&state, move |db| db.name_person(id, name.as_deref())).await
 }
 
 #[tauri::command]
 pub async fn merge_persons(state: State<'_, AppState>, from: i64, into: i64) -> R<()> {
-    state.lib()?.db().merge_persons(from, into).map_err(e)
+    with_db(&state, move |db| db.merge_persons(from, into)).await
 }
 
 #[tauri::command]
 pub async fn hide_person(state: State<'_, AppState>, id: i64, hidden: bool) -> R<()> {
-    state.lib()?.db().set_person_hidden(id, hidden).map_err(e)
+    with_db(&state, move |db| db.set_person_hidden(id, hidden)).await
+}
+
+/// "Non è questa persona" per più foto insieme.
+#[tauri::command]
+pub async fn remove_from_person(state: State<'_, AppState>, person: i64, assets: Vec<i64>) -> R<()> {
+    with_db(&state, move |db| db.remove_from_person(person, &assets).map(|_| ())).await
 }
 
 #[tauri::command]
 pub async fn asset_faces(state: State<'_, AppState>, id: i64) -> R<Vec<FaceInfo>> {
-    state.lib()?.reader().asset_faces(id).map_err(e)
+    with_reader(&state, move |db| db.asset_faces(id)).await
 }
 
 /// Corregge un volto: lo assegna a una persona (per id o per nome, creandola)
 /// oppure lo toglie dalla sua persona (entrambi assenti).
 #[tauri::command]
 pub async fn set_face_person(state: State<'_, AppState>, face: i64, person: Option<i64>, name: Option<String>) -> R<()> {
-    let lib = state.lib()?;
-    let db = lib.db();
-    let person = match (person, name.as_deref().map(str::trim).filter(|n| !n.is_empty())) {
-        (Some(p), _) => Some(p),
-        (None, Some(n)) => Some(db.person_by_name(n, now()).map_err(e)?),
-        (None, None) => None,
-    };
-    db.set_face_person(face, person).map_err(e)
+    with_db(&state, move |db| {
+        let person = match (person, name.as_deref().map(str::trim).filter(|n| !n.is_empty())) {
+            (Some(p), _) => Some(p),
+            (None, Some(n)) => Some(db.person_by_name(n, now())?),
+            (None, None) => None,
+        };
+        db.set_face_person(face, person)
+    })
+    .await
 }

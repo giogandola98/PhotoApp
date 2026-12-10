@@ -1,12 +1,29 @@
 // Visualizzatore a schermo intero: foto/video/Live Photo, pannello info,
 // editing di base (WebGL) e apertura in editor RAW esterni.
-import { api, media, h, fmtFull, fmtDuration, formatBytes, fmtShot, fmtInputDate, parseInputDate, type AssetDetail, type Editor } from "./api";
+import { api, media, h, fmtFull, fmtDuration, formatBytes, fmtShot, fmtDec, fmtCoords, keyCode, type AssetDetail, type Editor } from "./api";
 import { icon } from "./icons";
 import { dialog } from "./dialog";
+import { t, type Key } from "./i18n";
+import { askDate } from "./dates";
 import { GlRenderer, DEFAULT_ADJ, FULL_CROP, SLIDERS, parseAdj, isIdentity, cloneAdj, type Adjustments } from "./editor";
 
-/** Proporzioni proposte per il ritaglio (larghezza/altezza; 0 = libero). */
-const RATIOS: [string, number | "orig"][] = [["Libero", 0], ["Originale", "orig"], ["Quadrato", 1], ["4:3", 4 / 3], ["3:2", 3 / 2], ["16:9", 16 / 9], ["3:4", 3 / 4], ["9:16", 9 / 16]];
+/** Cosa è cambiato in un elemento mentre era aperto (per aggiornare la griglia). */
+export type ChangeKind = "fav" | "trash" | "edit" | "date" | "other";
+
+/** Elemento precaricato: dettagli e immagine già decodificata. */
+interface Entry {
+  detailP: Promise<AssetDetail>;
+  detail?: AssetDetail;
+  imgP: Promise<HTMLImageElement | null>;
+  img?: HTMLImageElement;
+  ready: boolean;
+}
+
+/** Attesa dopo l'ultimo tasto tenuto premuto prima di caricare la foto intera. */
+const REPEAT_SETTLE_MS = 120;
+
+/** Proporzioni proposte per il ritaglio (larghezza/altezza; 0 = libero). Le etichette "edit.*" sono chiavi di traduzione. */
+const RATIOS: [string, number | "orig"][] = [["edit.ratioFree", 0], ["edit.ratioOriginal", "orig"], ["edit.ratioSquare", 1], ["4:3", 4 / 3], ["3:2", 3 / 2], ["16:9", 16 / 9], ["3:4", 3 / 4], ["9:16", 9 / 16]];
 
 export class Viewer {
   readonly el: HTMLDivElement;
@@ -14,6 +31,11 @@ export class Viewer {
   private title: HTMLDivElement;
   private side: HTMLDivElement;
   private favBtn: HTMLButtonElement;
+  private trashBtn: HTMLButtonElement;
+  /** Aperto dal cestino: niente "Elimina" (si ripristina o si elimina dalla griglia). */
+  private inTrash = false;
+  private trashing = false;
+  private closing = false;
   private ids: number[] = [];
   private index = 0;
   private cur?: AssetDetail;
@@ -30,21 +52,29 @@ export class Viewer {
   private panY = 0;
   private editors: Editor[] = [];
   private loadToken = 0;
-  onClose: (changed: boolean) => void = () => {};
+  private cache = new Map<number, Entry>();
+  /** Verso di scorrimento: si precarica una foto in più da quella parte. */
+  private dir: 1 | -1 = 1;
+  private fullTimer = 0;
+  private wheelTimer = 0;
+  private changes = new Map<number, Set<ChangeKind>>();
+  onClose: (changes: Map<number, Set<ChangeKind>>) => void = () => {};
   onShowOnMap: (lat: number, lon: number) => void = () => {};
-  private changed = false;
+  /** Dati già noti dalla griglia (data, versione) per mostrare subito qualcosa. */
+  peek: (id: number) => { takenAt: number; ver: number } | null = () => null;
 
   constructor() {
     this.title = h("div", { class: "v-title" });
-    this.favBtn = h("button", { class: "icon-btn", title: "Preferito (F)", onclick: () => this.toggleFav() }, icon("heart"));
+    this.favBtn = h("button", { class: "icon-btn", title: t("v.favorite"), onclick: () => this.toggleFav() }, icon("heart"));
+    this.trashBtn = h("button", { class: "icon-btn", title: t("common.delete"), onclick: () => this.trash() }, icon("trash"));
     const top = h("div", { class: "v-top", "data-tauri-drag-region": "" },
-      h("button", { class: "icon-btn back", title: "Indietro (Esc)", onclick: () => this.close() }, icon("back"), "Libreria"),
+      h("button", { class: "icon-btn back", title: t("v.back"), onclick: () => this.close() }, icon("back"), t("nav.library")),
       this.title,
       h("div", { class: "v-actions" },
         this.favBtn,
-        h("button", { class: "icon-btn", title: "Info (I)", onclick: () => this.setMode(this.mode === "info" ? "none" : "info") }, icon("info")),
-        h("button", { class: "btn", title: "Modifica (E)", onclick: () => this.setMode(this.mode === "edit" ? "none" : "edit") }, "Modifica"),
-        h("button", { class: "icon-btn", title: "Elimina", onclick: () => this.trash() }, icon("trash")),
+        h("button", { class: "icon-btn", title: t("v.info"), onclick: () => this.setMode(this.mode === "info" ? "none" : "info") }, icon("info")),
+        h("button", { class: "btn", title: t("v.editTip"), onclick: () => this.setMode(this.mode === "edit" ? "none" : "edit") }, t("v.edit")),
+        this.trashBtn,
       ),
     );
     this.stage = h("div", { class: "v-stage" });
@@ -62,95 +92,220 @@ export class Viewer {
 
   get isOpen() { return !this.el.classList.contains("hidden"); }
 
-  open(ids: number[], index: number) {
-    this.ids = ids;
+  open(ids: readonly number[], index: number, opts: { inTrash?: boolean } = {}) {
+    // Copia: eliminare dal visualizzatore non deve toccare l'elenco della griglia.
+    this.ids = ids.slice();
     this.index = index;
-    this.changed = false;
+    this.cur = undefined;
+    this.inTrash = opts.inTrash ?? false;
+    this.trashBtn.hidden = this.inTrash;
+    this.dir = 1;
+    this.changes = new Map();
+    this.dropCache();
     this.el.classList.remove("hidden");
     this.load();
   }
 
-  close() {
-    if (this.mode === "edit") this.saveEdit();
+  /** Chiude il visualizzatore; se le modifiche non si salvano resta aperto (non si perdono). */
+  async close() {
+    if (this.closing || !this.isOpen) return;
+    this.closing = true;
+    try {
+      if (this.mode === "edit" && !(await this.saveEdit())) return;
+    } finally {
+      this.closing = false;
+    }
+    if (!this.isOpen) return;
     this.loadToken++; // annulla i caricamenti in corso
+    clearTimeout(this.fullTimer);
     this.el.classList.add("hidden");
-    this.stage.replaceChildren();
+    this.clearStage();
     this.gl?.release();
     this.setMode("none");
-    this.onClose(this.changed);
+    this.dropCache();
+    this.onClose(this.changes);
   }
 
-  private go(d: number) {
+  private mark(id: number, kind: ChangeKind) {
+    let k = this.changes.get(id);
+    if (!k) this.changes.set(id, (k = new Set()));
+    k.add(kind);
+  }
+
+  /** Svuota la scena fermando davvero i video (altrimenti continuano a scaricare). */
+  private clearStage(...nodes: Node[]) {
+    for (const v of this.stage.querySelectorAll("video")) stopVideo(v);
+    this.stage.replaceChildren(...nodes);
+  }
+
+  // ---------- Precaricamento ----------
+
+  /** Dettagli e immagine decodificata di un elemento: una sola richiesta per foto. */
+  private entry(id: number): Entry {
+    const old = this.cache.get(id);
+    if (old) return old;
+    const detailP = api.asset(id);
+    const e: Entry = { detailP, imgP: Promise.resolve(null), ready: false };
+    e.imgP = detailP.then(async (d) => {
+      e.detail = d;
+      if (d.kind === "video") { e.ready = true; return null; }
+      const img = h("img", { crossOrigin: "anonymous", draggable: "false" });
+      img.decoding = "async";
+      img.src = media.view(d.id, d.edited_hash ?? "");
+      e.img = img;
+      try { await img.decode(); } catch { /* naturalWidth resta 0: gestito da chi la mostra */ }
+      e.ready = true;
+      return img;
+    });
+    // In caso di errore si riprova alla prossima richiesta.
+    e.imgP.catch(() => { if (this.cache.get(id) === e) this.cache.delete(id); });
+    this.cache.set(id, e);
+    return e;
+  }
+
+  /** Tiene in memoria la foto attuale, le vicine e una in più nel verso di marcia. */
+  private prefetch() {
+    const want = new Set<number>();
+    for (const d of [0, -1, 1, 2 * this.dir]) {
+      const id = this.ids[this.index + d];
+      if (id !== undefined) want.add(id);
+    }
+    for (const [id, e] of this.cache) {
+      if (want.has(id)) continue;
+      // Download non più necessario: si interrompe.
+      if (e.img && !e.img.isConnected) e.img.removeAttribute("src");
+      this.cache.delete(id);
+    }
+    for (const id of want) this.entry(id);
+  }
+
+  private dropCache() {
+    for (const e of this.cache.values()) if (e.img && !e.img.isConnected) e.img.removeAttribute("src");
+    this.cache.clear();
+  }
+
+  /** Dopo una modifica: la prossima volta si rilegge tutto. */
+  private invalidate(id: number) {
+    const e = this.cache.get(id);
+    if (e?.img && !e.img.isConnected) e.img.removeAttribute("src");
+    this.cache.delete(id);
+  }
+
+  // ---------- Caricamento ----------
+
+  private async go(d: number, repeat = false) {
+    if (this.index + d < 0 || this.index + d >= this.ids.length) return;
+    // Modifiche non salvate: si resta sulla foto (l'errore è già stato mostrato).
+    if (this.mode === "edit" && !(await this.saveEdit())) return;
     const n = this.index + d;
     if (n < 0 || n >= this.ids.length) return;
-    if (this.mode === "edit") this.saveEdit();
     this.index = n;
-    this.load();
+    this.dir = d > 0 ? 1 : -1;
+    // Finché la nuova foto non è caricata, Elimina/Preferito non agiscono
+    // sulla precedente (con il tasto tenuto premuto si vede solo la miniatura).
+    this.cur = undefined;
+    if (repeat && this.mode !== "edit") this.quickShow();
+    else this.load();
+  }
+
+  /**
+   * Tasto tenuto premuto: solo miniatura e titolo, senza richieste al
+   * backend; la foto intera si carica quando ci si ferma.
+   */
+  private quickShow() {
+    clearTimeout(this.fullTimer);
+    const id = this.ids[this.index];
+    if (this.cache.get(id)?.ready) { this.load(); return; }
+    if (!this.showPlaceholder(id)) { this.load(); return; }
+    this.loadToken++;
+    this.fullTimer = window.setTimeout(() => this.load(), REPEAT_SETTLE_MS);
+  }
+
+  /** Miniatura (già nella cache del webview) e data presa dalla griglia. */
+  private showPlaceholder(id: number): boolean {
+    const p = this.peek(id);
+    if (!p) return false;
+    this.setTitle(p.takenAt, null);
+    const ph = h("img", { class: "v-ph", draggable: "false", alt: "" });
+    ph.src = media.thumb(id, p.ver);
+    this.clearStage(ph);
+    return true;
+  }
+
+  private setTitle(takenAt: number, file: string | null) {
+    this.title.replaceChildren(
+      h("div", { class: "v-date" }, fmtFull(takenAt)),
+      h("div", { class: "v-sub" }, file === null
+        ? `${this.index + 1} / ${this.ids.length}`
+        : t("v.position", { index: this.index + 1, total: this.ids.length, file })),
+    );
   }
 
   private async load() {
+    clearTimeout(this.fullTimer);
     const token = ++this.loadToken;
     try {
       await this.loadInner(token);
     } catch (e) {
-      if (token === this.loadToken) this.stage.replaceChildren(h("div", { class: "v-error" }, `Impossibile aprire questo elemento: ${e}`));
+      if (token === this.loadToken) this.clearStage(h("div", { class: "v-error" }, t("v.openFailed", { error: String(e) })));
     }
   }
 
   private async loadInner(token: number) {
-    const a = await api.asset(this.ids[this.index]);
+    const id = this.ids[this.index];
+    const ent = this.entry(id);
+    this.prefetch();
+    // Finché la foto non è decodificata si vede la miniatura ingrandita
+    // (la foto precedente non resta a schermo con il titolo sbagliato).
+    if (!ent.ready) this.showPlaceholder(id);
+    const a = ent.detail ?? await ent.detailP;
     if (token !== this.loadToken) return;
     this.cur = a;
     this.adj = parseAdj(a.adjustments) ?? cloneAdj(DEFAULT_ADJ);
     this.cropping = false;
     this.resetZoom();
-    this.title.replaceChildren(
-      h("div", { class: "v-date" }, fmtFull(a.taken_at)),
-      h("div", { class: "v-sub" }, `${this.index + 1} di ${this.ids.length} · ${a.filename}`),
-    );
+    this.setTitle(a.taken_at, a.filename);
     this.favBtn.replaceChildren(icon(a.favorite ? "heartFill" : "heart"));
     this.favBtn.classList.toggle("on", a.favorite);
-    this.stage.replaceChildren(h("div", { class: "spinner" }));
 
     if (a.kind === "video") {
       const v = h("video", { src: media.video(a.id), controls: true, autoplay: true, playsInline: true });
-      this.stage.replaceChildren(v);
+      this.clearStage(v);
     } else {
-      const img = h("img", { crossOrigin: "anonymous", draggable: "false" });
-      img.src = media.view(a.id, a.edited_hash ?? "");
-      try { await img.decode(); } catch { /* gestito da onerror sotto */ }
+      const img = await ent.imgP;
       if (token !== this.loadToken) return;
-      if (!img.naturalWidth) {
-        this.stage.replaceChildren(h("div", { class: "v-error" }, "Impossibile mostrare questa foto (formato non decodificabile su questo sistema)."));
+      if (!img || !img.naturalWidth) {
+        this.invalidate(id);
+        this.clearStage(h("div", { class: "v-error" }, t("v.undecodable")));
       } else if ((!isIdentity(this.adj) || this.mode === "edit") && this.ensureGl()) {
-        this.gl!.setImage(img);
+        this.gl!.setImage(img, this.textureLimit());
         this.drawGl();
-        this.stage.replaceChildren(this.gl!.canvas);
+        this.clearStage(this.gl!.canvas);
         if (this.cropping) this.showCropBox();
       } else {
-        this.stage.replaceChildren(img);
+        img.style.transform = "";
+        this.clearStage(img);
       }
       if (a.live_video_id) this.addLive(a.live_video_id);
-      // Precarica le foto vicine.
-      for (const d of [1, -1]) {
-        const id = this.ids[this.index + d];
-        // Stesso URL che userà la vista (con la versione modificata), così il
-        // precaricamento non va sprecato.
-        if (id) api.asset(id).then((n) => { new Image().src = media.view(id, n.edited_hash ?? ""); }).catch(() => {});
-      }
     }
     this.renderSide();
   }
 
+  /** Lato lungo utile per la texture di modifica: la scena in pixel reali, con margine per lo zoom. */
+  private textureLimit(): number {
+    const r = this.stage.getBoundingClientRect();
+    return Math.max(r.width, r.height, 800) * devicePixelRatio * 2;
+  }
+
   private addLive(videoId: number) {
-    const badge = h("button", { class: "live-badge", title: "Tieni premuto per riprodurre" }, icon("live", 14), "LIVE");
+    const badge = h("button", { class: "live-badge", title: t("v.liveHold") }, icon("live", 14), "LIVE");
     let video: HTMLVideoElement | null = null;
     const play = () => {
       video = h("video", { src: media.video(videoId), autoplay: true, muted: false, playsInline: true, class: "live-video" });
       video.addEventListener("ended", stop);
       this.stage.append(video);
     };
-    const stop = () => { video?.remove(); video = null; };
+    const stop = () => { if (video) { stopVideo(video); video.remove(); } video = null; };
     badge.addEventListener("mousedown", play);
     badge.addEventListener("mouseup", stop);
     badge.addEventListener("mouseleave", stop);
@@ -179,10 +334,11 @@ export class Viewer {
   }
 
   private setMode(m: "none" | "info" | "edit") {
-    if (this.mode === "edit" && m !== "edit") { this.endCrop(); this.saveEdit(); }
+    if (this.mode === "edit" && m !== "edit") { this.endCrop(); void this.saveEdit(); }
     this.resetZoom();
     this.mode = m;
     this.el.classList.toggle("with-side", m !== "none");
+    // La foto è già in memoria: si riusa (passa al canvas WebGL) senza riscaricarla.
     if (m === "edit" && this.cur && this.cur.kind !== "video") this.load();
     else this.renderSide();
   }
@@ -192,25 +348,25 @@ export class Viewer {
     const faces = await api.assetFaces(id).catch(() => []);
     if (!faces.length || this.cur?.id !== id) return;
     const chips = faces.map((f) => {
-      const name = f.name ?? "Chi è?";
-      const chip = h("button", { class: `face-chip${f.name ? "" : " unknown"}`, title: f.name ? "Cambia nome" : "Dai un nome" },
+      const name = f.name ?? t("person.who");
+      const chip = h("button", { class: `face-chip${f.name ? "" : " unknown"}`, title: f.name ? t("face.rename") : t("face.name") },
         h("img", { src: media.face(f.id), alt: "" }), h("span", {}, name));
       chip.addEventListener("click", async () => {
-        const v = await dialog.prompt(f.name ? "Chi è questa persona?" : "Chi è?", f.name ?? "", { placeholder: "Nome", ok: "Salva",
-          message: f.name ? "Scrivi un altro nome per spostare il volto, oppure svuota il campo se non è questa persona." : "Le altre foto della stessa persona riceveranno lo stesso nome." });
+        const v = await dialog.prompt(f.name ? t("face.whoIsThis") : t("person.who"), f.name ?? "", { placeholder: t("common.namePlaceholder"), ok: t("common.save"),
+          message: f.name ? t("face.renameHint") : t("face.nameHint") });
         if (v === null) return;
         try {
           const n = v.trim();
           if (!n) await api.setFacePerson(f.id, null);
           else if (f.person_id !== null && !f.name) await api.namePerson(f.person_id, n);
           else await api.setFacePerson(f.id, null, n);
-          this.changed = true;
-        } catch (e) { dialog.alert("Operazione non riuscita", String(e)); }
+          this.mark(id, "other");
+        } catch (e) { dialog.alert(t("common.opFailed"), String(e)); }
         this.renderFaces(id, box);
       });
       return chip;
     });
-    box.replaceChildren(h("h4", {}, "Persone"), h("div", { class: "face-chips" }, ...chips));
+    box.replaceChildren(h("h4", {}, t("nav.people")), h("div", { class: "face-chips" }, ...chips));
   }
 
   private renderSide() {
@@ -219,13 +375,13 @@ export class Viewer {
     if (this.mode === "info") {
       const saved = a.orig_size > 0 ? Math.round(100 * (1 - a.stored_size / a.orig_size)) : 0;
       // Titolo e didascalia: si salvano uscendo dal campo.
-      const title = h("input", { class: "side-title", value: a.title ?? "", placeholder: "Aggiungi un titolo", spellcheck: false });
-      const caption = h("textarea", { class: "side-caption", placeholder: "Aggiungi una didascalia", rows: 2 }, a.caption ?? "");
+      const title = h("input", { class: "side-title", value: a.title ?? "", placeholder: t("info.titlePh"), spellcheck: false });
+      const caption = h("textarea", { class: "side-caption", placeholder: t("info.captionPh"), rows: 2 }, a.caption ?? "");
       const saveText = async () => {
-        const t = title.value.trim() || null, c = caption.value.trim() || null;
-        if (t === (a.title ?? null) && c === (a.caption ?? null)) return;
-        try { await api.setText(a.id, t, c); a.title = t; a.caption = c; this.changed = true; }
-        catch (e) { dialog.alert("Impossibile salvare", String(e)); }
+        const ti = title.value.trim() || null, c = caption.value.trim() || null;
+        if (ti === (a.title ?? null) && c === (a.caption ?? null)) return;
+        try { await api.setText(a.id, ti, c); a.title = ti; a.caption = c; this.mark(a.id, "other"); }
+        catch (e) { dialog.alert(t("info.saveFailed"), String(e)); }
       };
       title.addEventListener("change", saveText);
       caption.addEventListener("change", saveText);
@@ -233,18 +389,18 @@ export class Viewer {
 
       const shot = h("dd", {}, fmtShot(a.shot) ?? "…");
       const rows: [string, string | Node | null][] = [
-        ["File", a.filename],
-        ["Data", h("span", {}, fmtFull(a.taken_at), " ", h("button", { class: "link", onclick: () => this.editDate() }, "Modifica"))],
-        ["Fotocamera", [a.make, a.model].filter(Boolean).join(" ") || null],
-        ["Obiettivo", a.lens],
-        ["Scatto", a.kind === "video" ? null : shot],
-        ["Dimensioni", a.width && a.height ? `${a.width} × ${a.height} (${((a.width * a.height) / 1e6).toFixed(1)} MP)` : null],
-        ["Durata", a.duration_ms ? fmtDuration(a.duration_ms) : null],
-        ["Originale", formatBytes(a.orig_size)],
-        ["Su disco", `${formatBytes(a.stored_size)}${saved > 0 ? ` (−${saved}%, ${a.codec})` : ""}`],
-        ["Versione", a.edited_hash ? "Modificata in Apple Foto" : a.has_apple_edit ? "Originale (esiste una versione modificata)" : null],
-        ["Tipo", a.screenshot ? "Screenshot" : null],
-        ["Posizione", a.lat != null && a.lon != null ? `${a.lat.toFixed(5)}, ${a.lon.toFixed(5)}` : "Nessuna"],
+        [t("info.file"), a.filename],
+        [t("info.date"), h("span", {}, fmtFull(a.taken_at), " ", h("button", { class: "link", onclick: () => this.editDate() }, t("info.edit")))],
+        [t("info.camera"), [a.make, a.model].filter(Boolean).join(" ") || null],
+        [t("info.lens"), a.lens],
+        [t("info.shot"), a.kind === "video" ? null : shot],
+        [t("info.dims"), a.width && a.height ? `${a.width} × ${a.height} (${fmtDec((a.width * a.height) / 1e6, 1)}\u00a0${t("unit.MP")})` : null],
+        [t("info.duration"), a.duration_ms ? fmtDuration(a.duration_ms) : null],
+        [t("info.original"), formatBytes(a.orig_size)],
+        [t("info.onDisk"), `${formatBytes(a.stored_size)}${saved > 0 ? ` (−${saved}%, ${a.codec})` : ""}`],
+        [t("info.version"), a.edited_hash ? t("info.editedApple") : a.has_apple_edit ? t("info.originalHasEdit") : null],
+        [t("info.type"), a.screenshot ? t("info.screenshot") : null],
+        [t("info.location"), a.lat != null && a.lon != null ? fmtCoords(a.lat, a.lon) : t("info.none")],
       ];
       const list = h("dl", { class: "info" });
       for (const [k, v] of rows) {
@@ -256,34 +412,38 @@ export class Viewer {
         if (a.exif_read) { if (!fmtShot(a.shot)) shot.previousElementSibling?.remove(), shot.remove(); }
         else api.shotInfo(a.id).then((si) => {
           a.shot = si; a.exif_read = true;
-          const t = fmtShot(si);
-          if (t) shot.textContent = t; else { shot.previousElementSibling?.remove(); shot.remove(); }
+          const txt = fmtShot(si);
+          if (txt) shot.textContent = txt; else { shot.previousElementSibling?.remove(); shot.remove(); }
         }).catch(() => { shot.previousElementSibling?.remove(); shot.remove(); });
       }
       const geo = h("div", { class: "side-actions" });
       if (a.lat != null && a.lon != null) {
-        geo.append(h("button", { class: "btn", onclick: () => { this.close(); this.onShowOnMap(a.lat!, a.lon!); } }, "Mostra sulla mappa"));
+        geo.append(h("button", { class: "btn", onclick: async () => {
+          await this.close();
+          if (!this.isOpen) this.onShowOnMap(a.lat!, a.lon!);
+        } }, t("info.showOnMap")));
       }
-      geo.append(h("button", { class: "btn", onclick: () => this.editLocation() }, a.lat != null ? "Modifica posizione" : "Aggiungi posizione"));
+      geo.append(h("button", { class: "btn", onclick: () => this.editLocation() }, a.lat != null ? t("info.editLocation") : t("info.addLocation")));
       if (a.has_apple_edit) {
         // Versione modificata in Apple Foto: si può tornare all'originale (e viceversa).
         const showingEdit = a.edited_hash !== null;
         geo.append(h("button", { class: "btn", onclick: async () => {
-          try { await api.setUseOriginal(a.id, showingEdit); } catch (e) { dialog.alert("Operazione non riuscita", String(e)); return; }
-          this.changed = true;
+          try { await api.setUseOriginal(a.id, showingEdit); } catch (e) { dialog.alert(t("common.opFailed"), String(e)); return; }
+          this.mark(a.id, "edit");
+          this.invalidate(a.id);
           this.load();
-        } }, showingEdit ? "Mostra l'originale" : "Mostra la versione di Apple Foto"));
+        } }, showingEdit ? t("info.showOriginal") : t("info.showAppleEdit")));
       }
       const people = h("div", { class: "side-people" });
       if (a.kind !== "video") this.renderFaces(a.id, people);
-      this.side.replaceChildren(h("h3", {}, "Informazioni"), title, caption, list, people, geo);
+      this.side.replaceChildren(h("h3", {}, t("info.title")), title, caption, list, people, geo);
       return;
     }
     // Modalità modifica.
     const panel = h("div", { class: "edit" });
     let group = "";
     for (const s of SLIDERS) {
-      if (s.group !== group) { group = s.group; panel.append(h("h4", {}, group)); }
+      if (s.group !== group) { group = s.group; panel.append(h("h4", {}, t(s.group))); }
       const val = h("span", { class: "val" }, String(this.adj[s.key]));
       const input = h("input", { type: "range", min: String(s.min), max: String(s.max), step: String(s.step), value: String(this.adj[s.key]) });
       input.addEventListener("input", () => {
@@ -297,49 +457,50 @@ export class Viewer {
         val.textContent = input.value;
         this.drawGl();
       });
-      panel.append(h("label", { class: "slider" }, h("span", {}, s.label), val, input));
+      panel.append(h("label", { class: "slider" }, h("span", {}, t(s.label)), val, input));
     }
     // Ritaglio e raddrizzamento.
-    const angleVal = h("span", { class: "val" }, `${this.adj.angle.toFixed(1)}°`);
+    const deg = (v: number) => `${fmtDec(v, 1)}°`;
+    const angleVal = h("span", { class: "val" }, deg(this.adj.angle));
     const angle = h("input", { type: "range", min: "-45", max: "45", step: "0.1", value: String(this.adj.angle) });
-    angle.addEventListener("input", () => { this.adj.angle = parseFloat(angle.value); angleVal.textContent = `${this.adj.angle.toFixed(1)}°`; this.redraw(); });
-    angle.addEventListener("dblclick", () => { this.adj.angle = 0; angle.value = "0"; angleVal.textContent = "0.0°"; this.redraw(); });
+    angle.addEventListener("input", () => { this.adj.angle = parseFloat(angle.value); angleVal.textContent = deg(this.adj.angle); this.redraw(); });
+    angle.addEventListener("dblclick", () => { this.adj.angle = 0; angle.value = "0"; angleVal.textContent = deg(0); this.redraw(); });
     const ratios = h("div", { class: "ratio-row" });
     for (const [label, r] of RATIOS) {
-      ratios.append(h("button", { class: `chip${this.cropRatio === r ? " on" : ""}`, onclick: () => { this.cropRatio = r; this.applyRatio(); this.renderSide(); } }, label));
+      ratios.append(h("button", { class: `chip${this.cropRatio === r ? " on" : ""}`, onclick: () => { this.cropRatio = r; this.applyRatio(); this.renderSide(); } }, label.includes(".") ? t(label as Key) : label));
     }
     panel.append(
-      h("h4", {}, "Ritaglio"),
+      h("h4", {}, t("edit.crop")),
       h("div", { class: "side-actions" },
-        h("button", { class: `btn${this.cropping ? " primary" : ""}`, onclick: () => (this.cropping ? this.endCrop() : this.startCrop()) }, this.cropping ? "Fine ritaglio" : "Ritaglia e raddrizza"),
-        h("button", { class: "btn", onclick: () => { this.adj.crop = [...FULL_CROP]; this.adj.angle = 0; this.renderSide(); this.drawGl(); } }, "Annulla ritaglio")),
-      ...(this.cropping ? [ratios, h("label", { class: "slider" }, h("span", {}, "Raddrizza"), angleVal, angle)] : []),
+        h("button", { class: `btn${this.cropping ? " primary" : ""}`, onclick: () => (this.cropping ? this.endCrop() : this.startCrop()) }, this.cropping ? t("edit.cropDone") : t("edit.cropStart")),
+        h("button", { class: "btn", onclick: () => { this.adj.crop = [...FULL_CROP]; this.adj.angle = 0; this.renderSide(); this.drawGl(); } }, t("edit.cropReset"))),
+      ...(this.cropping ? [ratios, h("label", { class: "slider" }, h("span", {}, t("edit.straighten")), angleVal, angle)] : []),
     );
     panel.append(
-      h("h4", {}, "Geometria"),
+      h("h4", {}, t("edit.geometry")),
       h("div", { class: "side-actions" },
-        h("button", { class: "btn", onclick: () => this.rotate(270) }, icon("rotL", 15), "Ruota"),
-        h("button", { class: "btn", onclick: () => this.rotate(90) }, icon("rotR", 15), "Ruota"),
-        h("button", { class: "btn", onclick: () => { this.adj.flip = !this.adj.flip; const [x, y, w, hh] = this.adj.crop; this.adj.crop = [1 - x - w, y, w, hh]; this.adj.angle = -this.adj.angle; this.drawGl(); } }, icon("flip", 15), "Rifletti"),
+        h("button", { class: "btn", onclick: () => this.rotate(270) }, icon("rotL", 15), t("edit.rotate")),
+        h("button", { class: "btn", onclick: () => this.rotate(90) }, icon("rotR", 15), t("edit.rotate")),
+        h("button", { class: "btn", onclick: () => { this.adj.flip = !this.adj.flip; const [x, y, w, hh] = this.adj.crop; this.adj.crop = [1 - x - w, y, w, hh]; this.adj.angle = -this.adj.angle; this.drawGl(); } }, icon("flip", 15), t("edit.flip")),
       ),
       h("div", { class: "side-actions" },
-        h("button", { class: "btn", onclick: () => { this.adj = cloneAdj(DEFAULT_ADJ); this.renderSide(); this.drawGl(); } }, "Ripristina originale"),
-        h("button", { class: "btn primary", onclick: () => this.setMode("none") }, "Fine"),
+        h("button", { class: "btn", onclick: () => { this.adj = cloneAdj(DEFAULT_ADJ); this.renderSide(); this.drawGl(); } }, t("edit.revert")),
+        h("button", { class: "btn primary", onclick: () => this.setMode("none") }, t("edit.done")),
       ),
     );
     if (a.kind === "raw") {
-      panel.append(h("p", { class: "hint" }, "Le regolazioni lavorano sull'anteprima del RAW. Per lo sviluppo completo usa un editor dedicato:"));
+      panel.append(h("p", { class: "hint" }, t("edit.rawHint")));
     }
     if (this.editors.length) {
       const ext = h("div", { class: "side-actions" });
       for (const ed of this.editors) {
-        ext.append(h("button", { class: "btn", onclick: () => api.openInEditor(a.id, ed.id).catch((e) => dialog.alert(`Impossibile aprire ${ed.name}`, String(e))) }, `Apri in ${ed.name}`));
+        ext.append(h("button", { class: "btn", onclick: () => api.openInEditor(a.id, ed.id).catch((e) => dialog.alert(t("edit.openFailed", { name: ed.name }), String(e))) }, t("edit.openIn", { name: ed.name })));
       }
-      panel.append(h("h4", {}, "Editor esterni"), ext);
+      panel.append(h("h4", {}, t("edit.external")), ext);
     } else if (a.kind === "raw") {
-      panel.append(h("p", { class: "hint" }, "Installa darktable o RawTherapee (gratuiti) per averli qui."));
+      panel.append(h("p", { class: "hint" }, t("edit.installHint")));
     }
-    this.side.replaceChildren(h("h3", {}, "Modifica"), panel);
+    this.side.replaceChildren(h("h3", {}, t("edit.title")), panel);
   }
 
   /** Rotazione di 90°: il ritaglio ruota con la foto. */
@@ -418,7 +579,6 @@ export class Viewer {
     const c = this.gl?.canvas, box = this.cropBox;
     if (!c || !box) return;
     e.preventDefault();
-    box.setPointerCapture(e.pointerId);
     const handle = (e.target as HTMLElement).dataset.h ?? "move";
     const r = c.getBoundingClientRect();
     const start = [...this.adj.crop];
@@ -453,10 +613,7 @@ export class Viewer {
       this.adj.crop = [x, y, w, hh];
       this.placeCropBox();
     };
-    const up = () => { box.removeEventListener("pointermove", move); box.removeEventListener("pointerup", up); box.removeEventListener("pointercancel", up); };
-    box.addEventListener("pointermove", move);
-    box.addEventListener("pointerup", up);
-    box.addEventListener("pointercancel", up);
+    capturePointer(box, e, move);
   }
 
   // ---------- Zoom ----------
@@ -514,6 +671,13 @@ export class Viewer {
   private setupZoom() {
     this.stage.addEventListener("wheel", (e) => {
       if (!this.zoomTarget()) return;
+      // Pinch e scorrimento arrivano a decine al secondo: niente transizione,
+      // altrimenti l'immagine insegue il dito in ritardo.
+      if (e.ctrlKey || e.metaKey || this.zoom > 1) {
+        this.stage.classList.add("panning");
+        clearTimeout(this.wheelTimer);
+        this.wheelTimer = window.setTimeout(() => this.stage.classList.remove("panning"), 150);
+      }
       // Pinch sul trackpad (arriva come ctrl+rotella) o rotella con ctrl/cmd.
       if (e.ctrlKey || e.metaKey) {
         e.preventDefault();
@@ -534,31 +698,32 @@ export class Viewer {
     this.stage.addEventListener("pointerdown", (e) => {
       if (this.zoom <= 1 || !this.zoomTarget() || e.button !== 0) return;
       const sx = e.clientX - this.panX, sy = e.clientY - this.panY;
-      this.stage.setPointerCapture(e.pointerId);
       this.stage.classList.add("panning");
-      const move = (ev: PointerEvent) => {
+      capturePointer(this.stage, e, (ev) => {
+        const el = this.zoomTarget();
+        if (!el) return;
         this.panX = ev.clientX - sx; this.panY = ev.clientY - sy;
-        this.clampPan(this.zoomTarget()!);
+        this.clampPan(el);
         this.applyZoom();
-      };
-      const up = () => {
-        this.stage.classList.remove("panning");
-        this.stage.removeEventListener("pointermove", move);
-        this.stage.removeEventListener("pointerup", up);
-      };
-      this.stage.addEventListener("pointermove", move);
-      this.stage.addEventListener("pointerup", up);
+      }, () => this.stage.classList.remove("panning"));
     });
   }
 
-  private async saveEdit() {
+  /** Salva le regolazioni della foto attuale; falso (con avviso) se non riesce. */
+  private async saveEdit(): Promise<boolean> {
     const a = this.cur;
-    if (!a || a.kind === "video") return;
+    if (!a || a.kind === "video") return true;
     const json = isIdentity(this.adj) ? null : JSON.stringify(this.adj);
-    if (json === a.adjustments) return;
+    if (json === a.adjustments) return true;
+    try {
+      await api.setAdjustments(a.id, json);
+    } catch (e) {
+      await dialog.alert(t("edit.saveFailed"), String(e));
+      return false;
+    }
     a.adjustments = json;
-    this.changed = true;
-    await api.setAdjustments(a.id, json);
+    this.mark(a.id, "edit");
+    return true;
   }
 
   private async editLocation() {
@@ -567,22 +732,21 @@ export class Viewer {
     const r = await pickLocation(a.lat, a.lon);
     if (r === null) return;
     const [lat, lon] = r === "remove" ? [null, null] : r;
-    try { await api.setLocation([a.id], lat, lon); } catch (e) { dialog.alert("Impossibile salvare la posizione", String(e)); return; }
+    try { await api.setLocation([a.id], lat, lon); } catch (e) { dialog.alert(t("info.locationFailed"), String(e)); return; }
     a.lat = lat; a.lon = lon;
-    this.changed = true;
+    this.mark(a.id, "other");
     this.renderSide();
   }
 
   private async editDate() {
     const a = this.cur!;
-    const v = await dialog.prompt("Data e ora dello scatto", fmtInputDate(a.taken_at), { message: "Formato: AAAA-MM-GG HH:MM (ora locale dello scatto).", ok: "Salva" });
-    if (v === null) return;
-    const t = parseInputDate(v);
-    if (t === null) { dialog.alert("Data non valida", "Usa il formato AAAA-MM-GG HH:MM, ad esempio 2023-08-14 18:30."); return; }
-    try { await api.setTakenAt([a.id], t); } catch (e) { dialog.alert("Impossibile salvare la data", String(e)); return; }
-    a.taken_at = t;
-    this.changed = true;
-    this.title.querySelector(".v-date")!.textContent = fmtFull(t);
+    const ts = await askDate(a.taken_at);
+    if (ts === null) return;
+    try { await api.setTakenAt([a.id], ts); } catch (e) { dialog.alert(t("date.saveFailed"), String(e)); return; }
+    a.taken_at = ts;
+    this.mark(a.id, "date");
+    if (this.cur !== a) return;
+    this.title.querySelector(".v-date")!.textContent = fmtFull(ts);
     this.renderSide();
   }
 
@@ -598,45 +762,79 @@ export class Viewer {
     paint();
     try {
       await api.setFavorite([a.id], a.favorite);
-      this.changed = true;
+      this.mark(a.id, "fav");
     } catch (e) {
       a.favorite = !a.favorite;
       paint();
-      dialog.alert("Impossibile aggiornare il preferito", String(e));
+      dialog.alert(t("v.favFailed"), String(e));
     }
   }
 
   private async trash() {
+    // Solo la foto mostrata e caricata (`cur` si azzera cambiando foto).
     const a = this.cur;
-    if (!a) return;
-    try { await api.trash([a.id]); } catch (e) { dialog.alert("Impossibile eliminare", String(e)); return; }
-    this.changed = true;
-    this.ids.splice(this.index, 1);
-    if (!this.ids.length) return this.close();
+    if (!a || this.inTrash || this.trashing) return;
+    this.trashing = true;
+    try { await api.trash([a.id]); } catch (e) { dialog.alert(t("v.deleteFailed"), String(e)); return; } finally { this.trashing = false; }
+    this.mark(a.id, "trash");
+    this.invalidate(a.id);
+    // Nel frattempo si può essere passati ad altro: si toglie per id.
+    const i = this.ids.indexOf(a.id);
+    if (i < 0) return;
+    this.ids.splice(i, 1);
+    if (!this.ids.length) { this.cur = undefined; return void this.close(); }
+    if (i < this.index) this.index--;
     this.index = Math.min(this.index, this.ids.length - 1);
-    this.load();
+    if (this.cur === a) { this.cur = undefined; void this.load(); }
+    else if (this.cur) this.setTitle(this.cur.taken_at, this.cur.filename);
   }
 
   private onKey(e: KeyboardEvent) {
     if (!this.isOpen) return;
-    const t = e.target as HTMLElement;
+    const target = e.target as HTMLElement;
     // Campi di testo e dialoghi gestiscono i propri tasti.
-    if (t.closest?.("input:not([type=range]),textarea,select,[contenteditable],.dlg-back") || document.querySelector(".dlg-back")) return;
+    if (target.closest?.("input:not([type=range]),textarea,select,[contenteditable],.dlg-back") || document.querySelector(".dlg-back")) return;
     e.stopPropagation();
     if (e.metaKey || e.ctrlKey || e.altKey) return;
-    switch (e.key) {
-      case "Escape": if (this.cropping) this.endCrop(); else if (this.zoom > 1) this.resetZoom(); else this.close(); break;
-      case "+": case "=": { const r = this.stage.getBoundingClientRect(); this.zoomAt(this.zoom * 1.5, r.left + r.width / 2, r.top + r.height / 2); break; }
-      case "-": { const r = this.stage.getBoundingClientRect(); this.zoomAt(this.zoom / 1.5, r.left + r.width / 2, r.top + r.height / 2); break; }
-      case "0": this.resetZoom(); break;
-      case "ArrowLeft": if (this.zoom === 1) this.go(-1); break;
-      case "ArrowRight": if (this.zoom === 1) this.go(1); break;
-      case "f": case "F": this.toggleFav(); break;
-      case "i": case "I": this.setMode(this.mode === "info" ? "none" : "info"); break;
-      case "e": case "E": this.setMode(this.mode === "edit" ? "none" : "edit"); break;
-      case "Backspace": case "Delete": this.trash(); break;
+    // Lettere anche con tastiere non latine (keyCode); i simboli dello zoom per carattere.
+    const zoomBy = (k: number) => { const r = this.stage.getBoundingClientRect(); this.zoomAt(this.zoom * k, r.left + r.width / 2, r.top + r.height / 2); };
+    switch (e.key === "+" || e.key === "=" ? "Equal" : e.key === "-" ? "Minus" : keyCode(e)) {
+      case "Escape": if (this.cropping) this.endCrop(); else if (this.zoom > 1) this.resetZoom(); else void this.close(); break;
+      case "Equal": case "NumpadAdd": zoomBy(1.5); break;
+      case "Minus": case "NumpadSubtract": zoomBy(1 / 1.5); break;
+      case "Digit0": case "Numpad0": this.resetZoom(); break;
+      case "ArrowLeft": if (this.zoom === 1) void this.go(-1, e.repeat); break;
+      case "ArrowRight": if (this.zoom === 1) void this.go(1, e.repeat); break;
+      case "KeyF": void this.toggleFav(); break;
+      case "KeyI": this.setMode(this.mode === "info" ? "none" : "info"); break;
+      case "KeyE": this.setMode(this.mode === "edit" ? "none" : "edit"); break;
+      case "Backspace": case "Delete": void this.trash(); break;
       default: return;
     }
     e.preventDefault();
   }
+}
+
+/**
+ * Trascinamento con il puntatore catturato da `el`: `move` a ogni spostamento,
+ * `end` al rilascio (o se il sistema annulla il gesto).
+ */
+function capturePointer(el: HTMLElement, down: PointerEvent, move: (e: PointerEvent) => void, end?: () => void) {
+  el.setPointerCapture(down.pointerId);
+  const up = () => {
+    el.removeEventListener("pointermove", move);
+    el.removeEventListener("pointerup", up);
+    el.removeEventListener("pointercancel", up);
+    end?.();
+  };
+  el.addEventListener("pointermove", move);
+  el.addEventListener("pointerup", up);
+  el.addEventListener("pointercancel", up);
+}
+
+/** Ferma un video e ne libera la connessione (rimuovere l'elemento non basta). */
+function stopVideo(v: HTMLVideoElement) {
+  v.pause();
+  v.removeAttribute("src");
+  v.load();
 }

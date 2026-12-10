@@ -26,6 +26,16 @@ impl Kind {
             Kind::Video => "video",
         }
     }
+
+    /// Dal nome salvato nel catalogo (l'inverso di [`as_str`](Self::as_str));
+    /// qualunque valore sconosciuto è una foto.
+    pub fn parse(s: &str) -> Kind {
+        match s {
+            "raw" => Kind::Raw,
+            "video" => Kind::Video,
+            _ => Kind::Image,
+        }
+    }
 }
 
 pub fn normalized_ext(path: &Path) -> Option<String> {

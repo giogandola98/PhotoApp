@@ -7,7 +7,9 @@
 //! - `media://localhost/face/<id>`   ritaglio quadrato di un volto
 
 use crate::AppState;
+use photocore::tr;
 use std::io::{Read, Seek, SeekFrom};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use tauri::http::{header, Request, Response, StatusCode};
 use tauri::{AppHandle, Manager};
 
@@ -35,29 +37,45 @@ fn status(code: StatusCode, msg: &str) -> Response<Vec<u8>> {
 
 fn ok(body: Vec<u8>, content_type: &str, cache: bool) -> Response<Vec<u8>> {
     let mut b = Response::builder()
-        .header(header::CONTENT_TYPE, content_type)
-        // Necessario perché WebGL (editor) possa leggere i pixel.
-        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*");
+        .header(header::CONTENT_TYPE, content_type);
     if cache {
         b = b.header(header::CACHE_CONTROL, "max-age=31536000, immutable");
     }
     b.body(body).unwrap()
 }
 
+/// Origini dell'app (produzione su macOS/Linux e Windows, sviluppo con Vite):
+/// solo queste possono leggere i pixel delle immagini (WebGL nell'editor).
+/// Pagine di altre origini (un link aperto per errore nel webview) no.
+const APP_ORIGINS: &[&str] = &["tauri://localhost", "http://tauri.localhost", "https://tauri.localhost", "http://localhost:1420"];
+
+/// `Access-Control-Allow-Origin` da rimandare per l'origine della richiesta.
+fn allowed_origin(req: &Request<Vec<u8>>) -> Option<header::HeaderValue> {
+    let o = req.headers().get(header::ORIGIN)?;
+    APP_ORIGINS.iter().any(|a| o.as_bytes() == a.as_bytes()).then(|| o.clone())
+}
+
 pub fn handle(app: &AppHandle, req: &Request<Vec<u8>>) -> Response<Vec<u8>> {
     // Un panic in una richiesta (file strano, decoder) non deve chiudere l'app.
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle_inner(app, req))) {
+    let mut r = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle_inner(app, req))) {
         Ok(Ok(r)) => r,
         Ok(Err(err)) => status(StatusCode::INTERNAL_SERVER_ERROR, &format!("{err:#}")),
-        Err(_) => status(StatusCode::INTERNAL_SERVER_ERROR, "errore interno"),
+        Err(_) => status(StatusCode::INTERNAL_SERVER_ERROR, tr!(InternalError)),
+    };
+    // La risposta cambia con l'origine: la cache del webview non deve
+    // riusare quella senza permesso per una richiesta che lo chiede.
+    r.headers_mut().insert(header::VARY, header::HeaderValue::from_static("Origin"));
+    if let Some(o) = allowed_origin(req) {
+        r.headers_mut().insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, o);
     }
+    r
 }
 
 fn handle_inner(app: &AppHandle, req: &Request<Vec<u8>>) -> anyhow::Result<Response<Vec<u8>>> {
     let path = req.uri().path().trim_start_matches('/');
     let mut parts = path.split('/');
     let (Some(kind), Some(id)) = (parts.next(), parts.next().and_then(|s| s.parse::<i64>().ok())) else {
-        return Ok(status(StatusCode::BAD_REQUEST, "richiesta non valida"));
+        return Ok(status(StatusCode::BAD_REQUEST, tr!(BadRequest)));
     };
     let lib = match app.state::<AppState>().lib() {
         Ok(l) => l,
@@ -83,7 +101,7 @@ fn handle_inner(app: &AppHandle, req: &Request<Vec<u8>>) -> anyhow::Result<Respo
             let m = lib.materialize(&a.hash, &a.ext)?;
             serve_range(&m.path, mime(&a.ext), req)
         }
-        _ => Ok(status(StatusCode::NOT_FOUND, "sconosciuto")),
+        _ => Ok(status(StatusCode::NOT_FOUND, tr!(UnknownResource))),
     }
 }
 
@@ -118,7 +136,19 @@ fn serve_range(path: &std::path::Path, content_type: &str, req: &Request<Vec<u8>
                 .header(header::CONTENT_RANGE, format!("bytes */{len}"))
                 .body(vec![])?)
         }
-        None => (0, len.saturating_sub(1).min(MAX_CHUNK - 1)),
+        // Senza Range si risponde 200 con il file intero (un 206 non
+        // richiesto confonde alcuni lettori). I webview chiedono comunque
+        // i video a pezzi.
+        None => {
+            let mut buf = Vec::with_capacity(len as usize);
+            f.read_to_end(&mut buf)?;
+            return Ok(Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, content_type)
+                .header(header::ACCEPT_RANGES, "bytes")
+                .header(header::CONTENT_LENGTH, buf.len().to_string())
+                .body(buf)?);
+        }
     };
     f.seek(SeekFrom::Start(start))?;
     let mut buf = vec![0u8; (end - start + 1) as usize];
@@ -127,8 +157,73 @@ fn serve_range(path: &std::path::Path, content_type: &str, req: &Request<Vec<u8>
         .status(StatusCode::PARTIAL_CONTENT)
         .header(header::CONTENT_TYPE, content_type)
         .header(header::ACCEPT_RANGES, "bytes")
-        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
         .header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{len}"))
         .header(header::CONTENT_LENGTH, buf.len().to_string())
         .body(buf)?)
+}
+
+/// Lavoro in coda per il protocollo media.
+type Job = Box<dyn FnOnce() + Send>;
+
+struct Lifo {
+    jobs: Mutex<Vec<Job>>,
+    ready: Condvar,
+}
+
+/// Esegue una richiesta media su un gruppo dedicato di thread, servendo per
+/// prime le richieste più recenti (pila, non coda): dopo uno scorrimento o
+/// uno zoom le miniature ora visibili non aspettano quelle già passate,
+/// che il webview nel frattempo non mostra più. Pool dedicato: le
+/// miniature restano reattive anche durante un import o un'analisi.
+pub fn submit(job: impl FnOnce() + Send + 'static) {
+    static POOL: OnceLock<Arc<Lifo>> = OnceLock::new();
+    let pool = POOL.get_or_init(|| {
+        let lifo = Arc::new(Lifo { jobs: Mutex::new(Vec::new()), ready: Condvar::new() });
+        let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(2, 6);
+        for i in 0..n {
+            let l = lifo.clone();
+            let _ = std::thread::Builder::new().name(format!("media-{i}")).spawn(move || loop {
+                let job = {
+                    let mut jobs = l.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        if let Some(j) = jobs.pop() {
+                            break j;
+                        }
+                        jobs = l.ready.wait(jobs).unwrap_or_else(|e| e.into_inner());
+                    }
+                };
+                // Un panic non deve uccidere il thread (handle ha già il suo
+                // catch_unwind, questo è per sicurezza).
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).is_err() {
+                    eprintln!("panic nel protocollo media");
+                }
+            });
+        }
+        lifo
+    });
+    pool.jobs.lock().unwrap_or_else(|e| e.into_inner()).push(Box::new(job));
+    pool.ready.notify_one();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn req(origin: Option<&str>) -> Request<Vec<u8>> {
+        let mut b = Request::builder().uri("http://media.localhost/thumb/1");
+        if let Some(o) = origin {
+            b = b.header(header::ORIGIN, o);
+        }
+        b.body(vec![]).unwrap()
+    }
+
+    #[test]
+    fn only_app_origins_can_read_pixels() {
+        for o in APP_ORIGINS {
+            assert_eq!(allowed_origin(&req(Some(o))).unwrap(), *o);
+        }
+        assert!(allowed_origin(&req(Some("https://example.com"))).is_none());
+        assert!(allowed_origin(&req(Some("null"))).is_none());
+        assert!(allowed_origin(&req(None)).is_none());
+    }
 }

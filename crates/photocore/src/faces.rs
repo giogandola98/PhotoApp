@@ -7,6 +7,7 @@
 //! I modelli non sono inclusi nell'app: si scaricano quando l'utente attiva
 //! la funzione (vedi [`MODELS`]).
 
+use crate::tr;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -39,10 +40,30 @@ pub const RECOGNIZER_FILE: &str = "face_recognition_sface_2021dec.onnx";
 /// Dimensione totale approssimativa dei modelli (per l'interfaccia).
 pub const MODELS_MB: u32 = 39;
 
-/// Vero se i modelli sono presenti e integri nella cartella.
+/// Vero se i modelli sono presenti e integri nella cartella. L'hash (39 MB
+/// da leggere) si calcola una volta: finché dimensione e data di modifica
+/// del file non cambiano, l'esito resta valido.
 pub fn models_ready(dir: &Path) -> bool {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    type Stamp = (u64, Option<std::time::SystemTime>);
+    static CHECKED: Mutex<Option<HashMap<std::path::PathBuf, Stamp>>> = Mutex::new(None);
     MODELS.iter().all(|(name, _, hash)| {
-        std::fs::read(dir.join(name)).is_ok_and(|b| blake3::hash(&b).to_hex().as_str() == *hash)
+        let path = dir.join(name);
+        let Ok(md) = std::fs::metadata(&path) else { return false };
+        let stamp = (md.len(), md.modified().ok());
+        let mut cache = CHECKED.lock().unwrap_or_else(|e| e.into_inner());
+        let cache = cache.get_or_insert_with(HashMap::new);
+        if cache.get(&path) == Some(&stamp) {
+            return true;
+        }
+        let ok = std::fs::read(&path).is_ok_and(|b| blake3::hash(&b).to_hex().as_str() == *hash);
+        if ok {
+            cache.insert(path, stamp);
+        } else {
+            cache.remove(&path);
+        }
+        ok
     })
 }
 
@@ -89,13 +110,13 @@ impl FaceModels {
     pub fn load(dir: &Path) -> Result<Self> {
         let det = tract_onnx::onnx()
             .model_for_path(dir.join(DETECTOR_FILE))
-            .context("modello rilevamento volti")?
+            .context(tr!(FaceDetectionModel))?
             .with_input_fact(0, f32::fact([1, 3, DET_SIZE, DET_SIZE]).into())?
             .into_optimized()?
             .into_runnable()?;
         let rec = tract_onnx::onnx()
             .model_for_path(dir.join(RECOGNIZER_FILE))
-            .context("modello riconoscimento volti")?
+            .context(tr!(FaceRecognitionModel))?
             .with_input_fact(0, f32::fact([1, 3, 112, 112]).into())?
             .into_optimized()?
             .into_runnable()?;
@@ -155,16 +176,93 @@ impl FaceModels {
     }
 }
 
+/// Somiglianza (prodotto scalare di vettori normalizzati). Otto somme
+/// parziali indipendenti: il compilatore le traduce in istruzioni SIMD.
 pub fn similarity(a: &[f32], b: &[f32]) -> f32 {
-    a.iter().zip(b).map(|(x, y)| x * y).sum()
+    let n = a.len().min(b.len());
+    let (a, b) = (&a[..n], &b[..n]);
+    let mut acc = [0f32; 8];
+    let (ca, ra) = a.as_chunks::<8>();
+    let (cb, rb) = b.as_chunks::<8>();
+    for (x, y) in ca.iter().zip(cb) {
+        for k in 0..8 {
+            acc[k] += x[k] * y[k];
+        }
+    }
+    let tail: f32 = ra.iter().zip(rb).map(|(x, y)| x * y).sum();
+    acc.iter().sum::<f32>() + tail
 }
 
+/// Vettore di un volto come salvato nel catalogo: numeri a 16 bit (IEEE 754
+/// "half"), little-endian. Metà dello spazio dei 32 bit; i vettori sono
+/// normalizzati (valori entro ±1), dove l'errore relativo è ~0,05%.
 pub fn embedding_to_bytes(v: &[f32]) -> Vec<u8> {
-    v.iter().flat_map(|x| x.to_le_bytes()).collect()
+    v.iter().flat_map(|x| f32_to_f16(*x).to_le_bytes()).collect()
 }
 
 pub fn embedding_from_bytes(b: &[u8]) -> Vec<f32> {
-    b.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect()
+    b.as_chunks::<2>().0.iter().map(|c| f16_to_f32(u16::from_le_bytes(*c))).collect()
+}
+
+/// f32 → f16, arrotondando al più vicino (pari in caso di parità).
+fn f32_to_f16(x: f32) -> u16 {
+    let b = x.to_bits();
+    let sign = ((b >> 16) & 0x8000) as u16;
+    let exp = ((b >> 23) & 0xff) as i32;
+    let man = b & 0x7f_ffff;
+    if exp == 0xff {
+        // Infinito o NaN.
+        return sign | 0x7c00 | if man != 0 { 0x200 } else { 0 };
+    }
+    let e = exp - 127 + 15;
+    if e >= 0x1f {
+        return sign | 0x7c00;
+    }
+    if e <= 0 {
+        // Subnormale (o zero) in f16.
+        if e < -10 {
+            return sign;
+        }
+        let m = man | 0x80_0000;
+        let shift = (14 - e) as u32;
+        let half = 1u32 << (shift - 1);
+        let rem = m & ((1 << shift) - 1);
+        let mut r = m >> shift;
+        if rem > half || (rem == half && r & 1 == 1) {
+            r += 1;
+        }
+        return sign | r as u16;
+    }
+    let mut r = ((e as u32) << 10) | (man >> 13);
+    let rem = man & 0x1fff;
+    // Un riporto che passa nell'esponente è l'arrotondamento corretto.
+    if rem > 0x1000 || (rem == 0x1000 && r & 1 == 1) {
+        r += 1;
+    }
+    sign | r as u16
+}
+
+/// f16 → f32 (esatto).
+fn f16_to_f32(h: u16) -> f32 {
+    let sign = ((h & 0x8000) as u32) << 16;
+    let exp = ((h >> 10) & 0x1f) as u32;
+    let man = (h & 0x3ff) as u32;
+    let bits = match exp {
+        0 if man == 0 => sign,
+        0 => {
+            // Subnormale: si normalizza.
+            let mut e = 127 - 15 + 1;
+            let mut m = man;
+            while m & 0x400 == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            sign | (e << 23) | ((m & 0x3ff) << 13)
+        }
+        0x1f => sign | 0x7f80_0000 | (man << 13),
+        _ => sign | ((exp + 127 - 15) << 23) | (man << 13),
+    };
+    f32::from_bits(bits)
 }
 
 #[derive(Debug, Clone)]
@@ -289,67 +387,176 @@ fn bilinear(img: &RgbImage, x: f32, y: f32) -> image::Rgb<u8> {
 
 /// Esito di un raggruppamento: volti da aggiungere a persone esistenti e
 /// gruppi di volti che diventano nuove persone.
+#[cfg(test)]
 #[derive(Debug, Default)]
 pub struct Clusters {
     pub assign: Vec<(i64, i64)>,
     pub new_groups: Vec<Vec<i64>>,
 }
 
-/// Raggruppa i volti senza persona: prima prova ad aggiungerli alle persone
-/// esistenti, poi forma nuovi gruppi tra loro. Un gruppo diventa una persona
-/// solo se ha almeno `min_group` volti (gli altri restano in attesa di
-/// altre foto). I volti tolti a mano da una persona non vengono toccati.
-pub fn cluster(faces: &[crate::db::FaceVec], threshold: f32, min_group: usize) -> Clusters {
-    let dim = faces.first().map_or(0, |f| f.3.len());
-    let mut out = Clusters::default();
-    if dim == 0 {
-        return out;
-    }
-    // Centro (somma dei vettori) di ogni persona esistente.
-    let mut persons: Vec<(i64, Vec<f32>)> = Vec::new();
-    let mut index = std::collections::HashMap::new();
-    for (_, p, _, v) in faces {
-        if let Some(p) = p {
-            let i = *index.entry(*p).or_insert_with(|| {
-                persons.push((*p, vec![0.0; dim]));
-                persons.len() - 1
-            });
-            persons[i].1.iter_mut().zip(v).for_each(|(a, b)| *a += b);
-        }
-    }
-    let normalize = |v: &[f32]| {
-        let n = v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-6);
-        v.iter().map(|x| x / n).collect::<Vec<f32>>()
-    };
-    let centers: Vec<(i64, Vec<f32>)> = persons.iter().map(|(p, s)| (*p, normalize(s))).collect();
+fn normalize_into(sum: &[f32], out: &mut [f32]) {
+    let n = sum.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-6);
+    out.iter_mut().zip(sum).for_each(|(o, s)| *o = s / n);
+}
 
-    // Gruppi nuovi: somma dei vettori, centro normalizzato, volti.
-    type Group = (Vec<f32>, Vec<f32>, Vec<i64>);
-    let mut groups: Vec<Group> = Vec::new();
-    for (id, p, manual, v) in faces {
-        if p.is_some() || *manual || v.len() != dim {
-            continue;
+/// Indice del vettore più simile tra quelli contigui in `centers` (`dim`
+/// numeri ciascuno), con la somiglianza.
+fn best_match(centers: &[f32], dim: usize, v: &[f32]) -> Option<(usize, f32)> {
+    centers
+        .chunks_exact(dim)
+        .map(|c| similarity(c, v))
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+}
+
+/// Gruppo pronto a diventare una persona: volti e somma dei loro vettori.
+pub type ReadyGroup = (Vec<i64>, Vec<f32>);
+
+/// Raggruppamento incrementale dei volti. Tiene in memoria i centri delle
+/// persone e i gruppi in attesa: durante l'analisi gli si danno solo i volti
+/// nuovi, senza rileggere tutti i vettori a ogni blocco. Ogni volto senza
+/// persona va alla persona più simile (oltre la soglia), altrimenti al gruppo
+/// in attesa più simile, altrimenti apre un gruppo nuovo. Un gruppo con
+/// almeno `min_group` volti diventa una persona (vedi [`take`](Self::take)).
+pub struct Clusterer {
+    dim: usize,
+    threshold: f32,
+    min_group: usize,
+    /// Persone: id, somme dei vettori e centri normalizzati, contigui.
+    person_ids: Vec<i64>,
+    person_sums: Vec<f32>,
+    person_centers: Vec<f32>,
+    /// Gruppi in attesa: somme e centri contigui, volti di ciascuno.
+    group_sums: Vec<f32>,
+    group_centers: Vec<f32>,
+    group_faces: Vec<Vec<i64>>,
+    /// Assegnazioni a persone esistenti non ancora consegnate.
+    assign: Vec<(i64, i64)>,
+}
+
+impl Clusterer {
+    /// `persons`: (persona, somma dei vettori dei suoi volti).
+    pub fn new(persons: Vec<(i64, Vec<f32>)>, threshold: f32, min_group: usize) -> Self {
+        let mut c = Self {
+            dim: 0,
+            threshold,
+            min_group,
+            person_ids: Vec::new(),
+            person_sums: Vec::new(),
+            person_centers: Vec::new(),
+            group_sums: Vec::new(),
+            group_centers: Vec::new(),
+            group_faces: Vec::new(),
+            assign: Vec::new(),
+        };
+        for (p, sum) in persons {
+            c.add_person(p, &sum);
         }
-        let best = centers.iter().map(|(p, c)| (*p, similarity(c, v))).max_by(|a, b| a.1.total_cmp(&b.1));
-        if let Some((p, s)) = best {
-            if s >= threshold {
-                out.assign.push((*id, p));
+        c
+    }
+
+    /// Aggiunge una persona (es. appena creata da un gruppo) con la somma dei
+    /// vettori dei suoi volti.
+    pub fn add_person(&mut self, id: i64, sum: &[f32]) {
+        if self.dim == 0 {
+            self.dim = sum.len();
+        }
+        if sum.len() != self.dim || self.dim == 0 {
+            return;
+        }
+        self.person_ids.push(id);
+        self.person_sums.extend_from_slice(sum);
+        let start = self.person_centers.len();
+        self.person_centers.resize(start + self.dim, 0.0);
+        normalize_into(sum, &mut self.person_centers[start..]);
+    }
+
+    /// Un volto senza persona.
+    pub fn add(&mut self, face: i64, v: &[f32]) {
+        if self.dim == 0 {
+            self.dim = v.len();
+        }
+        let dim = self.dim;
+        if v.len() != dim || dim == 0 {
+            return;
+        }
+        if let Some((i, s)) = best_match(&self.person_centers, dim, v) {
+            if s >= self.threshold {
+                self.assign.push((face, self.person_ids[i]));
+                // Il centro segue i volti che la persona acquista.
+                let r = i * dim..(i + 1) * dim;
+                self.person_sums[r.clone()].iter_mut().zip(v).for_each(|(a, b)| *a += b);
+                normalize_into(&self.person_sums[r.clone()], &mut self.person_centers[r]);
+                return;
+            }
+        }
+        match best_match(&self.group_centers, dim, v) {
+            Some((i, s)) if s >= self.threshold => {
+                let r = i * dim..(i + 1) * dim;
+                self.group_sums[r.clone()].iter_mut().zip(v).for_each(|(a, b)| *a += b);
+                normalize_into(&self.group_sums[r.clone()], &mut self.group_centers[r]);
+                self.group_faces[i].push(face);
+            }
+            _ => {
+                self.group_sums.extend_from_slice(v);
+                self.group_centers.extend_from_slice(v);
+                self.group_faces.push(vec![face]);
+            }
+        }
+    }
+
+    /// Consegna le assegnazioni accumulate e i gruppi diventati abbastanza
+    /// grandi (tolti dall'attesa), ciascuno con la somma dei suoi vettori:
+    /// una volta create, le persone vanno registrate con
+    /// [`add_person`](Self::add_person).
+    pub fn take(&mut self) -> (Vec<(i64, i64)>, Vec<ReadyGroup>) {
+        let dim = self.dim;
+        let mut ready = Vec::new();
+        let mut i = 0;
+        while i < self.group_faces.len() {
+            if self.group_faces[i].len() < self.min_group {
+                i += 1;
                 continue;
             }
-        }
-        let best = groups.iter().enumerate().map(|(i, g)| (i, similarity(&g.1, v))).max_by(|a, b| a.1.total_cmp(&b.1));
-        match best {
-            Some((i, s)) if s >= threshold => {
-                let g = &mut groups[i];
-                g.0.iter_mut().zip(v).for_each(|(a, b)| *a += b);
-                g.1 = normalize(&g.0);
-                g.2.push(*id);
+            // Rimozione per scambio con l'ultimo, anche nei vettori contigui.
+            let last = self.group_faces.len() - 1;
+            let sum = self.group_sums[i * dim..(i + 1) * dim].to_vec();
+            if i != last {
+                self.group_sums.copy_within(last * dim..(last + 1) * dim, i * dim);
+                self.group_centers.copy_within(last * dim..(last + 1) * dim, i * dim);
             }
-            _ => groups.push((v.clone(), v.clone(), vec![*id])),
+            self.group_sums.truncate(last * dim);
+            self.group_centers.truncate(last * dim);
+            ready.push((self.group_faces.swap_remove(i), sum));
+        }
+        (std::mem::take(&mut self.assign), ready)
+    }
+}
+
+/// Raggruppa in un colpo solo (vedi [`Clusterer`]): `faces` contiene sia i
+/// volti con persona (danno i centri) sia quelli da raggruppare. I volti tolti
+/// a mano da una persona non vengono toccati.
+#[cfg(test)]
+pub fn cluster(faces: &[crate::db::FaceVec], threshold: f32, min_group: usize) -> Clusters {
+    let mut sums: Vec<(i64, Vec<f32>)> = Vec::new();
+    for (_, p, _, v) in faces {
+        if let Some(p) = p {
+            match sums.iter_mut().find(|(q, _)| q == p) {
+                Some((_, s)) => s.iter_mut().zip(v).for_each(|(a, b)| *a += b),
+                None => sums.push((*p, v.clone())),
+            }
         }
     }
-    out.new_groups = groups.into_iter().filter(|g| g.2.len() >= min_group).map(|g| g.2).collect();
-    out
+    let mut c = Clusterer::new(sums, threshold, min_group);
+    for (id, p, manual, v) in faces {
+        if p.is_none() && !manual {
+            c.add(*id, v);
+        }
+    }
+    let (assign, groups) = c.take();
+    let mut new_groups: Vec<Vec<i64>> = groups.into_iter().map(|g| g.0).collect();
+    new_groups.sort();
+    Clusters { assign, new_groups }
 }
 
 /// Ritaglio quadrato attorno a un volto (un po' più largo del riquadro).
@@ -386,6 +593,112 @@ mod tests {
         assert_eq!(c.assign, vec![(2, 10)]);
         assert_eq!(c.new_groups, vec![vec![3, 4, 5]]);
     }
+
+    #[test]
+    fn incremental_clustering_promotes_groups_across_batches() {
+        let v = |a: f32, b: f32, c: f32| {
+            let n = (a * a + b * b + c * c).sqrt();
+            vec![a / n, b / n, c / n]
+        };
+        let mut cl = Clusterer::new(vec![(10, v(1.0, 0.0, 0.0))], 0.5, 3);
+        // Primo blocco: uno va alla persona 10, due aprono un gruppo.
+        cl.add(1, &v(0.95, 0.1, 0.0));
+        cl.add(2, &v(0.0, 1.0, 0.0));
+        cl.add(3, &v(0.1, 0.98, 0.0));
+        let (assign, ready) = cl.take();
+        assert_eq!(assign, vec![(1, 10)]);
+        assert!(ready.is_empty(), "due volti non bastano per una persona");
+        // Secondo blocco: il terzo volto completa il gruppo, che diventa persona.
+        cl.add(4, &v(0.05, 1.0, 0.02));
+        cl.add(5, &v(0.0, 0.0, 1.0));
+        let (assign, ready) = cl.take();
+        assert!(assign.is_empty());
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].0, vec![2, 3, 4]);
+        cl.add_person(20, &ready[0].1);
+        // I volti successivi vanno alla nuova persona; quello isolato resta in attesa.
+        cl.add(6, &v(0.0, 0.97, 0.1));
+        let (assign, ready) = cl.take();
+        assert_eq!(assign, vec![(6, 20)]);
+        assert!(ready.is_empty());
+        // Due volti simili a quello isolato completano un altro gruppo.
+        cl.add(8, &v(0.0, 0.1, 1.0));
+        cl.add(9, &v(0.05, 0.0, 1.0));
+        let (_, ready) = cl.take();
+        assert_eq!(ready.iter().map(|g| g.0.clone()).collect::<Vec<_>>(), vec![vec![5, 8, 9]]);
+        // Vettori di lunghezza diversa vengono ignorati, senza panico.
+        cl.add(7, &[1.0, 0.0]);
+        assert_eq!(cl.take(), (vec![], vec![]));
+    }
+
+    #[test]
+    fn f16_roundtrip_is_close_and_exact_on_halves() {
+        for x in [0.0f32, -0.0, 1.0, -1.0, 0.5, 0.333_333, -0.123_456, 6.1e-5, 3.0e-7, 65504.0, 1e9, -1e-9] {
+            let back = f16_to_f32(f32_to_f16(x));
+            let tol = (x.abs() * 1e-3).max(6e-8);
+            if x.abs() < 65520.0 {
+                assert!((back - x).abs() <= tol, "{x} -> {back}");
+            } else {
+                assert!(back.is_infinite());
+            }
+        }
+        // Tutti i valori f16 finiti tornano identici.
+        for h in 0u16..=0xffff {
+            if (h >> 10) & 0x1f == 0x1f {
+                continue;
+            }
+            assert_eq!(f32_to_f16(f16_to_f32(h)), h, "{h:#06x}");
+        }
+        assert!(f16_to_f32(f32_to_f16(f32::NAN)).is_nan());
+    }
+
+    #[test]
+    fn f16_embeddings_keep_similarities_and_clusters() {
+        // Vettori di 128 numeri normalizzati, come quelli di SFace.
+        let mut seed = 12345u64;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((seed >> 33) as f32 / (1u64 << 31) as f32) - 0.5
+        };
+        let norm = |v: Vec<f32>| {
+            let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            v.into_iter().map(|x| x / n).collect::<Vec<f32>>()
+        };
+        let base: Vec<Vec<f32>> = (0..4).map(|_| norm((0..128).map(|_| rnd()).collect())).collect();
+        let mut faces = Vec::new();
+        for (p, b) in base.iter().enumerate() {
+            for _ in 0..5 {
+                // Stessa persona: il vettore di base più un po' di rumore.
+                faces.push((p, norm(b.iter().map(|x| x + 0.06 * rnd()).collect())));
+            }
+        }
+        let back: Vec<Vec<f32>> = faces.iter().map(|(_, v)| embedding_from_bytes(&embedding_to_bytes(v))).collect();
+        assert_eq!(embedding_to_bytes(&faces[0].1).len(), 256, "2 byte per numero");
+        let mut worst = 0f32;
+        for i in 0..faces.len() {
+            for j in 0..faces.len() {
+                worst = worst.max((similarity(&faces[i].1, &faces[j].1) - similarity(&back[i], &back[j])).abs());
+            }
+        }
+        assert!(worst < 2e-3, "differenza di somiglianza {worst}");
+        // Lo stesso raggruppamento con la soglia reale.
+        let group = |vs: &[Vec<f32>]| {
+            let fv: Vec<crate::db::FaceVec> = vs.iter().enumerate().map(|(i, v)| (i as i64, None, false, v.clone())).collect();
+            cluster(&fv, SAME_PERSON, MIN_GROUP).new_groups
+        };
+        let a = group(&faces.iter().map(|f| f.1.clone()).collect::<Vec<_>>());
+        assert_eq!(a.len(), 4, "quattro persone");
+        assert_eq!(a, group(&back));
+    }
+
+    #[test]
+    fn similarity_matches_naive_dot_product() {
+        let a: Vec<f32> = (0..131).map(|i| (i as f32 * 0.37).sin()).collect();
+        let b: Vec<f32> = (0..131).map(|i| (i as f32 * 0.11).cos()).collect();
+        let naive: f32 = a.iter().zip(&b).map(|(x, y)| x * y).sum();
+        assert!((similarity(&a, &b) - naive).abs() < 1e-4);
+    }
+
 
     /// Richiede i modelli e alcune foto: PHOTOAPP_FACE_MODELS e PHOTOAPP_FACE_SAMPLES.
     #[test]

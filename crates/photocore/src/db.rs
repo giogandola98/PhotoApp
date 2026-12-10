@@ -1,5 +1,7 @@
 //! Catalogo SQLite: metadati, album (solo riferimenti), mappatura sorgenti.
 
+use crate::store::Codec;
+use crate::tr;
 use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
@@ -136,6 +138,35 @@ pub struct GridItem(
     pub u32,         // versione delle regolazioni (per invalidare le miniature)
 );
 
+/// Byte per elemento nella forma binaria della griglia (vedi [`grid_bytes`]).
+pub const GRID_RECORD: usize = 16;
+
+/// Griglia in forma binaria per l'interfaccia: 16 byte per elemento,
+/// little-endian, senza intestazione. 0: f64 data di scatto (secondi);
+/// 8: u32 id; 12: u16 versione delle regolazioni; 14: u8 flag (bit 0-1
+/// tipo: 0 foto, 1 RAW, 2 video; bit 2 preferito; bit 3 Live Photo); 15: 0.
+/// Decine di migliaia di elementi passano così in pochi centinaia di KB,
+/// senza JSON da costruire e da leggere.
+pub fn grid_bytes(items: &[GridItem]) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(items.len() * GRID_RECORD);
+    for g in items {
+        let id = u32::try_from(g.0).map_err(|_| anyhow::anyhow!(tr!(GridIdOutOfRange, id = g.0)))?;
+        let kind: u8 = match crate::meta::Kind::parse(g.4) {
+            crate::meta::Kind::Image => 0,
+            crate::meta::Kind::Raw => 1,
+            crate::meta::Kind::Video => 2,
+        };
+        let flags = kind | (u8::from(g.5) << 2) | (u8::from(g.6) << 3);
+        out.extend_from_slice(&(g.1 as f64).to_le_bytes());
+        out.extend_from_slice(&id.to_le_bytes());
+        // La versione serve solo a invalidare la cache: basta che cambi.
+        out.extend_from_slice(&(g.7 as u16).to_le_bytes());
+        out.push(flags);
+        out.push(0);
+    }
+    Ok(out)
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct MapPoint(pub i64, pub f64, pub f64); // id, lat, lon
 
@@ -262,25 +293,48 @@ pub struct FaceInfo {
 }
 
 /// Volto da raggruppare: (id, persona, scelta manuale, vettore).
+#[cfg(test)]
 pub type FaceVec = (i64, Option<i64>, bool, Vec<f32>);
 
 pub struct Db {
-    pub conn: Connection,
+    conn: Connection,
+    /// Modifiche fatte dall'utente a persone e volti da questa connessione
+    /// (nomi, unioni, correzioni): l'analisi dei volti rifà il raggruppamento
+    /// completo solo se nel frattempo ne è avvenuta qualcuna.
+    person_edits: std::cell::Cell<u64>,
 }
 
-fn kind_static(k: &str) -> &'static str {
-    match k {
-        "video" => "video",
-        "raw" => "raw",
-        _ => "image",
-    }
+/// Riga della griglia (colonne nell'ordine di `GRID_COLS`), senza allocare
+/// una stringa per il tipo a ogni riga.
+fn grid_row(r: &rusqlite::Row) -> rusqlite::Result<GridItem> {
+    let kind = crate::meta::Kind::parse(r.get_ref(4)?.as_str().unwrap_or("image")).as_str();
+    Ok(GridItem(r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, kind, r.get(5)?, r.get(6)?, r.get(7)?))
 }
+
+/// Colonne lette da [`grid_row`].
+const GRID_COLS: &str = "a.id, a.taken_at, COALESCE(a.width,0), COALESCE(a.height,0), a.kind,
+                         a.favorite, a.live_video_id IS NOT NULL, a.adj_ver";
 
 /// Blob liberato da un purge: (hash, byte occupati sul disco).
 pub type FreedBlob = (String, u64);
 
+/// Esito di un'eliminazione definitiva nel catalogo: i file collegati vanno
+/// poi cancellati dal chiamante.
+#[derive(Debug, Default)]
+pub struct Purged {
+    /// Elementi scelti ed eliminati (non le parti collegate).
+    pub ids: Vec<i64>,
+    /// Blob non più usati da nessuno.
+    pub freed: Vec<FreedBlob>,
+    /// Volti eliminati con gli elementi (i loro ritagli in cache).
+    pub faces: Vec<i64>,
+}
+
+/// Chiave in `meta` del contatore delle cache dell'interfaccia.
+const CACHE_GEN: &str = "cache_gen";
+
 /// Versione del formato del catalogo che questa build sa gestire.
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 
 /// Nomi di file tipici degli screenshot (macOS, iOS, Windows, Android, in
 /// varie lingue). Confronto senza maiuscole.
@@ -365,7 +419,58 @@ const MIGRATIONS: &[&str] = &[
     CREATE INDEX faces_person ON faces(person_id);
     ALTER TABLE assets ADD COLUMN faces_ver INTEGER NOT NULL DEFAULT 0;
     "#,
+    // v4: indici per le operazioni lente su librerie grandi.
+    r#"
+    -- Eliminazione definitiva: ricerca delle parti collegate e delle sorgenti
+    -- (senza indice: ~400 ms per elemento, con: frazioni di millisecondo).
+    CREATE INDEX assets_live ON assets(live_video_id) WHERE live_video_id IS NOT NULL;
+    CREATE INDEX assets_edited ON assets(edited_hash) WHERE edited_hash IS NOT NULL;
+    -- Foto da analizzare per i volti: stesso predicato di faces_pending/faces_progress.
+    -- (Per SQLite un indice parziale "copre" una query solo se anche le
+    -- colonne del suo filtro sono tra quelle dell'indice: vale per tutti.)
+    CREATE INDEX assets_faces_todo ON assets(faces_ver, taken_at DESC, kind, trashed_at, is_component, screenshot)
+        WHERE kind != 'video' AND is_component = 0 AND trashed_at IS NULL AND screenshot = 0;
+    -- Persone: elenco, conteggi e volto di copertina senza leggere i vettori.
+    DROP INDEX IF EXISTS faces_person;
+    CREATE INDEX faces_person_cov ON faces(person_id, asset_id, manual, score, w);
+    -- Viste filtrate: RAW, nascosti, cestino.
+    CREATE INDEX assets_raw ON assets(taken_at DESC, id DESC, trashed_at, hidden) WHERE kind = 'raw';
+    CREATE INDEX assets_hidden ON assets(taken_at DESC, id DESC) WHERE hidden = 1;
+    CREATE INDEX assets_trash ON assets(trashed_at DESC) WHERE trashed_at IS NOT NULL;
+    -- Mappa: indice "coprente" con lo stesso filtro della query dei punti.
+    DROP INDEX IF EXISTS assets_geo;
+    CREATE INDEX assets_geo ON assets(lat, lon, trashed_at, hidden, is_component)
+        WHERE lat IS NOT NULL AND trashed_at IS NULL AND hidden = 0 AND is_component = 0;
+    -- Griglia principale: con trashed_at l'indice diventa davvero coprente.
+    DROP INDEX IF EXISTS assets_grid;
+    CREATE INDEX assets_grid ON assets(taken_at DESC, id DESC, width, height, kind,
+        favorite, live_video_id, adj_ver, trashed_at, hidden, is_component) WHERE trashed_at IS NULL AND hidden=0 AND is_component=0;
+    -- Sorgenti ed eliminazioni ricordate: la chiave è già la riga, senza
+    -- rowid i testi (percorsi, UUID) non sono salvati due volte.
+    CREATE TABLE tombstones_new (
+        source    TEXT NOT NULL,
+        source_id TEXT NOT NULL,
+        PRIMARY KEY (source, source_id)
+    ) WITHOUT ROWID;
+    INSERT INTO tombstones_new SELECT source, source_id FROM tombstones;
+    DROP TABLE tombstones;
+    ALTER TABLE tombstones_new RENAME TO tombstones;
+    CREATE TABLE source_map_new (
+        source    TEXT NOT NULL,
+        source_id TEXT NOT NULL,
+        asset_id  INTEGER NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+        PRIMARY KEY (source, source_id)
+    ) WITHOUT ROWID;
+    INSERT INTO source_map_new SELECT source, source_id, asset_id FROM source_map;
+    DROP TABLE source_map;
+    ALTER TABLE source_map_new RENAME TO source_map;
+    CREATE INDEX source_map_asset ON source_map(asset_id);
+    "#,
 ];
+
+/// Indice della migrazione (in [`MIGRATIONS`]) dopo la quale i vettori dei
+/// volti passano da f32 a f16 (v4).
+const MIGRATION_F16: usize = 2;
 
 impl Db {
     pub fn open(path: &Path) -> Result<Self> {
@@ -387,9 +492,7 @@ impl Db {
             |r| r.get(0),
         )?;
         if version > SCHEMA_VERSION {
-            anyhow::bail!(
-                "questa libreria è stata creata con una versione più recente di PhotoApp: aggiorna l'app per aprirla"
-            );
+            anyhow::bail!(tr!(LibraryTooNew));
         }
         // Colonna aggiunta nella 0.1.0 prima che esistessero le migrazioni.
         let has_col = |c: &str| -> bool {
@@ -406,10 +509,13 @@ impl Db {
             if !fresh {
                 backup_to(&conn, &backup_dir(path), &format!("prima-della-v{SCHEMA_VERSION}"))?;
             }
-            let db = Self { conn };
+            let db = Self::wrap(conn);
             db.atomic(|| {
                 for (i, sql) in MIGRATIONS.iter().enumerate().skip((version - 1) as usize) {
                     db.conn.execute_batch(sql)?;
+                    if i == MIGRATION_F16 {
+                        db.faces_to_f16()?;
+                    }
                     db.conn.execute(
                         "UPDATE meta SET value=?1 WHERE key='schema_version'",
                         [(i as i64 + 2).to_string()],
@@ -417,19 +523,93 @@ impl Db {
                 }
                 Ok(())
             })?;
-            return db.finish_open();
+            // La migrazione riscrive molte righe (vettori dei volti più
+            // corti, tabelle ricreate): le pagine restano mezze vuote senza
+            // finire tra quelle libere. Una compattazione le recupera (~20%).
+            if !fresh {
+                db.conn.execute_batch("VACUUM;")?;
+            }
+            return Ok(db);
         }
-        Self { conn }.finish_open()
+        Ok(Self::wrap(conn))
     }
 
-    fn finish_open(self) -> Result<Self> {
-        // Indice "coprente" per la griglia principale: la query non deve
-        // leggere le righe complete (decine di migliaia di accessi casuali).
-        self.conn.execute_batch(
-            "CREATE INDEX IF NOT EXISTS assets_grid ON assets(taken_at DESC, id DESC, width, height, kind,
-               favorite, live_video_id, adj_ver) WHERE trashed_at IS NULL AND hidden=0 AND is_component=0",
-        )?;
-        Ok(self)
+    fn wrap(conn: Connection) -> Self {
+        // I checkpoint del WAL (che rendono durevole il catalogo) svuotano
+        // anche la cache del disco su macOS; dove F_FULLFSYNC non c'è SQLite
+        // ripiega da solo su fsync.
+        #[cfg(target_os = "macos")]
+        if let Err(e) = conn.execute_batch("PRAGMA checkpoint_fullfsync = ON;") {
+            log::warn!("checkpoint_fullfsync: {e}");
+        }
+        Self { conn, person_edits: std::cell::Cell::new(0) }
+    }
+
+    /// v4: vettori dei volti da f32 a f16 (metà spazio; la somiglianza
+    /// cambia di millesimi, molto sotto la soglia del raggruppamento).
+    fn faces_to_f16(&self) -> Result<()> {
+        let rows: Vec<(i64, Vec<u8>)> = {
+            let mut st = self.conn.prepare("SELECT id, embedding FROM faces")?;
+            let v = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+            v
+        };
+        let mut st = self.conn.prepare("UPDATE faces SET embedding=?2 WHERE id=?1")?;
+        for (id, b) in rows {
+            let v: Vec<f32> = b.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
+            st.execute(params![id, crate::faces::embedding_to_bytes(&v)])?;
+        }
+        Ok(())
+    }
+
+    /// Rende durevole tutto ciò che è stato confermato finora (fine di un
+    /// import, prima di cancellare file dopo un'eliminazione definitiva): con
+    /// `synchronous = NORMAL` i commit nel WAL non arrivano subito al disco.
+    /// Checkpoint completo; se un lettore lo blocca, si sincronizza il WAL.
+    pub fn make_durable(&self, db_path: &Path) -> Result<()> {
+        let busy: i64 = self.conn.query_row("PRAGMA wal_checkpoint(FULL)", [], |r| r.get(0))?;
+        if busy != 0 {
+            let wal = db_path.with_file_name(format!(
+                "{}-wal",
+                db_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+            ));
+            if let Ok(f) = std::fs::File::open(&wal) {
+                crate::store::full_sync(&f)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Compatta il catalogo se più di un quinto delle pagine è libero (dopo
+    /// grandi eliminazioni o migrazioni). Da chiamare all'apertura, prima di
+    /// ogni altra attività. Restituisce vero se ha compattato.
+    pub fn vacuum_if_fragmented(&self) -> Result<bool> {
+        let pages: i64 = self.conn.query_row("PRAGMA page_count", [], |r| r.get(0))?;
+        let free: i64 = self.conn.query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
+        if pages < 64 || free * 5 <= pages {
+            return Ok(false);
+        }
+        self.conn.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")?;
+        Ok(true)
+    }
+
+    /// Contatore usato dall'interfaccia per invalidare le immagini in cache
+    /// (aggiunto agli URL `media://`).
+    pub fn cache_gen(&self) -> Result<i64> {
+        Ok(self.meta_get(CACHE_GEN)?.and_then(|v| v.parse().ok()).unwrap_or(0))
+    }
+
+    /// Fa cambiare il contatore delle cache (eliminazioni definitive,
+    /// ripristino di un backup, ricostruzione): almeno `at_least`.
+    pub fn bump_cache_gen(&self, at_least: i64) -> Result<i64> {
+        let v = self.cache_gen()?.max(at_least) + 1;
+        self.meta_set(CACHE_GEN, &v.to_string())?;
+        Ok(v)
+    }
+
+    /// Esegue un comando SQL qualsiasi (solo per i test e la diagnostica).
+    #[doc(hidden)]
+    pub fn execute_raw(&self, sql: &str) -> Result<usize> {
+        Ok(self.conn.execute(sql, [])?)
     }
 
     /// Copia coerente del catalogo nella cartella dei backup (funziona anche
@@ -446,7 +626,7 @@ impl Db {
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         Self::tune(&conn)?;
-        Ok(Self { conn })
+        Ok(Self::wrap(conn))
     }
 
     fn tune(conn: &Connection) -> Result<()> {
@@ -457,19 +637,77 @@ impl Db {
         Ok(())
     }
 
-    pub fn insert_blob(&self, hash: &str, codec: &str, orig: u64, stored: u64) -> Result<()> {
-        self.conn.execute(
-            "INSERT OR IGNORE INTO blobs(hash, codec, orig_size, stored_size) VALUES (?1,?2,?3,?4)",
-            params![hash, codec, orig as i64, stored as i64],
-        )?;
+    /// Registra un blob. `written`: il file è appena stato scritto (anche al
+    /// posto di uno mancante o rovinato): codec e dimensione su disco del
+    /// catalogo vanno aggiornati, altrimenti si tiene la riga esistente.
+    pub fn insert_blob(&self, hash: &str, codec: Codec, orig: u64, stored: u64, written: bool) -> Result<()> {
+        let sql = if written {
+            "INSERT INTO blobs(hash, codec, orig_size, stored_size) VALUES (?1,?2,?3,?4)
+             ON CONFLICT(hash) DO UPDATE SET codec = excluded.codec, stored_size = excluded.stored_size"
+        } else {
+            "INSERT OR IGNORE INTO blobs(hash, codec, orig_size, stored_size) VALUES (?1,?2,?3,?4)"
+        };
+        self.conn.prepare_cached(sql)?.execute(params![hash, codec.as_str(), orig as i64, stored as i64])?;
         Ok(())
     }
 
-    pub fn blob_codec(&self, hash: &str) -> Result<Option<String>> {
-        Ok(self
+    /// Codec con cui il catalogo dice che il blob è salvato.
+    pub fn blob_codec(&self, hash: &str) -> Result<Option<Codec>> {
+        let c: Option<String> = self
             .conn
-            .query_row("SELECT codec FROM blobs WHERE hash=?1", [hash], |r| r.get(0))
-            .optional()?)
+            .prepare_cached("SELECT codec FROM blobs WHERE hash=?1")?
+            .query_row([hash], |r| r.get(0))
+            .optional()?;
+        c.map(|c| Codec::parse(&c)).transpose()
+    }
+
+    /// Hash dell'originale di un elemento.
+    pub fn asset_hash(&self, id: i64) -> Result<Option<String>> {
+        Ok(self.conn.prepare_cached("SELECT hash FROM assets WHERE id=?1")?.query_row([id], |r| r.get(0)).optional()?)
+    }
+
+    /// Toglie dal cestino un elemento che si sta reimportando (altrimenti la
+    /// pulizia automatica lo eliminerebbe). Vero se era nel cestino.
+    pub fn restore_from_trash(&self, id: i64) -> Result<bool> {
+        Ok(self.conn.prepare_cached("UPDATE assets SET trashed_at=NULL WHERE id=?1 AND trashed_at IS NOT NULL")?.execute([id])? > 0)
+    }
+
+    /// Render modificata di Apple Foto: diventa una parte della foto (fuori
+    /// dalla griglia) solo se nessun'altra sorgente l'ha importata come
+    /// elemento a sé (es. lo stesso JPEG importato prima da una cartella).
+    pub fn mark_render_component(&self, id: i64) -> Result<bool> {
+        let standalone: bool = self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM source_map WHERE asset_id=?1
+               AND NOT (source='applephotos' AND source_id LIKE '%#edit'))",
+            [id],
+            |r| r.get(0),
+        )?;
+        if standalone {
+            return Ok(false);
+        }
+        self.conn.execute("UPDATE assets SET is_component=1 WHERE id=?1", [id])?;
+        Ok(true)
+    }
+
+    /// Dimentica un elemento appena importato il cui originale non ha
+    /// superato la verifica e non si è potuto riscrivere: elemento, sorgente
+    /// (così un nuovo import lo riprova), blob e riferimenti, tutto insieme.
+    pub fn forget_failed_import(&self, hash: &str) -> Result<()> {
+        self.atomic(|| {
+            let c = &self.conn;
+            // Gli id non si riusano (come per l'eliminazione definitiva).
+            c.execute_batch(
+                "INSERT INTO meta(key, value)
+                   SELECT 'last_asset_id', MAX(COALESCE((SELECT MAX(id) FROM assets), 0),
+                     COALESCE((SELECT CAST(value AS INTEGER) FROM meta WHERE key='last_asset_id'), 0))
+                   ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
+            )?;
+            c.execute("UPDATE assets SET live_video_id=NULL WHERE live_video_id IN (SELECT id FROM assets WHERE hash=?1)", [hash])?;
+            c.execute("UPDATE assets SET edited_hash=NULL, edited_ext=NULL WHERE edited_hash=?1", [hash])?;
+            c.execute("DELETE FROM assets WHERE hash=?1", [hash])?;
+            c.execute("DELETE FROM blobs WHERE hash=?1", [hash])?;
+            Ok(())
+        })
     }
 
     pub fn asset_id_by_hash(&self, hash: &str) -> Result<Option<i64>> {
@@ -504,16 +742,15 @@ impl Db {
         Ok((self.conn.last_insert_rowid(), true))
     }
 
-    /// Nome del file di un elemento che usa questo blob (originale o modifica).
-    pub fn filename_for_hash(&self, hash: &str) -> Result<Option<String>> {
-        Ok(self
+    /// Nome del file di un elemento che usa questo blob (originale o
+    /// modifica), da mostrare all'utente; l'inizio dell'hash se nessuno lo usa.
+    pub fn name_for_hash(&self, hash: &str) -> Result<String> {
+        let name: Option<String> = self
             .conn
-            .query_row(
-                "SELECT filename FROM assets WHERE hash=?1 OR edited_hash=?1 ORDER BY is_component LIMIT 1",
-                [hash],
-                |r| r.get(0),
-            )
-            .optional()?)
+            .prepare_cached("SELECT filename FROM assets WHERE hash=?1 OR edited_hash=?1 ORDER BY is_component LIMIT 1")?
+            .query_row([hash], |r| r.get(0))
+            .optional()?;
+        Ok(name.unwrap_or_else(|| hash[..12.min(hash.len())].to_string()))
     }
 
     /// Nomi degli album (non cartelle) che contengono l'elemento.
@@ -547,18 +784,11 @@ impl Db {
     /// Elementi scelti per id (es. un gruppo sulla mappa), dal più recente.
     pub fn grid_ids(&self, ids: &[i64]) -> Result<Vec<GridItem>> {
         let json = serde_json::to_string(ids)?;
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT a.id, a.taken_at, COALESCE(a.width,0), COALESCE(a.height,0), a.kind,
-                    a.favorite, a.live_video_id IS NOT NULL, a.adj_ver
-             FROM assets a JOIN json_each(?1) j ON j.value = a.id
-             WHERE a.trashed_at IS NULL ORDER BY a.taken_at DESC, a.id DESC",
-        )?;
-        let rows = stmt
-            .query_map([json], |r| {
-                let kind: String = r.get(4)?;
-                Ok(GridItem(r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, kind_static(&kind), r.get(5)?, r.get(6)?, r.get(7)?))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT {GRID_COLS} FROM assets a JOIN json_each(?1) j ON j.value = a.id
+             WHERE a.trashed_at IS NULL ORDER BY a.taken_at DESC, a.id DESC"
+        ))?;
+        let rows = stmt.query_map([json], grid_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
 
@@ -566,12 +796,6 @@ impl Db {
     pub fn blobs(&self) -> Result<Vec<(String, String)>> {
         let mut stmt = self.conn.prepare("SELECT hash, codec FROM blobs")?;
         let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
-        Ok(rows)
-    }
-
-    pub fn all_asset_ids(&self) -> Result<Vec<i64>> {
-        let mut stmt = self.conn.prepare("SELECT id FROM assets")?;
-        let rows = stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
         Ok(rows)
     }
 
@@ -608,15 +832,12 @@ impl Db {
         Ok(rows)
     }
 
-    /// Elimina definitivamente dal catalogo gli elementi indicati, con le loro
-    /// parti (video Live, versione modificata importata). Restituisce i blob
-    /// rimasti senza riferimenti, con la loro dimensione su disco: i file vanno
-    /// poi cancellati dal chiamante.
-    /// Elimina definitivamente gli elementi indicati **che sono nel cestino**
-    /// (gli altri vengono ignorati). Restituisce gli id eliminati (quelli
-    /// scelti, non le parti collegate) e i
-    /// blob non più usati da nessuno.
-    pub fn purge(&self, ids: &[i64]) -> Result<(Vec<i64>, Vec<FreedBlob>)> {
+    /// Elimina definitivamente dal catalogo gli elementi indicati **che sono
+    /// nel cestino** (gli altri vengono ignorati), con le loro parti (video
+    /// Live, versione modificata importata). Restituisce gli id eliminati, i
+    /// blob rimasti senza riferimenti (con la dimensione su disco) e i volti
+    /// eliminati: i file vanno poi cancellati dal chiamante.
+    pub fn purge(&self, ids: &[i64]) -> Result<Purged> {
         self.atomic(|| {
             let ids_json = serde_json::to_string(ids)?;
             let c = &self.conn;
@@ -647,6 +868,11 @@ impl Db {
                 let v = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
                 v
             };
+            let faces: Vec<i64> = {
+                let mut st = c.prepare("SELECT id FROM faces WHERE asset_id IN (SELECT id FROM purge_ids)")?;
+                let v = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+                v
+            };
             c.execute_batch(
                 "INSERT OR IGNORE INTO tombstones SELECT source, source_id FROM source_map
                    WHERE asset_id IN (SELECT id FROM purge_ids) AND source = 'applephotos';
@@ -674,7 +900,7 @@ impl Db {
                     freed.push((h, sz as u64));
                 }
             }
-            Ok((purged, freed))
+            Ok(Purged { ids: purged, freed, faces })
         })
     }
 
@@ -690,8 +916,7 @@ impl Db {
     }
 
     pub fn grid(&self, filter: Filter) -> Result<Vec<GridItem>> {
-        let base = "SELECT a.id, a.taken_at, COALESCE(a.width,0), COALESCE(a.height,0), a.kind,
-                           a.favorite, a.live_video_id IS NOT NULL, a.adj_ver FROM assets a";
+        let base = format!("SELECT {GRID_COLS} FROM assets a");
         let (sql, arg): (String, Option<i64>) = match filter {
             Filter::All => (format!("{base} WHERE a.trashed_at IS NULL AND a.hidden=0 AND a.is_component=0 ORDER BY a.taken_at DESC, a.id DESC"), None),
             Filter::Favorites => (format!("{base} WHERE a.trashed_at IS NULL AND a.hidden=0 AND a.favorite=1 AND a.is_component=0 ORDER BY a.taken_at DESC, a.id DESC"), None),
@@ -714,13 +939,9 @@ impl Db {
             ),
         };
         let mut stmt = self.conn.prepare_cached(&sql)?;
-        let map = |r: &rusqlite::Row| -> rusqlite::Result<GridItem> {
-            let kind: String = r.get(4)?;
-            Ok(GridItem(r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, kind_static(&kind), r.get(5)?, r.get(6)?, r.get(7)?))
-        };
         let rows = match arg {
-            Some(id) => stmt.query_map([id], map)?.collect::<rusqlite::Result<Vec<_>>>()?,
-            None => stmt.query_map([], map)?.collect::<rusqlite::Result<Vec<_>>>()?,
+            Some(id) => stmt.query_map([id], grid_row)?.collect::<rusqlite::Result<Vec<_>>>()?,
+            None => stmt.query_map([], grid_row)?.collect::<rusqlite::Result<Vec<_>>>()?,
         };
         Ok(rows)
     }
@@ -730,10 +951,9 @@ impl Db {
     /// oppure testo cercato all'inizio delle parole di nome file, titolo,
     /// didascalia, fotocamera/obiettivo e nome degli album.
     pub fn search(&self, query: &str) -> Result<Vec<GridItem>> {
-        let mut sql = String::from(
-            "SELECT a.id, a.taken_at, COALESCE(a.width,0), COALESCE(a.height,0), a.kind,
-                    a.favorite, a.live_video_id IS NOT NULL, a.adj_ver FROM assets a
-             WHERE a.trashed_at IS NULL AND a.hidden=0 AND a.is_component=0",
+        let mut sql = format!(
+            "SELECT {GRID_COLS} FROM assets a
+             WHERE a.trashed_at IS NULL AND a.hidden=0 AND a.is_component=0"
         );
         let mut args: Vec<rusqlite::types::Value> = vec![];
         let mut any = false;
@@ -755,10 +975,13 @@ impl Db {
                 continue;
             }
             let kind = match w {
-                "video" | "filmati" | "filmato" => Some(" AND a.kind = 'video'"),
+                "video" | "filmati" | "filmato" | "videos" | "vidéo" | "vidéos" | "vídeo" | "vídeos" | "відео" | "видео" => {
+                    Some(" AND a.kind = 'video'")
+                }
                 "raw" => Some(" AND a.kind = 'raw'"),
-                "screenshot" | "schermate" | "schermata" => Some(" AND a.screenshot = 1"),
-                "preferiti" | "preferita" | "preferite" | "preferito" => Some(" AND a.favorite = 1"),
+                "screenshot" | "schermate" | "schermata" | "screenshots" | "скриншоти" | "скриншоты" => Some(" AND a.screenshot = 1"),
+                "preferiti" | "preferita" | "preferite" | "preferito" | "favorites" | "favourites" | "favoris" | "favoriten" | "favoritos"
+                | "обрані" | "избранное" | "избранные" => Some(" AND a.favorite = 1"),
                 "live" => Some(" AND a.live_video_id IS NOT NULL"),
                 _ => None,
             };
@@ -784,12 +1007,7 @@ impl Db {
         }
         sql.push_str(" ORDER BY a.taken_at DESC, a.id DESC LIMIT 20000");
         let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt
-            .query_map(rusqlite::params_from_iter(args), |r| {
-                let kind: String = r.get(4)?;
-                Ok(GridItem(r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, kind_static(&kind), r.get(5)?, r.get(6)?, r.get(7)?))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(args), grid_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
 
@@ -996,7 +1214,7 @@ impl Db {
                 params![id, p],
                 |r| r.get(0),
             )?;
-            anyhow::ensure!(ok, "non si può spostare qui");
+            anyhow::ensure!(ok, tr!(CannotMoveHere));
         }
         self.conn.execute("UPDATE albums SET parent_id=?2 WHERE id=?1", params![id, parent])?;
         Ok(())
@@ -1118,13 +1336,24 @@ impl Db {
     // ---- Volti e persone ----
 
     /// Prossimi elementi da analizzare per i volti (foto, non video né screenshot).
+    /// Una versione alla volta (di solito c'è solo la 0): con l'uguaglianza
+    /// l'indice `assets_faces_todo` dà già l'ordine, senza ordinare tutto.
     pub fn faces_pending(&self, version: i64, limit: usize) -> Result<Vec<i64>> {
         let mut st = self.conn.prepare_cached(
-            "SELECT id FROM assets WHERE faces_ver < ?1 AND kind != 'video' AND is_component = 0
+            "SELECT id FROM assets WHERE faces_ver = ?1 AND kind != 'video' AND is_component = 0
                AND trashed_at IS NULL AND screenshot = 0 ORDER BY taken_at DESC LIMIT ?2",
         )?;
-        let v = st.query_map(params![version, limit as i64], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
-        Ok(v)
+        let mut out: Vec<i64> = Vec::with_capacity(limit);
+        for v in 0..version.max(0) {
+            if out.len() >= limit {
+                break;
+            }
+            let rows = st.query_map(params![v, (limit - out.len()) as i64], |r| r.get(0))?;
+            for id in rows {
+                out.push(id?);
+            }
+        }
+        Ok(out)
     }
 
     /// Avanzamento dell'analisi: (analizzate, totale).
@@ -1144,10 +1373,15 @@ impl Db {
     }
 
     /// Salva i volti trovati in una foto (al posto di quelli automatici di
-    /// un'analisi precedente). Restituisce gli id dei nuovi volti.
-    pub fn save_faces(&self, asset: i64, version: i64, faces: &[crate::faces::Face]) -> Result<Vec<i64>> {
+    /// un'analisi precedente). Restituisce gli id dei nuovi volti e di quelli
+    /// eliminati (i cui ritagli in cache vanno cancellati).
+    pub fn save_faces(&self, asset: i64, version: i64, faces: &[crate::faces::Face]) -> Result<(Vec<i64>, Vec<i64>)> {
         self.atomic(|| {
-            self.conn.execute("DELETE FROM faces WHERE asset_id=?1 AND manual=0", [asset])?;
+            let removed: Vec<i64> = {
+                let mut st = self.conn.prepare_cached("DELETE FROM faces WHERE asset_id=?1 AND manual=0 RETURNING id")?;
+                let v = st.query_map([asset], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+                v
+            };
             let mut ids = Vec::with_capacity(faces.len());
             let mut st = self.conn.prepare_cached(
                 "INSERT INTO faces(asset_id, x, y, w, h, score, embedding) VALUES (?1,?2,?3,?4,?5,?6,?7)",
@@ -1158,39 +1392,90 @@ impl Db {
                 ids.push(self.conn.last_insert_rowid());
             }
             self.mark_faces_done(asset, version)?;
-            Ok(ids)
+            Ok((ids, removed))
         })
     }
 
-    /// Tutti i volti con il loro vettore, per il raggruppamento.
-    pub fn face_vectors(&self) -> Result<Vec<FaceVec>> {
-        let mut st = self.conn.prepare("SELECT id, person_id, manual, embedding FROM faces ORDER BY id")?;
+    /// Volti ancora senza persona (e non tolti a mano), con il loro vettore:
+    /// gli unici da raggruppare.
+    pub fn unassigned_faces(&self) -> Result<Vec<(i64, Vec<f32>)>> {
+        let mut st = self.conn.prepare("SELECT id, embedding FROM faces WHERE person_id IS NULL AND manual = 0 ORDER BY id")?;
         let v = st
-            .query_map([], |r| {
-                let b: Vec<u8> = r.get(3)?;
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, crate::faces::embedding_from_bytes(&b)))
-            })?
+            .query_map([], |r| Ok((r.get(0)?, crate::faces::embedding_from_bytes(r.get_ref(1)?.as_blob()?))))?
             .collect::<rusqlite::Result<_>>()?;
         Ok(v)
     }
 
+    /// Somma dei vettori dei volti di ogni persona (il centro, da
+    /// normalizzare): letta in streaming, senza tenere in memoria i vettori.
+    pub fn person_sums(&self) -> Result<Vec<(i64, Vec<f32>)>> {
+        let mut st = self.conn.prepare("SELECT person_id, embedding FROM faces WHERE person_id IS NOT NULL ORDER BY person_id")?;
+        let mut rows = st.query([])?;
+        let mut out: Vec<(i64, Vec<f32>)> = Vec::new();
+        while let Some(r) = rows.next()? {
+            let p: i64 = r.get(0)?;
+            let v = crate::faces::embedding_from_bytes(r.get_ref(1)?.as_blob()?);
+            match out.last_mut() {
+                Some((lp, sum)) if *lp == p && sum.len() == v.len() => sum.iter_mut().zip(&v).for_each(|(a, b)| *a += b),
+                Some((lp, _)) if *lp == p => {}
+                _ => out.push((p, v)),
+            }
+        }
+        Ok(out)
+    }
+
     /// Applica un raggruppamento: `assign` = (volto, persona); `new_groups` =
-    /// gruppi di volti che diventano nuove persone senza nome.
-    pub fn apply_clusters(&self, assign: &[(i64, i64)], new_groups: &[Vec<i64>], now: i64) -> Result<()> {
+    /// gruppi di volti che diventano nuove persone senza nome. Restituisce
+    /// gli id delle nuove persone, nell'ordine dei gruppi. Le assegnazioni a
+    /// una persona che nel frattempo non esiste più (unita a un'altra) e ai
+    /// volti già sistemati dall'utente vengono ignorate.
+    pub fn apply_clusters(&self, assign: &[(i64, i64)], new_groups: &[Vec<i64>], now: i64) -> Result<Vec<i64>> {
         self.atomic(|| {
-            let mut st = self.conn.prepare_cached("UPDATE faces SET person_id=?2 WHERE id=?1 AND manual=0")?;
+            let mut st = self.conn.prepare_cached(
+                "UPDATE faces SET person_id=?2 WHERE id=?1 AND manual=0 AND person_id IS NULL
+                   AND EXISTS (SELECT 1 FROM persons WHERE id=?2)",
+            )?;
             for (f, p) in assign {
                 st.execute(params![f, p])?;
             }
+            let mut created = Vec::with_capacity(new_groups.len());
             for g in new_groups {
                 self.conn.execute("INSERT INTO persons(created_at) VALUES (?1)", [now])?;
                 let p = self.conn.last_insert_rowid();
                 for f in g {
                     st.execute(params![f, p])?;
                 }
+                created.push(p);
             }
-            self.drop_empty_persons()
+            self.drop_empty_persons()?;
+            Ok(created)
         })
+    }
+
+    /// "Non è questa persona" per più foto insieme: i volti di `person` in
+    /// quelle foto restano senza persona e il raggruppamento non li riassegna.
+    /// Restituisce quanti volti sono stati staccati.
+    pub fn remove_from_person(&self, person: i64, assets: &[i64]) -> Result<usize> {
+        self.person_edited();
+        let json = serde_json::to_string(assets)?;
+        self.atomic(|| {
+            let n = self.conn.execute(
+                "UPDATE faces SET person_id = NULL, manual = 1
+                 WHERE person_id = ?1 AND asset_id IN (SELECT value FROM json_each(?2))",
+                params![person, json],
+            )?;
+            self.drop_empty_persons()?;
+            Ok(n)
+        })
+    }
+
+    fn person_edited(&self) {
+        self.person_edits.set(self.person_edits.get() + 1);
+    }
+
+    /// Numero di modifiche dell'utente a persone e volti (vedi `person_edits`).
+    pub fn person_edits(&self) -> u64 {
+        self.person_edits.get()
     }
 
     /// Elimina le persone senza nome rimaste senza volti.
@@ -1226,6 +1511,7 @@ impl Db {
     /// Dà un nome a una persona. Se un'altra persona ha già quel nome, le due
     /// vengono unite: restituisce l'id di quella che resta.
     pub fn name_person(&self, id: i64, name: Option<&str>) -> Result<i64> {
+        self.person_edited();
         let name = name.map(str::trim).filter(|n| !n.is_empty());
         if let Some(n) = name {
             let other: Option<i64> = self
@@ -1243,6 +1529,7 @@ impl Db {
 
     /// Sposta tutti i volti di `from` in `into` ed elimina `from`.
     pub fn merge_persons(&self, from: i64, into: i64) -> Result<()> {
+        self.person_edited();
         if from == into {
             return Ok(());
         }
@@ -1262,6 +1549,7 @@ impl Db {
     /// Assegna un volto a una persona. `None` = "non è questa persona": il
     /// volto resta senza persona e il raggruppamento automatico non lo riassegna.
     pub fn set_face_person(&self, face: i64, person: Option<i64>) -> Result<()> {
+        self.person_edited();
         self.atomic(|| {
             self.conn.execute("UPDATE faces SET person_id=?2, manual=1 WHERE id=?1", params![face, person])?;
             self.drop_empty_persons()
@@ -1271,7 +1559,7 @@ impl Db {
     /// Persona con quel nome (creata se non esiste).
     pub fn person_by_name(&self, name: &str, now: i64) -> Result<i64> {
         let name = name.trim();
-        anyhow::ensure!(!name.is_empty(), "nome vuoto");
+        anyhow::ensure!(!name.is_empty(), tr!(EmptyName));
         if let Some(id) = self
             .conn
             .query_row("SELECT id FROM persons WHERE name = ?1 COLLATE NOCASE", [name], |r| r.get(0))
@@ -1307,6 +1595,34 @@ impl Db {
             .optional()?)
     }
 
+    /// Vero se il catalogo non ha ancora nessun elemento.
+    pub fn is_empty(&self) -> Result<bool> {
+        Ok(!self.conn.prepare_cached("SELECT 1 FROM assets LIMIT 1")?.exists([])?)
+    }
+
+    /// Tutto ciò che un export della libreria comprende: elementi non nel
+    /// cestino (anche nascosti), senza le parti collegate (escono con la foto).
+    pub fn library_ids(&self) -> Result<Vec<i64>> {
+        let mut st = self.conn.prepare("SELECT id FROM assets WHERE trashed_at IS NULL AND is_component = 0 ORDER BY taken_at, id")?;
+        let v = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(v)
+    }
+
+    /// Elementi che hanno miniature e anteprime (tutti tranne le parti collegate).
+    pub fn display_ids(&self) -> Result<Vec<i64>> {
+        let mut st = self.conn.prepare("SELECT id FROM assets WHERE is_component = 0 ORDER BY taken_at DESC, id DESC")?;
+        let v = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(v)
+    }
+
+    /// Aggiorna le statistiche usate dal pianificatore di SQLite (dopo import,
+    /// analisi dei volti, alla chiusura): costa poco e tiene buoni gli indici.
+    pub fn optimize(&self) {
+        if let Err(e) = self.conn.execute_batch("PRAGMA optimize;") {
+            log::warn!("PRAGMA optimize: {e}");
+        }
+    }
+
     pub fn meta_get(&self, key: &str) -> Result<Option<String>> {
         Ok(self.conn.query_row("SELECT value FROM meta WHERE key=?1", [key], |r| r.get(0)).optional()?)
     }
@@ -1320,15 +1636,16 @@ impl Db {
     }
 
     pub fn stats(&self) -> Result<Stats> {
+        // Ogni conteggio legge solo un indice "coprente" (griglia, RAW, mappa),
+        // mai le righe complete: istantaneo anche con centinaia di migliaia di foto.
         Ok(self.conn.query_row(
-            "SELECT
-               (SELECT COUNT(*) FROM assets WHERE is_component=0 AND trashed_at IS NULL AND hidden=0),
-               (SELECT COUNT(*) FROM assets WHERE kind='image' AND is_component=0 AND trashed_at IS NULL AND hidden=0),
-               (SELECT COUNT(*) FROM assets WHERE kind='video' AND is_component=0 AND trashed_at IS NULL AND hidden=0),
+            "SELECT g.n, g.photos, g.videos,
                (SELECT COUNT(*) FROM assets WHERE kind='raw' AND trashed_at IS NULL AND hidden=0),
-               (SELECT COALESCE(SUM(orig_size),0) FROM blobs),
-               (SELECT COALESCE(SUM(stored_size),0) FROM blobs),
-               (SELECT COUNT(*) FROM assets WHERE lat IS NOT NULL AND trashed_at IS NULL AND hidden=0 AND is_component=0)",
+               b.orig, b.stored,
+               (SELECT COUNT(*) FROM assets WHERE lat IS NOT NULL AND trashed_at IS NULL AND hidden=0 AND is_component=0)
+             FROM (SELECT COUNT(*) AS n, COALESCE(SUM(kind='image'),0) AS photos, COALESCE(SUM(kind='video'),0) AS videos
+                   FROM assets WHERE trashed_at IS NULL AND hidden=0 AND is_component=0) g,
+                  (SELECT COALESCE(SUM(orig_size),0) AS orig, COALESCE(SUM(stored_size),0) AS stored FROM blobs) b",
             [],
             |r| {
                 Ok(Stats {
@@ -1345,15 +1662,53 @@ impl Db {
     }
 }
 
-/// Mese da un nome in italiano o inglese (anche abbreviato: "ago", "aug").
+/// Mese da un nome in una delle lingue dell'interfaccia, qualunque sia quella
+/// attiva ("agosto", "August", "août"/"aout", "серпень"/"серпня", "августа"…).
+/// Le abbreviazioni di 3 lettere ("ago", "aug") valgono solo per italiano e
+/// inglese: in altre lingue coinciderebbero con parole comuni (portoghese "out").
 fn month_number(w: &str) -> Option<u32> {
     const IT: [&str; 12] = ["gennaio", "febbraio", "marzo", "aprile", "maggio", "giugno", "luglio", "agosto", "settembre", "ottobre", "novembre", "dicembre"];
     const EN: [&str; 12] = ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"];
+    // Senza accenti (si confronta con la parola privata degli accenti).
+    const OTHER: [[&str; 12]; 8] = [
+        ["janvier", "fevrier", "mars", "avril", "mai", "juin", "juillet", "aout", "septembre", "octobre", "novembre", "decembre"],
+        ["januar", "februar", "marz", "april", "mai", "juni", "juli", "august", "september", "oktober", "november", "dezember"],
+        ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre"],
+        ["janeiro", "fevereiro", "marco", "abril", "maio", "junho", "julho", "agosto", "setembro", "outubro", "novembro", "dezembro"],
+        // Ucraino e russo: nominativo e genitivo («12 серпня», «12 августа»).
+        ["січень", "лютий", "березень", "квітень", "травень", "червень", "липень", "серпень", "вересень", "жовтень", "листопад", "грудень"],
+        ["січня", "лютого", "березня", "квітня", "травня", "червня", "липня", "серпня", "вересня", "жовтня", "листопада", "грудня"],
+        ["январь", "февраль", "март", "апрель", "май", "июнь", "июль", "август", "сентябрь", "октябрь", "ноябрь", "декабрь"],
+        ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября", "декабря"],
+    ];
     // Nome intero oppure abbreviazione di 3 lettere ("ago", "dic").
-    let find = |names: &[&str; 12]| {
-        names.iter().position(|n| *n == w || (w.len() == 3 && n.starts_with(w)))
+    let find = |names: &[&str; 12]| names.iter().position(|n| *n == w || (w.len() == 3 && n.starts_with(w)));
+    if let Some(i) = find(&IT).or_else(|| find(&EN)) {
+        return Some(i as u32 + 1);
+    }
+    let plain = strip_accents(w);
+    let plain = match plain.as_str() {
+        "maerz" => "marz",
+        "setiembre" => "septiembre",
+        "janner" => "januar",
+        p => p,
     };
-    find(&IT).or_else(|| find(&EN)).map(|i| i as u32 + 1)
+    OTHER.iter().find_map(|names| names.iter().position(|n| *n == plain)).map(|i| i as u32 + 1)
+}
+
+/// Lettere latine accentate ridotte alla base ("août" → "aout", "märz" → "marz").
+fn strip_accents(w: &str) -> String {
+    w.chars()
+        .map(|c| match c {
+            'à' | 'á' | 'â' | 'ã' | 'ä' => 'a',
+            'è' | 'é' | 'ê' | 'ë' => 'e',
+            'ì' | 'í' | 'î' | 'ï' => 'i',
+            'ò' | 'ó' | 'ô' | 'õ' | 'ö' => 'o',
+            'ù' | 'ú' | 'û' | 'ü' => 'u',
+            'ç' => 'c',
+            c => c,
+        })
+        .collect()
 }
 
 /// Cartella dei backup del catalogo, accanto a `library.db`.
@@ -1361,8 +1716,46 @@ pub fn backup_dir(db_path: &Path) -> std::path::PathBuf {
     db_path.parent().unwrap_or(Path::new(".")).join("backups")
 }
 
-/// Quanti backup automatici tenere (i più vecchi vengono eliminati).
-pub const BACKUPS_KEPT: usize = 7;
+/// Backup automatici tenuti per ogni tipo (i più vecchi vengono eliminati).
+/// Quelli manuali non si eliminano mai da soli.
+pub const BACKUPS_KEPT_PER_LABEL: usize = 2;
+
+/// Tipo di un backup automatico dal nome del file
+/// (`library-AAAAMMGG-HHMMSS-<etichetta>.db`), `None` per quelli da non
+/// toccare (manuali o sconosciuti). I backup prima delle migrazioni
+/// (`prima-della-vN`) sono un tipo solo, qualunque sia la versione.
+fn backup_family(name: &str) -> Option<&'static str> {
+    let label = name.strip_prefix("library-")?.strip_suffix(".db")?.get(16..)?;
+    match label {
+        "prima-dell-import" => Some("prima-dell-import"),
+        "prima-del-ripristino" => Some("prima-del-ripristino"),
+        "danneggiato" => Some("danneggiato"),
+        "giornaliero" => Some("giornaliero"),
+        l if l.starts_with("prima-della-v") => Some("prima-della-v"),
+        _ => None,
+    }
+}
+
+/// Elimina i backup automatici oltre i più recenti per ogni tipo.
+pub fn prune_backups(dir: &Path) {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().to_str().map(str::to_string))
+        .collect();
+    // Il nome comincia con data e ora: in ordine inverso, i più recenti prima.
+    names.sort_by(|a, b| b.cmp(a));
+    let mut seen: std::collections::HashMap<&'static str, usize> = std::collections::HashMap::new();
+    for n in &names {
+        let Some(f) = backup_family(n) else { continue };
+        let k = seen.entry(f).or_default();
+        *k += 1;
+        if *k > BACKUPS_KEPT_PER_LABEL {
+            let _ = std::fs::remove_file(dir.join(n));
+        }
+    }
+}
 
 fn backup_to(conn: &Connection, dir: &Path, label: &str) -> Result<std::path::PathBuf> {
     std::fs::create_dir_all(dir)?;
@@ -1371,17 +1764,9 @@ fn backup_to(conn: &Connection, dir: &Path, label: &str) -> Result<std::path::Pa
     let tmp = dir.join(format!(".library-{stamp}-{label}.tmp"));
     let _ = std::fs::remove_file(&tmp);
     conn.execute("VACUUM INTO ?1", [tmp.to_string_lossy()])?;
+    crate::store::full_sync(&std::fs::File::open(&tmp)?)?;
     std::fs::rename(&tmp, &dest)?;
-    // Rotazione: solo quelli automatici ("giornaliero"); gli altri restano.
-    let mut daily: Vec<_> = std::fs::read_dir(dir)?
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with("-giornaliero.db")))
-        .collect();
-    daily.sort();
-    while daily.len() > BACKUPS_KEPT {
-        let _ = std::fs::remove_file(daily.remove(0));
-    }
+    prune_backups(dir);
     Ok(dest)
 }
 
@@ -1389,12 +1774,18 @@ fn backup_to(conn: &Connection, dir: &Path, label: &str) -> Result<std::path::Pa
 mod tests {
     use super::*;
 
+    impl Db {
+        fn insert_blob_test(&self, hash: &str, codec: &str, orig: u64, stored: u64) -> Result<()> {
+            self.insert_blob(hash, Codec::parse(codec)?, orig, stored, false)
+        }
+    }
+
     #[test]
     fn purge_remembers_apple_items_and_keeps_shared_blobs() {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open(&dir.path().join("t.db")).unwrap();
-        db.insert_blob("orig", "raw", 10, 10).unwrap();
-        db.insert_blob("render", "raw", 5, 5).unwrap();
+        db.insert_blob_test("orig", "raw", 10, 10).unwrap();
+        db.insert_blob_test("render", "raw", 5, 5).unwrap();
         let mk = |h: &str| NewAsset { hash: h.into(), kind: "image".into(), filename: "a.jpg".into(), ext: "jpg".into(), taken_at: 5, ..Default::default() };
         let (id, _) = db.insert_asset(&mk("orig"), 0).unwrap();
         let (rid, _) = db.insert_asset(&mk("render"), 0).unwrap();
@@ -1405,14 +1796,14 @@ mod tests {
         db.add_to_album(al, &[id]).unwrap();
 
         // Fuori dal cestino non si elimina nulla.
-        let (n, freed) = db.purge(&[id]).unwrap();
-        assert_eq!((n.len(), freed.len()), (0, 0));
+        let p = db.purge(&[id]).unwrap();
+        assert_eq!((p.ids.len(), p.freed.len()), (0, 0));
         assert!(db.asset(id).unwrap().is_some());
         db.trash(&[id], Some(1)).unwrap();
 
-        let (n, freed) = db.purge(&[id]).unwrap();
-        assert_eq!(n, [id]);
-        let mut hs: Vec<_> = freed.iter().map(|(h, _)| h.as_str()).collect();
+        let p = db.purge(&[id]).unwrap();
+        assert_eq!(p.ids, [id]);
+        let mut hs: Vec<_> = p.freed.iter().map(|(h, _)| h.as_str()).collect();
         hs.sort();
         assert_eq!(hs, ["orig", "render"], "originale e modifica liberati");
         assert!(db.asset(rid).unwrap().is_none(), "la render modificata se ne va con la foto");
@@ -1425,7 +1816,7 @@ mod tests {
     fn albums_reference_without_duplication() {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open(&dir.path().join("t.db")).unwrap();
-        db.insert_blob("h1", "raw", 10, 10).unwrap();
+        db.insert_blob_test("h1", "raw", 10, 10).unwrap();
         let a = NewAsset { hash: "h1".into(), kind: "image".into(), filename: "a.jpg".into(), ext: "jpg".into(), taken_at: 5, ..Default::default() };
         let (id, new) = db.insert_asset(&a, 0).unwrap();
         assert!(new);
@@ -1442,6 +1833,252 @@ mod tests {
         db.delete_album(al1).unwrap();
         assert_eq!(db.grid(Filter::All).unwrap().len(), 1);
         assert_eq!(db.stats().unwrap().orig_bytes, 10);
+    }
+
+    /// Catalogo come lo lascia la v0.1.3 (schema v3): `n` elementi importati
+    /// da cartella, ognuno con un volto (vettori f32), qualche eliminazione
+    /// ricordata e l'indice della griglia nella forma di allora.
+    fn v3_catalog(path: &Path, n: i64) {
+        let c = Connection::open(path).unwrap();
+        c.execute_batch(SCHEMA).unwrap();
+        c.execute_batch("ALTER TABLE assets ADD COLUMN adj_ver INTEGER NOT NULL DEFAULT 0;").unwrap();
+        c.execute_batch(MIGRATIONS[0]).unwrap();
+        c.execute_batch(MIGRATIONS[1]).unwrap();
+        c.execute_batch(
+            "INSERT INTO meta VALUES ('schema_version','3');
+             CREATE INDEX assets_grid ON assets(taken_at DESC, id DESC, width, height, kind,
+               favorite, live_video_id, adj_ver) WHERE trashed_at IS NULL AND hidden=0 AND is_component=0;
+             INSERT INTO persons(id, name, created_at) VALUES (1, 'Anna', 0);",
+        )
+        .unwrap();
+        let tx = c.unchecked_transaction().unwrap();
+        for i in 1..=n {
+            let h = format!("{i:064x}");
+            tx.execute("INSERT INTO blobs VALUES (?1,'raw',1000,1000)", [&h]).unwrap();
+            tx.execute(
+                "INSERT INTO assets(id,hash,kind,filename,ext,taken_at,imported_at) VALUES (?1,?2,'image',?3,'jpg',?1,0)",
+                params![i, h, format!("IMG_{i:05}.JPG")],
+            )
+            .unwrap();
+            let src = format!("/Users/qualcuno/Pictures/Vacanze 2023/Scheda SD/DCIM/100CANON/IMG_{i:05}.JPG|4123456|1692000000123456789");
+            tx.execute("INSERT INTO source_map VALUES ('folder', ?1, ?2)", params![src, i]).unwrap();
+            let v: Vec<f32> = (0..128).map(|k| (((i * 31 + k) % 97) as f32 - 48.0) / 600.0).collect();
+            let b: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+            tx.execute(
+                "INSERT INTO faces(asset_id,x,y,w,h,score,embedding,person_id) VALUES (?1,0.1,0.1,0.2,0.2,0.9,?2,?3)",
+                params![i, b, if i % 2 == 0 { Some(1) } else { None }],
+            )
+            .unwrap();
+            if i % 10 == 0 {
+                tx.execute("INSERT INTO tombstones VALUES ('applephotos', ?1)", [format!("{:08X}-1111-2222-3333-{i:012X}", i)]).unwrap();
+            }
+        }
+        tx.commit().unwrap();
+        c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+    }
+
+    #[test]
+    fn migration_from_v3_keeps_data_and_halves_face_vectors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("library.db");
+        v3_catalog(&path, 50);
+        let before: Vec<f32> = {
+            let c = Connection::open(&path).unwrap();
+            let b: Vec<u8> = c.query_row("SELECT embedding FROM faces WHERE asset_id=7", [], |r| r.get(0)).unwrap();
+            b.as_chunks::<4>().0.iter().map(|x| f32::from_le_bytes(*x)).collect()
+        };
+        let db = Db::open(&path).unwrap();
+        let v: String = db.conn.query_row("SELECT value FROM meta WHERE key='schema_version'", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, "4");
+        // Backup della v3 prima della migrazione.
+        let backups: Vec<String> = std::fs::read_dir(backup_dir(&path)).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        assert!(backups.iter().any(|b| b.ends_with("-prima-della-v4.db")), "{backups:?}");
+        // Vettori dei volti: metà dei byte, stessi valori (entro l'errore di f16).
+        let len: i64 = db.conn.query_row("SELECT MAX(length(embedding)) FROM faces", [], |r| r.get(0)).unwrap();
+        assert_eq!(len, 256);
+        let after = db.unassigned_faces().unwrap().into_iter().find(|(id, _)| *id == 7).unwrap().1;
+        assert_eq!(after.len(), 128);
+        assert!(before.iter().zip(&after).all(|(a, b)| (a - b).abs() < 1e-3));
+        assert_eq!(db.person_sums().unwrap().len(), 1);
+        // Sorgenti ed eliminazioni ricordate intatte, tombstones senza rowid.
+        assert_eq!(db.source_asset("folder", "/Users/qualcuno/Pictures/Vacanze 2023/Scheda SD/DCIM/100CANON/IMG_00042.JPG|4123456|1692000000123456789").unwrap(), Some(42));
+        assert!(db.is_tombstoned("applephotos", &format!("{:08X}-1111-2222-3333-{:012X}", 20, 20)).unwrap());
+        let sql: String = db.conn.query_row("SELECT sql FROM sqlite_master WHERE name='tombstones'", [], |r| r.get(0)).unwrap();
+        assert!(sql.contains("WITHOUT ROWID"));
+        let sql: String = db.conn.query_row("SELECT sql FROM sqlite_master WHERE name='source_map'", [], |r| r.get(0)).unwrap();
+        assert!(sql.contains("WITHOUT ROWID") && sql.contains("ON DELETE CASCADE"));
+        // L'indice della griglia è stato rifatto nella forma coprente.
+        let grid: String = db.conn.query_row("SELECT sql FROM sqlite_master WHERE name='assets_grid'", [], |r| r.get(0)).unwrap();
+        assert!(grid.contains("trashed_at, hidden, is_component"), "{grid}");
+        assert_eq!(db.grid(Filter::All).unwrap().len(), 50);
+        // Riaprendo non si rifà nulla.
+        drop(db);
+        Db::open(&path).unwrap();
+    }
+
+    /// Misura (cargo test -- --ignored --nocapture catalog_size): dimensione
+    /// di un catalogo v3 sintetico prima e dopo la migrazione e la compattazione,
+    /// e la tabella delle sorgenti con e senza rowid.
+    #[test]
+    #[ignore]
+    fn catalog_size_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("library.db");
+        let n = 20_000;
+        v3_catalog(&path, n);
+        let size = |p: &Path| std::fs::metadata(p).unwrap().len() as f64 / 1e6;
+        let v3 = size(&path);
+        let db = Db::open(&path).unwrap();
+        db.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+        let migrated = size(&path);
+        let free: i64 = db.conn.query_row("PRAGMA freelist_count", [], |r| r.get(0)).unwrap();
+        let pages: i64 = db.conn.query_row("PRAGMA page_count", [], |r| r.get(0)).unwrap();
+        let auto = db.vacuum_if_fragmented().unwrap();
+        let vacuumed = size(&path);
+        eprintln!("catalogo sintetico ({n} elementi, {n} sorgenti, {n} volti): v3 {v3:.2} MB, migrato {migrated:.2} MB ({free}/{pages} pagine libere, compattazione automatica: {auto}), compattato {vacuumed:.2} MB");
+        // Sorgenti: con rowid (com'è) e senza, con l'indice per elemento.
+        for without in [false, true] {
+            let p = dir.path().join(format!("sm-{without}.db"));
+            let c = Connection::open(&p).unwrap();
+            c.execute_batch(&format!(
+                "CREATE TABLE source_map (source TEXT NOT NULL, source_id TEXT NOT NULL, asset_id INTEGER NOT NULL,
+                   PRIMARY KEY (source, source_id)){};
+                 CREATE INDEX source_map_asset ON source_map(asset_id);
+                 ATTACH '{}' AS m; INSERT INTO source_map SELECT * FROM m.source_map; DETACH m; VACUUM;",
+                if without { " WITHOUT ROWID" } else { "" },
+                path.display()
+            ))
+            .unwrap();
+            drop(c);
+            eprintln!("source_map {}: {:.2} MB", if without { "WITHOUT ROWID" } else { "con rowid" }, size(&p));
+        }
+    }
+
+    #[test]
+    fn fragmented_catalog_is_compacted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("library.db");
+        let db = Db::open(&path).unwrap();
+        assert!(!db.vacuum_if_fragmented().unwrap(), "catalogo piccolo: niente da fare");
+        db.conn.execute_batch("CREATE TABLE ingombro(x BLOB); WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 2000) INSERT INTO ingombro SELECT randomblob(2000) FROM n; PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+        assert!(!db.vacuum_if_fragmented().unwrap(), "nessuna pagina libera");
+        db.conn.execute_batch("DELETE FROM ingombro; PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+        let before = std::fs::metadata(&path).unwrap().len();
+        assert!(db.vacuum_if_fragmented().unwrap());
+        assert!(std::fs::metadata(&path).unwrap().len() < before / 4);
+    }
+
+    #[test]
+    fn backups_keep_two_per_label_and_never_manual_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let names = [
+            "library-20240101-000000-prima-dell-import.db",
+            "library-20240102-000000-prima-dell-import.db",
+            "library-20240103-000000-prima-dell-import.db",
+            "library-20240101-000000-prima-della-v2.db",
+            "library-20240201-000000-prima-della-v3.db",
+            "library-20240301-000000-prima-della-v4.db",
+            "library-20240101-000000-giornaliero.db",
+            "library-20240102-000000-giornaliero.db",
+            "library-20240103-000000-giornaliero.db",
+            "library-20240101-000000-manuale.db",
+            "library-20240102-000000-manuale.db",
+            "library-20240103-000000-manuale.db",
+            "library-20240104-000000-manuale.db",
+            "altro-file.db",
+        ];
+        for n in names {
+            std::fs::write(dir.path().join(n), b"x").unwrap();
+        }
+        prune_backups(dir.path());
+        let mut left: Vec<String> = std::fs::read_dir(dir.path()).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        assert_eq!(
+            left,
+            [
+                "altro-file.db",
+                "library-20240101-000000-manuale.db",
+                "library-20240102-000000-giornaliero.db",
+                "library-20240102-000000-manuale.db",
+                "library-20240102-000000-prima-dell-import.db",
+                "library-20240103-000000-giornaliero.db",
+                "library-20240103-000000-manuale.db",
+                "library-20240103-000000-prima-dell-import.db",
+                "library-20240104-000000-manuale.db",
+                "library-20240201-000000-prima-della-v3.db",
+                "library-20240301-000000-prima-della-v4.db",
+            ]
+        );
+    }
+
+    #[test]
+    fn cache_gen_only_grows() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("t.db")).unwrap();
+        assert_eq!(db.cache_gen().unwrap(), 0);
+        assert_eq!(db.bump_cache_gen(0).unwrap(), 1);
+        assert_eq!(db.bump_cache_gen(10).unwrap(), 11, "mai sotto quello di prima di un ripristino");
+        assert_eq!(db.bump_cache_gen(3).unwrap(), 12);
+    }
+
+    #[test]
+    fn written_blob_updates_codec_and_failed_import_is_forgotten() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("t.db")).unwrap();
+        db.insert_blob("h", Codec::Raw, 10, 10, false).unwrap();
+        db.insert_blob("h", Codec::Zstd, 10, 4, false).unwrap();
+        assert_eq!(db.blob_codec("h").unwrap(), Some(Codec::Raw), "già noto e non riscritto: resta com'è");
+        db.insert_blob("h", Codec::Zstd, 10, 4, true).unwrap();
+        assert_eq!(db.blob_codec("h").unwrap(), Some(Codec::Zstd), "riscritto: vale il nuovo codec");
+
+        let mk = |h: &str| NewAsset { hash: h.into(), kind: "image".into(), filename: "a.jpg".into(), ext: "jpg".into(), taken_at: 5, ..Default::default() };
+        db.insert_blob("v", Codec::Raw, 1, 1, true).unwrap();
+        let (a, _) = db.insert_asset(&mk("h"), 0).unwrap();
+        let (v, _) = db.insert_asset(&mk("v"), 0).unwrap();
+        db.link_live(a, v).unwrap();
+        db.map_source("folder", "/x/a.jpg", a).unwrap();
+        db.forget_failed_import("v").unwrap();
+        assert!(db.asset(v).unwrap().is_none() && db.blob_codec("v").unwrap().is_none());
+        assert_eq!(db.asset(a).unwrap().unwrap().live_video_id, None);
+        db.forget_failed_import("h").unwrap();
+        assert!(db.source_asset("folder", "/x/a.jpg").unwrap().is_none(), "un nuovo import lo riprova");
+        db.insert_blob("n", Codec::Raw, 1, 1, true).unwrap();
+        assert!(db.insert_asset(&mk("n"), 0).unwrap().0 > v, "id non riusati");
+    }
+
+    #[test]
+    fn trash_restore_and_render_components() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("t.db")).unwrap();
+        let mk = |h: &str| NewAsset { hash: h.into(), kind: "image".into(), filename: "a.jpg".into(), ext: "jpg".into(), taken_at: 5, ..Default::default() };
+        for h in ["a", "b", "c"] {
+            db.insert_blob(h, Codec::Raw, 1, 1, true).unwrap();
+        }
+        let (a, _) = db.insert_asset(&mk("a"), 0).unwrap();
+        db.trash(&[a], Some(1)).unwrap();
+        assert!(db.restore_from_trash(a).unwrap());
+        assert!(!db.restore_from_trash(a).unwrap(), "non era più nel cestino");
+        assert!(db.trashed_ids(None).unwrap().is_empty());
+        // Render importata solo come modifica: diventa parte della foto.
+        let (b, _) = db.insert_asset(&mk("b"), 0).unwrap();
+        db.map_source("applephotos", "U1#edit", b).unwrap();
+        assert!(db.mark_render_component(b).unwrap());
+        // Stesso file già importato da una cartella: resta un elemento a sé.
+        let (c, _) = db.insert_asset(&mk("c"), 0).unwrap();
+        db.map_source("folder", "/foto/c.jpg", c).unwrap();
+        db.map_source("applephotos", "U2#edit", c).unwrap();
+        assert!(!db.mark_render_component(c).unwrap());
+        assert_eq!(db.grid(Filter::All).unwrap().iter().map(|g| g.0).collect::<Vec<_>>(), [c, a]);
+    }
+
+    #[test]
+    fn person_edits_are_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("t.db")).unwrap();
+        let p = db.person_by_name("Anna", 0).unwrap();
+        let before = db.person_edits();
+        db.name_person(p, Some("Anna B")).unwrap();
+        assert_eq!(db.person_edits(), before + 1);
     }
 
     fn v1_catalog(path: &Path) {
@@ -1487,7 +2124,12 @@ mod tests {
         assert_eq!(ids("tramonto 2023"), [1]);
         assert_eq!(ids("tramonto 2022"), Vec::<i64>::new());
         assert_eq!(ids("agosto"), [1]);
+        for m in ["August", "aug", "août", "aout", "Agosto", "серпень", "серпня", "август", "августа"] {
+            assert_eq!(ids(m), [1], "mese «{m}»");
+        }
+        assert_eq!(ids("août 2022"), Vec::<i64>::new());
         assert_eq!(ids("screenshot"), [2]);
+        assert_eq!(ids("Screenshots"), [2]);
         assert_eq!(ids("\"*) OR"), Vec::<i64>::new(), "la sintassi FTS dell'utente non rompe la query");
         // Riaprire non rifà la migrazione né altri backup.
         drop(db);
@@ -1499,7 +2141,7 @@ mod tests {
     fn search_follows_edits_and_new_items() {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open(&dir.path().join("t.db")).unwrap();
-        db.insert_blob("h1", "raw", 1, 1).unwrap();
+        db.insert_blob_test("h1", "raw", 1, 1).unwrap();
         let a = NewAsset { hash: "h1".into(), kind: "image".into(), filename: "DSC_1.JPG".into(), ext: "jpg".into(), taken_at: 5, ..Default::default() };
         let (id, _) = db.insert_asset(&a, 0).unwrap();
         assert_eq!(db.search("dsc").unwrap().len(), 1);
@@ -1538,11 +2180,11 @@ mod tests {
         assert_eq!(list.iter().find(|a| a.id == al).unwrap().parent_id, None);
         assert_eq!(list.iter().find(|a| a.id == sub).unwrap().parent_id, None);
 
-        db.insert_blob("o", "raw", 1, 1).unwrap();
-        db.insert_blob("e", "raw", 1, 1).unwrap();
+        db.insert_blob_test("o", "raw", 1, 1).unwrap();
+        db.insert_blob_test("e", "raw", 1, 1).unwrap();
         let mk = |h: &str, t: i64| NewAsset { hash: h.into(), kind: "image".into(), filename: "a.jpg".into(), ext: "jpg".into(), taken_at: t, ..Default::default() };
         let (a, _) = db.insert_asset(&mk("o", 10), 0).unwrap();
-        db.insert_blob("o2", "raw", 1, 1).unwrap();
+        db.insert_blob_test("o2", "raw", 1, 1).unwrap();
         let (b, _) = db.insert_asset(&mk("o2", 20), 0).unwrap();
         db.add_to_album(al, &[a, b]).unwrap();
         let cover = |db: &Db| db.albums().unwrap().into_iter().find(|x| x.id == al).unwrap().cover;
@@ -1583,8 +2225,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open(&dir.path().join("t.db")).unwrap();
         let mk = |h: &str| NewAsset { hash: h.into(), kind: "image".into(), filename: "a.jpg".into(), ext: "jpg".into(), taken_at: 5, ..Default::default() };
-        db.insert_blob("h1", "raw", 1, 1).unwrap();
-        db.insert_blob("h2", "raw", 1, 1).unwrap();
+        db.insert_blob_test("h1", "raw", 1, 1).unwrap();
+        db.insert_blob_test("h2", "raw", 1, 1).unwrap();
         let (a, _) = db.insert_asset(&mk("h1"), 0).unwrap();
         db.trash(&[a], Some(1)).unwrap();
         db.purge(&[a]).unwrap();
@@ -1596,7 +2238,7 @@ mod tests {
     fn hidden_items_stay_out_of_favorites_albums_and_counts() {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open(&dir.path().join("t.db")).unwrap();
-        db.insert_blob("h1", "raw", 10, 10).unwrap();
+        db.insert_blob_test("h1", "raw", 10, 10).unwrap();
         let a = NewAsset { hash: "h1".into(), kind: "image".into(), filename: "a.jpg".into(), ext: "jpg".into(), taken_at: 5, favorite: true, ..Default::default() };
         let (id, _) = db.insert_asset(&a, 0).unwrap();
         let al = db.create_album("Mare", None, false, 0, None).unwrap();
@@ -1608,5 +2250,109 @@ mod tests {
         assert_eq!((album.count, album.cover), (0, None));
         assert_eq!(db.stats().unwrap().assets, 0);
         assert_eq!(db.grid(Filter::Hidden).unwrap().len(), 1);
+    }
+
+    /// Piano di esecuzione di una query (le righe "detail" di EXPLAIN QUERY PLAN).
+    fn plan(db: &Db, sql: &str) -> String {
+        let mut st = db.conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let v: Vec<String> = st.query_map([], |r| r.get::<_, String>(3)).unwrap().map(|x| x.unwrap()).collect();
+        v.join(" | ")
+    }
+
+    #[test]
+    fn migration_v4_indexes_are_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("library.db");
+        v1_catalog(&path);
+        let db = Db::open(&path).unwrap();
+        let has = |name: &str| db.conn.prepare("SELECT 1 FROM sqlite_master WHERE type='index' AND name=?1").unwrap().exists([name]).unwrap();
+        for i in ["assets_live", "assets_edited", "source_map_asset", "assets_faces_todo", "faces_person_cov", "assets_raw", "assets_hidden", "assets_trash", "assets_geo"] {
+            assert!(has(i), "manca l'indice {i}");
+        }
+        assert!(!has("faces_person"), "sostituito da quello coprente");
+        let cases = [
+            ("SELECT id FROM assets WHERE live_video_id IN (1,2)", "assets_live"),
+            ("SELECT id FROM assets WHERE edited_hash = 'x'", "assets_edited"),
+            ("SELECT source, source_id FROM source_map WHERE asset_id IN (1,2)", "source_map_asset"),
+            ("SELECT id FROM assets WHERE faces_ver = 0 AND kind != 'video' AND is_component = 0
+               AND trashed_at IS NULL AND screenshot = 0 ORDER BY taken_at DESC LIMIT 64", "INDEX assets_faces_todo (faces_ver=?)"),
+            ("SELECT COALESCE(SUM(faces_ver >= 1), 0), COUNT(*) FROM assets
+               WHERE kind != 'video' AND is_component = 0 AND trashed_at IS NULL AND screenshot = 0", "COVERING INDEX assets_faces_todo"),
+            ("SELECT f.asset_id FROM faces f WHERE f.person_id = 3", "COVERING INDEX faces_person_cov"),
+            ("SELECT id FROM assets a WHERE a.trashed_at IS NULL AND a.hidden=0 AND a.kind='raw' ORDER BY a.taken_at DESC, a.id DESC", "assets_raw"),
+            ("SELECT id FROM assets a WHERE a.trashed_at IS NULL AND a.hidden=1 ORDER BY a.taken_at DESC, a.id DESC", "assets_hidden"),
+            ("SELECT id FROM assets a WHERE a.trashed_at IS NOT NULL ORDER BY a.trashed_at DESC", "assets_trash"),
+            ("SELECT id, lat, lon FROM assets WHERE lat IS NOT NULL AND trashed_at IS NULL AND hidden=0 AND is_component=0", "COVERING INDEX assets_geo"),
+            ("SELECT COUNT(*) FROM assets WHERE kind='raw' AND trashed_at IS NULL AND hidden=0", "COVERING INDEX assets_raw"),
+            ("SELECT COUNT(*), SUM(kind='image') FROM assets WHERE trashed_at IS NULL AND hidden=0 AND is_component=0", "COVERING INDEX assets_grid"),
+            ("SELECT a.id, a.taken_at, COALESCE(a.width,0), COALESCE(a.height,0), a.kind, a.favorite, a.live_video_id IS NOT NULL, a.adj_ver
+               FROM assets a WHERE a.trashed_at IS NULL AND a.hidden=0 AND a.is_component=0 ORDER BY a.taken_at DESC, a.id DESC", "COVERING INDEX assets_grid"),
+        ];
+        let mut wrong = vec![];
+        for (sql, want) in cases {
+            let p = plan(&db, sql);
+            if !p.contains(want) || p.contains("TEMP B-TREE") {
+                wrong.push(format!("{sql}\n  piano: {p}\n  atteso: {want}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        let s = db.stats().unwrap();
+        assert_eq!((s.assets, s.photos, s.videos, s.raws, s.orig_bytes), (2, 2, 0, 0, 2));
+    }
+
+    #[test]
+    fn grid_binary_layout() {
+        let items = vec![
+            GridItem(7, 1_700_000_000, 10, 20, "raw", true, false, 3),
+            GridItem(8, -5, 0, 0, "video", false, true, 70_000),
+            GridItem(9, 0, 0, 0, "image", false, false, 0),
+        ];
+        let b = grid_bytes(&items).unwrap();
+        assert_eq!(b.len(), 3 * GRID_RECORD);
+        let rec = &b[..16];
+        assert_eq!(f64::from_le_bytes(rec[0..8].try_into().unwrap()), 1_700_000_000.0);
+        assert_eq!(u32::from_le_bytes(rec[8..12].try_into().unwrap()), 7);
+        assert_eq!(u16::from_le_bytes(rec[12..14].try_into().unwrap()), 3);
+        assert_eq!(rec[14], 1 | 4, "RAW + preferito");
+        assert_eq!(rec[15], 0);
+        let rec = &b[16..32];
+        assert_eq!(f64::from_le_bytes(rec[0..8].try_into().unwrap()), -5.0);
+        assert_eq!(u16::from_le_bytes(rec[12..14].try_into().unwrap()), (70_000u32 & 0xffff) as u16);
+        assert_eq!(rec[14], 2 | 8, "video + Live");
+        assert_eq!(b[32 + 14], 0);
+        assert!(grid_bytes(&[GridItem(1 << 33, 0, 0, 0, "image", false, false, 0)]).is_err(), "id oltre u32");
+    }
+
+    #[test]
+    fn remove_from_person_detaches_many_photos() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("t.db")).unwrap();
+        let mut ids = vec![];
+        for h in ["a", "b", "c"] {
+            db.insert_blob_test(h, "raw", 1, 1).unwrap();
+            let a = NewAsset { hash: h.into(), kind: "image".into(), filename: "x.jpg".into(), ext: "jpg".into(), taken_at: 5, ..Default::default() };
+            ids.push(db.insert_asset(&a, 0).unwrap().0);
+        }
+        let face = |v: f32| crate::faces::Face { rect: [0.1, 0.1, 0.2, 0.2], score: 0.9, embedding: vec![v, 1.0 - v] };
+        let mut faces = vec![];
+        for &id in &ids {
+            faces.extend(db.save_faces(id, 1, &[face(1.0)]).unwrap().0);
+        }
+        let created = db.apply_clusters(&[], &[faces.clone()], 0).unwrap();
+        let p = created[0];
+        assert_eq!(db.grid(Filter::Person(p)).unwrap().len(), 3);
+        assert_eq!(db.remove_from_person(p, &ids[..2]).unwrap(), 2);
+        assert_eq!(db.grid(Filter::Person(p)).unwrap().iter().map(|g| g.0).collect::<Vec<_>>(), [ids[2]]);
+        // Staccati a mano: non tornano col raggruppamento, né sono "in attesa".
+        assert!(db.unassigned_faces().unwrap().is_empty());
+        assert_eq!(db.remove_from_person(p, &ids[2..]).unwrap(), 1);
+        assert!(db.persons(1).unwrap().is_empty(), "persona senza nome e senza volti eliminata");
+        // Rianalisi: i volti automatici vecchi vengono restituiti (per i ritagli).
+        let (_, removed) = db.save_faces(ids[0], 2, &[face(0.5)]).unwrap();
+        assert!(removed.is_empty(), "i volti scelti a mano restano");
+        db.conn.execute("UPDATE faces SET manual = 0", []).unwrap();
+        let (new, removed) = db.save_faces(ids[0], 2, &[face(0.5)]).unwrap();
+        assert_eq!(removed.len(), 2);
+        assert_eq!(new.len(), 1);
     }
 }

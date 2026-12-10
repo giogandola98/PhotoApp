@@ -1,9 +1,10 @@
 //! CLI di servizio: `photoctl <libreria> import <cartella> | apple [libreria.photoslibrary] | export <cartella> | stats | verify`
-use photocore::{applephotos, import, Library};
+use photocore::{applephotos, export, import, Library};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
 fn main() -> anyhow::Result<()> {
+    photocore::logging::init();
     let args: Vec<String> = std::env::args().collect();
     let usage = || -> ! {
         eprintln!("uso: photoctl <libreria.photoapp> import <cartella> | apple [path] | export <cartella> | stats | verify");
@@ -17,7 +18,7 @@ fn main() -> anyhow::Result<()> {
     let cancel = AtomicBool::new(false);
     let t = std::time::Instant::now();
     let mut show = |p: &import::Progress| {
-        eprint!("\r{:<28} {}/{}  nuovi {}  duplicati {}  errori {}   ", p.phase, p.done, p.total, p.imported, p.duplicates, p.failed);
+        eprint!("\r{:<28} {}/{}  nuovi {}  duplicati {}  dal cestino {}  errori {}   ", p.phase, p.done, p.total, p.imported, p.duplicates, p.restored, p.failed);
     };
     match args[2].as_str() {
         "import" => {
@@ -33,14 +34,17 @@ fn main() -> anyhow::Result<()> {
             for e in &r.progress.errors { eprintln!("  ! {e}"); }
         }
         "export" => {
-            let ids = lib.reader().all_asset_ids()?;
-            let n = lib.export(&ids, &arg3())?;
-            println!("esportati {n}");
+            // Tutta la libreria, originali identici (cartelle anno/mese, XMP).
+            let p = export::export_library(&lib, &arg3(), &cancel, &mut |p| eprint!("\resportati {}/{}   ", p.done, p.total))?;
+            eprintln!();
+            println!("esportati {}  errori {}", p.done - p.errors.len(), p.errors.len());
+            for e in &p.errors { eprintln!("  ! {e}"); }
         }
         "verify" => {
-            let bad = lib.verify_all()?;
+            let bad = lib.verify_originals(&cancel, &|_, _| {})?;
             println!("blob corrotti: {}", bad.len());
-            for b in bad { println!("  {b}"); }
+            let db = lib.reader();
+            for b in bad { println!("  {b}  {}", db.name_for_hash(&b)?); }
         }
         "stats" => {}
         _ => usage(),

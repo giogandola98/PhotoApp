@@ -1,0 +1,3 @@
+/* Il nome resta "PhotoApp" in ogni lingua. */
+CFBundleDisplayName = "PhotoApp";
+CFBundleName = "PhotoApp";

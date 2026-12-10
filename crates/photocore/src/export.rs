@@ -2,14 +2,17 @@
 //! le modifiche), sottocartelle per data o album, file XMP con i metadati che
 //! vivono solo nel catalogo, data del file uguale alla data di scatto.
 
+use crate::tr;
 use crate::db::AssetDetail;
 use crate::edits::{self, Adjustments};
 use crate::library::Library;
 use anyhow::Result;
 use image::DynamicImage;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
@@ -75,37 +78,86 @@ pub struct ExportProgress {
     pub cancelled: bool,
 }
 
-/// Esporta gli elementi uno alla volta: un errore non ferma gli altri.
+/// Funzione di avanzamento dell'export (chiamata da più thread, una alla volta).
+pub type OnExportProgress<'a> = &'a mut (dyn FnMut(&ExportProgress) + Send);
+
+/// Esporta gli elementi in parallelo: un errore non ferma gli altri. I nomi
+/// dei file si scelgono uno alla volta (prenotandoli), poi si scrive in
+/// parallelo; nessun file esistente viene mai sovrascritto.
 pub fn export(
     lib: &Library,
     ids: &[i64],
     dest: &Path,
     opts: &ExportOptions,
     cancel: &AtomicBool,
-    on_progress: &mut dyn FnMut(&ExportProgress),
+    on_progress: OnExportProgress,
 ) -> Result<ExportProgress> {
+    use rayon::prelude::*;
     std::fs::create_dir_all(dest)?;
-    let mut p = ExportProgress { total: ids.len(), ..Default::default() };
+    let p = ExportProgress { total: ids.len(), ..Default::default() };
     on_progress(&p);
-    for &id in ids {
-        if cancel.load(Ordering::Relaxed) {
-            p.cancelled = true;
-            break;
-        }
-        let res = lib.asset(id).and_then(|a| {
-            p.current = a.filename.clone();
-            export_one(lib, &a, dest, opts)
-        });
-        if let Err(err) = res {
-            if p.errors.len() < 500 {
-                let name = lib.asset(id).map(|a| a.filename).unwrap_or_else(|_| format!("#{id}"));
-                p.errors.push(format!("{name}: {err:#}"));
+    let state = Mutex::new((p, on_progress));
+    let reserved = Mutex::new(HashSet::new());
+    // Pochi thread: gli originali sono lavoro su disco, le conversioni
+    // tengono in memoria una foto intera ciascuna.
+    let threads = std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(1, 4));
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).thread_name(|i| format!("export-{i}")).build()?;
+    pool.install(|| {
+        ids.par_iter().for_each(|&id| {
+            if cancel.load(Ordering::Relaxed) {
+                return;
             }
-        }
-        p.done += 1;
-        on_progress(&p);
-    }
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let a = lib.asset(id)?;
+                export_one(lib, &a, dest, opts, &reserved).map(|()| a.filename)
+            }))
+            .unwrap_or_else(|_| Err(anyhow::anyhow!(tr!(InternalError))));
+            let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
+            let (p, report) = &mut *g;
+            match res {
+                Ok(name) => p.current = name,
+                Err(err) => {
+                    if p.errors.len() < 500 {
+                        let name = lib.asset(id).map(|a| a.filename).unwrap_or_else(|_| format!("#{id}"));
+                        p.errors.push(format!("{name}: {err:#}"));
+                    }
+                }
+            }
+            p.done += 1;
+            report(p);
+        })
+    });
+    let (mut p, _) = state.into_inner().unwrap_or_else(|e| e.into_inner());
+    p.cancelled = cancel.load(Ordering::Relaxed) && p.done < p.total;
     Ok(p)
+}
+
+/// Opzioni dell'export di tutta la libreria: originali identici bit per
+/// bit, cartelle anno/mese, XMP con i metadati del catalogo, data dei file,
+/// video delle Live Photo.
+pub fn library_options() -> ExportOptions {
+    ExportOptions {
+        format: Format::Original,
+        apply_edits: false,
+        folders: Folders::Date,
+        xmp: true,
+        set_mtime: true,
+        live_video: true,
+        ..Default::default()
+    }
+}
+
+/// Esporta tutta la libreria (tranne il cestino; nascosti compresi). I nomi
+/// già presenti non vengono sovrascritti ("nome (1).jpg"); un errore su un
+/// elemento non ferma gli altri.
+pub fn export_library(
+    lib: &Library,
+    dest: &Path,
+    cancel: &AtomicBool,
+    on_progress: OnExportProgress,
+) -> Result<ExportProgress> {
+    let ids = lib.reader().library_ids()?;
+    export(lib, &ids, dest, &library_options(), cancel, on_progress)
 }
 
 /// Nome sicuro per un file o una cartella (niente separatori o "..").
@@ -127,24 +179,29 @@ fn folder_for(lib: &Library, a: &AssetDetail, dest: &Path, f: Folders) -> Result
         }
         Folders::Album => {
             let albums = lib.reader().albums_of(a.id)?;
-            dest.join(albums.first().map(|n| safe(n)).unwrap_or_else(|| "Senza album".into()))
+            dest.join(albums.first().map(|n| safe(n)).unwrap_or_else(|| tr!(NoAlbumFolder).into()))
         }
     })
 }
 
-/// Primo nome libero `stem`, `stem (1)`, … per tutte le estensioni indicate.
-fn free_base(dir: &Path, stem: &str, exts: &[&str]) -> String {
+/// Primo nome libero `stem`, `stem (1)`, … per tutte le estensioni indicate
+/// (e il sidecar XMP), né su disco né prenotato da un altro export in corso
+/// in parallelo. I nomi scelti restano prenotati.
+fn free_base(dir: &Path, stem: &str, exts: &[&str], reserved: &Mutex<HashSet<PathBuf>>) -> String {
+    let mut taken = reserved.lock().unwrap_or_else(|e| e.into_inner());
     let mut i = 0;
     loop {
         let b = if i == 0 { stem.to_string() } else { format!("{stem} ({i})") };
-        if exts.iter().all(|e| !dir.join(format!("{b}.{e}")).exists()) && !dir.join(format!("{b}.xmp")).exists() {
+        let paths: Vec<PathBuf> = exts.iter().chain(&["xmp"]).map(|e| dir.join(format!("{b}.{e}"))).collect();
+        if paths.iter().all(|p| !taken.contains(p) && !p.exists()) {
+            taken.extend(paths);
             return b;
         }
         i += 1;
     }
 }
 
-fn export_one(lib: &Library, a: &AssetDetail, dest: &Path, o: &ExportOptions) -> Result<()> {
+fn export_one(lib: &Library, a: &AssetDetail, dest: &Path, o: &ExportOptions, reserved: &Mutex<HashSet<PathBuf>>) -> Result<()> {
     let dir = folder_for(lib, a, dest, o.folders)?;
     std::fs::create_dir_all(&dir)?;
     let name = Path::new(&a.filename).file_name().and_then(|s| s.to_str()).unwrap_or("foto");
@@ -168,7 +225,7 @@ fn export_one(lib: &Library, a: &AssetDetail, dest: &Path, o: &ExportOptions) ->
     if let Some(e) = &live_ext {
         exts.push(e);
     }
-    let base = free_base(&dir, &stem, &exts);
+    let base = free_base(&dir, &stem, &exts, reserved);
     let target = dir.join(format!("{base}.{out_ext}"));
 
     if convert {
@@ -194,7 +251,8 @@ fn export_one(lib: &Library, a: &AssetDetail, dest: &Path, o: &ExportOptions) ->
     if o.xmp {
         let albums = lib.reader().albums_of(a.id)?;
         let x = dir.join(format!("{base}.xmp"));
-        std::fs::write(&x, xmp(a, &albums))?;
+        // Mai sopra un file esistente.
+        std::io::Write::write_all(&mut std::fs::OpenOptions::new().write(true).create_new(true).open(&x)?, xmp(a, &albums).as_bytes())?;
         written.push(x);
     }
     if o.set_mtime {
@@ -239,9 +297,19 @@ fn shot_time(a: &AssetDetail) -> std::time::SystemTime {
     std::time::UNIX_EPOCH + std::time::Duration::from_secs(utc.max(0) as u64)
 }
 
+/// Testo per l'XML: caratteri speciali come entità, caratteri di controllo
+/// (non ammessi in XML 1.0, rendono il file illeggibile) tolti; restano a
+/// capo e tabulazioni.
 fn esc(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+    s.chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+        .collect::<String>()
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
 }
+
 
 /// Coordinata GPS in formato XMP: "45,27.852N".
 fn xmp_coord(v: f64, pos: char, neg: char) -> String {
@@ -297,4 +365,29 @@ pub fn xmp(a: &AssetDetail, albums: &[String]) -> String {
 <?xpacket end=\"w\"?>\n",
         props.join("\n")
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xmp_text_has_no_control_characters() {
+        assert_eq!(esc("a\u{0}b\u{7}c\u{1b}d\ne\tf<&>\""), "abcd\ne\tf&lt;&amp;&gt;&quot;");
+    }
+
+    #[test]
+    fn reserved_names_are_not_reused() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = Mutex::new(HashSet::new());
+        std::fs::write(dir.path().join("a.jpg"), b"x").unwrap();
+        assert_eq!(free_base(dir.path(), "a", &["jpg"], &r), "a (1)");
+        // Prenotato ma non ancora scritto: non si riusa.
+        assert_eq!(free_base(dir.path(), "a", &["jpg"], &r), "a (2)");
+        // Con un'altra estensione il nome di base è libero; poi è prenotato
+        // (anche tramite il suo sidecar XMP).
+        assert_eq!(free_base(dir.path(), "a", &["mov"], &r), "a");
+        assert_eq!(free_base(dir.path(), "a", &["png"], &r), "a (3)");
+        assert_eq!(free_base(dir.path(), "b", &["jpg", "mov"], &r), "b");
+    }
 }
