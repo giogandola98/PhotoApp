@@ -367,3 +367,42 @@ fn apple_photos_fixture() {
     assert_eq!(r2.progress.imported, 0);
     assert_eq!(lib.reader().grid(Filter::All).unwrap().len(), 3);
 }
+
+/// Volti dall'import alle persone. Richiede i modelli e alcune foto:
+/// PHOTOAPP_FACE_MODELS (cartella dei .onnx) e PHOTOAPP_FACE_SAMPLES
+/// (almeno 3 foto della stessa persona, i cui nomi contengono "Obama").
+#[test]
+fn faces_become_persons() {
+    let (Ok(models), Ok(samples)) = (std::env::var("PHOTOAPP_FACE_MODELS"), std::env::var("PHOTOAPP_FACE_SAMPLES")) else {
+        eprintln!("modelli non disponibili, test saltato");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().join("lib.photoapp")).unwrap();
+    import::import_folder(&lib, std::path::Path::new(&samples), &AtomicBool::new(false), &mut |_| {}).unwrap();
+    let m = photocore::faces::FaceModels::load(std::path::Path::new(&models)).unwrap();
+    let mut last = (0, 0);
+    lib.scan_faces(&m, &AtomicBool::new(false), &mut |d, t| last = (d, t)).unwrap();
+    assert_eq!(last.0, last.1);
+    let persons = lib.reader().persons(3).unwrap();
+    assert_eq!(persons.len(), 1, "{persons:?}");
+    let p = &persons[0];
+    let names: Vec<String> = lib
+        .reader()
+        .grid(photocore::db::Filter::Person(p.id))
+        .unwrap()
+        .iter()
+        .map(|g| lib.asset(g.0).unwrap().filename)
+        .collect();
+    assert!(names.iter().all(|n| n.contains("Obama")), "{names:?}");
+    assert!(names.len() >= 3);
+    // Nome, ricerca, correzione.
+    lib.db().name_person(p.id, Some("Giovanni")).unwrap();
+    assert_eq!(lib.reader().search("giovanni").unwrap().len(), names.len());
+    let first = lib.reader().grid(photocore::db::Filter::Person(p.id)).unwrap()[0].0;
+    let face = lib.reader().asset_faces(first).unwrap().into_iter().find(|f| f.person_id == Some(p.id)).unwrap();
+    lib.db().set_face_person(face.id, None).unwrap();
+    lib.cluster_faces().unwrap();
+    assert_eq!(lib.reader().search("giovanni").unwrap().len(), names.len() - 1, "il volto tolto a mano non torna");
+    assert!(lib.face_image(face.id).unwrap().exists());
+}

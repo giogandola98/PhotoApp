@@ -1,6 +1,6 @@
 import { open } from "@tauri-apps/plugin-dialog";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { api, h, formatBytes, fmtInt, fmtInputDate, parseInputDate, type Album, type FilterName, type GridItem, type LibraryInfo, type Progress, type ExportOptions, type AlbumSort } from "./api";
+import { api, h, media, formatBytes, fmtInt, fmtInputDate, parseInputDate, type Person, type FacesStatus, type Album, type FilterName, type GridItem, type LibraryInfo, type Progress, type ExportOptions, type AlbumSort } from "./api";
 import { Grid, MIN_THUMB, MAX_THUMB } from "./grid";
 import { icon, type IconName } from "./icons";
 import { dialog } from "./dialog";
@@ -19,6 +19,8 @@ type View =
   | { kind: "filter"; filter: FilterName }
   | { kind: "album"; id: number }
   | { kind: "map" }
+  | { kind: "people" }
+  | { kind: "person"; id: number }
   | { kind: "ids"; ids: number[]; title: string }
   | { kind: "search"; query: string };
 
@@ -46,6 +48,9 @@ class App {
   private albums: Album[] = [];
   private info: LibraryInfo | null = null;
   private importing = false;
+  private persons: Person[] = [];
+  /** Avanzamento dell'analisi dei volti, mostrato in fondo alla barra laterale. */
+  private facesLine = "";
 
   async start() {
     this.root.append(h("div", { class: "shell" }, this.sidebar, h("div", { class: "main" }, this.toolbar, this.content)), this.viewer.el);
@@ -62,6 +67,15 @@ class App {
     api.onIntegrityWarning((bad) => {
       dialog.alert("Possibile problema al disco",
         `Il controllo a campione all'avvio ha trovato ${fmtInt(bad)} originali danneggiati o mancanti. Apri Importa → «Verifica integrità della libreria…» per il controllo completo.`);
+    });
+    api.onFacesProgress((p) => {
+      if (p.phase === "scan") this.facesLine = p.total ? `Analisi volti: ${fmtInt(p.done)} / ${fmtInt(p.total)}` : "";
+      else if (p.phase === "download") this.facesLine = `Download modelli: ${Math.min(100, Math.round((100 * p.done) / Math.max(1, p.total)))}%`;
+      else this.facesLine = "";
+      if (p.phase === "error" && p.message) dialog.alert("Riconoscimento volti", p.message);
+      this.renderSidebarFooter();
+      // Le persone compaiono mentre l'analisi procede.
+      if ((p.phase === "done" || p.phase === "scan") && this.view.kind === "people") void this.throttledPeople();
     });
     // Controllo aggiornamenti poco dopo l'avvio, senza disturbare se non c'è rete.
     setTimeout(() => this.checkUpdates(false), 8000);
@@ -200,7 +214,8 @@ class App {
   }
 
   private sameView(a: View, b: View) {
-    return a.kind === b.kind && (a.kind !== "filter" || a.filter === (b as typeof a).filter) && (a.kind !== "album" || a.id === (b as typeof a).id);
+    return a.kind === b.kind && (a.kind !== "filter" || a.filter === (b as typeof a).filter)
+      && (a.kind !== "album" || a.id === (b as typeof a).id) && (a.kind !== "person" || a.id === (b as typeof a).id);
   }
 
   async go(v: View) {
@@ -216,6 +231,11 @@ class App {
       await map.show();
       return;
     }
+    if (v.kind === "people") {
+      this.renderToolbar();
+      await this.showPeople();
+      return;
+    }
     if (this.grid.el.parentElement !== this.content || this.content.childElementCount > 1) this.content.replaceChildren(this.grid.el);
     await this.refresh(false);
     this.grid.el.focus();
@@ -225,6 +245,7 @@ class App {
   private async refresh(keepScroll: boolean) {
     const view = this.view;
     if (view.kind === "map") { await (await this.getMap()).show(); return; }
+    if (view.kind === "people") { await this.showPeople(); return; }
     // Solo la risposta più recente conta: click rapidi o aggiornamenti durante
     // l'import non devono mostrare la vista sbagliata.
     const seq = ++this.refreshSeq;
@@ -232,6 +253,7 @@ class App {
     if (view.kind === "album") items = await api.grid("all", view.id);
     else if (view.kind === "ids") items = await api.gridIds(view.ids);
     else if (view.kind === "search") items = await api.search(view.query);
+    else if (view.kind === "person") items = await api.personGrid(view.id);
     else items = await api.grid(view.filter);
     if (seq !== this.refreshSeq || view !== this.view) return;
     // Il catalogo restituisce già dal più recente al più vecchio: le foto
@@ -279,6 +301,7 @@ class App {
     const v = this.view;
     const lib = h("div", { class: "nav-section" }, h("div", { class: "nav-title" }, "Foto"));
     for (const f of FILTERS) lib.append(this.navItem(f.label, f.icon, this.sameView(v, { kind: "filter", filter: f.filter }), () => this.go({ kind: "filter", filter: f.filter })));
+    lib.append(this.navItem("Persone", "people", v.kind === "people" || v.kind === "person", () => this.go({ kind: "people" })));
     lib.append(this.navItem("Mappa", "globe", v.kind === "map", () => this.go({ kind: "map" })));
     const other = h("div", { class: "nav-section" }, h("div", { class: "nav-title" }, "Altro"));
     for (const f of OTHER) other.append(this.navItem(f.label, f.icon, this.sameView(v, { kind: "filter", filter: f.filter }), () => this.go({ kind: "filter", filter: f.filter })));
@@ -341,6 +364,7 @@ class App {
     f.replaceChildren(
       h("div", {}, `${fmtInt(s.assets)} elementi · ${formatBytes(s.stored_bytes)}`),
       saved > 0 ? h("div", { class: "muted" }, `Risparmiati ${formatBytes(saved)} (${Math.round((100 * saved) / s.orig_bytes)}%)`) : "",
+      this.facesLine ? h("div", { class: "muted" }, this.facesLine) : "",
       h("div", { class: "row footer-links" },
         h("button", { class: "link", title: this.info.path, onclick: () => this.switchLibrary() }, "Cambia libreria…"),
         h("button", { class: "link", onclick: (e: MouseEvent) => { e.stopPropagation(); this.themeMenu(e); } }, `Aspetto: ${THEME_LABELS[loadTheme()]}`)),
@@ -360,6 +384,8 @@ class App {
     if (v.kind === "ids") return v.title;
     if (v.kind === "search") return "Ricerca";
     if (v.kind === "album") return this.albums.find((a) => a.id === v.id)?.name ?? "Album";
+    if (v.kind === "people") return "Persone";
+    if (v.kind === "person") return this.persons.find((p) => p.id === v.id)?.name ?? "Senza nome";
     return [...FILTERS, ...OTHER].find((f) => f.filter === v.filter)?.label ?? "Foto";
   }
 
@@ -446,12 +472,13 @@ class App {
   private renderToolbar() {
     if (!this.toolbar.contains(this.tbTitle)) this.buildToolbar();
     const n = this.grid.selectedIds().length;
-    const isMap = this.view.kind === "map";
+    const isMap = this.view.kind === "map" || this.view.kind === "people";
     this.tbTitle.textContent = this.viewTitle();
-    this.tbCount.textContent = isMap ? "" : n ? `${fmtInt(n)} selezionati` : `${fmtInt(this.grid.length)} elementi`;
+    this.tbCount.textContent = this.view.kind === "people" ? (this.persons.length ? `${fmtInt(this.persons.length)} persone` : "") : isMap ? "" : n ? `${fmtInt(n)} selezionati` : `${fmtInt(this.grid.length)} elementi`;
     this.zoomInput.hidden = isMap;
     if (document.activeElement !== this.zoomInput) this.zoomInput.value = String(this.grid.targetSize);
-    const key = `${isMap}|${n > 0}|${this.inTrash}|${this.importing}|${this.grid.length > 0}`;
+    const person = this.view.kind === "person" ? this.view.id : null;
+    const key = `${isMap}|${n > 0}|${this.inTrash}|${this.importing}|${this.grid.length > 0}|${person}`;
     if (key === this.tbKey) return;
     this.tbKey = key;
     this.tbActions.replaceChildren();
@@ -466,6 +493,13 @@ class App {
       );
     } else if (this.inTrash && this.grid.length) {
       this.tbActions.append(h("button", { class: "btn danger", onclick: () => this.purge(true) }, "Svuota cestino"));
+    }
+    if (person !== null && !n) {
+      this.tbActions.append(h("button", { class: "btn", onclick: (e: MouseEvent) => {
+        e.stopPropagation();
+        const p = this.persons.find((x) => x.id === person);
+        if (p) this.personMenu(e, p);
+      } }, "Persona…"));
     }
     this.tbActions.append(
       h("button", { class: "btn primary", disabled: this.importing, onclick: (e: MouseEvent) => { e.stopPropagation(); this.importMenu(e); } }, icon("import", 16), this.importing ? "Importazione…" : "Importa"),
@@ -640,6 +674,10 @@ class App {
       entries.push(["Sposta all'inizio dell'album", () => this.act(() => api.reorderAlbum(v.id, sel, this.grid.ids().find((x) => !sel.includes(x)) ?? null), true)]);
       entries.push(["Sposta alla fine dell'album", () => this.act(() => api.reorderAlbum(v.id, sel, null), true)]);
     }
+    if (v.kind === "person") {
+      const who = this.persons.find((p) => p.id === v.id)?.name;
+      entries.push([who ? `Non è ${who}` : "Non è questa persona", () => this.act(() => this.removeFromPerson(v.id, sel))]);
+    }
     entries.push(
       "-",
       v.kind === "filter" && v.filter === "hidden" ? ["Mostra", () => this.hide(false)] : ["Nascondi", () => this.hide(true)],
@@ -690,6 +728,116 @@ class App {
       await this.act(() => api.deleteAlbum(a.id), true);
     }]);
     this.menu(e, entries);
+  }
+
+  // ---------- Persone ----------
+
+  private peopleTimer = 0;
+  private throttledPeople() {
+    if (this.peopleTimer) return;
+    this.peopleTimer = window.setTimeout(() => { this.peopleTimer = 0; if (this.view.kind === "people") void this.showPeople(); }, 3000);
+  }
+
+  /** Elenco delle persone, oppure la spiegazione per attivare il riconoscimento. */
+  private async showPeople() {
+    const view = this.view;
+    const [status, persons] = await Promise.all([api.facesStatus(), api.persons().catch(() => [] as Person[])]);
+    if (this.view !== view) return;
+    this.persons = persons;
+    this.renderToolbar();
+    if (!status.enabled) {
+      this.content.replaceChildren(this.facesIntro(status));
+      return;
+    }
+    const scroll = this.content.querySelector(".people")?.scrollTop ?? 0;
+    const tiles = persons.map((p) => {
+      const tile = h("button", { class: "person", onclick: () => this.go({ kind: "person", id: p.id }) },
+        h("img", { src: media.face(p.face), alt: "", loading: "lazy" }),
+        h("span", { class: `person-name${p.name ? "" : " muted"}` }, p.name ?? "Senza nome"),
+        h("span", { class: "muted person-count" }, `${fmtInt(p.count)} foto`));
+      tile.addEventListener("contextmenu", (e) => { e.preventDefault(); this.personMenu(e, p); });
+      return tile;
+    });
+    const progress = status.total && status.done < status.total
+      ? h("p", { class: "muted" }, `Analisi in corso: ${fmtInt(status.done)} foto su ${fmtInt(status.total)}. Le persone compaiono man mano.`)
+      : null;
+    const empty = !persons.length
+      ? h("div", { class: "empty" }, h("h2", {}, status.running || (status.total && status.done < status.total) ? "Ricerca dei volti in corso…" : "Nessuna persona trovata"),
+          h("p", {}, "Una persona compare qui quando il suo volto è in almeno 3 foto."))
+      : null;
+    const people = h("div", { class: "people" },
+      h("div", { class: "people-head" }, progress ?? h("span", {}),
+        h("button", { class: "link", onclick: async () => {
+          if (!(await dialog.confirm("Disattivare il riconoscimento dei volti?", "L'analisi delle nuove foto si ferma. Le persone già trovate e i nomi restano.", "Disattiva"))) return;
+          await api.facesEnable(false).catch((e) => dialog.alert("Operazione non riuscita", String(e)));
+          this.showPeople();
+        } }, "Disattiva riconoscimento")),
+      empty ?? h("div", { class: "people-grid" }, ...tiles));
+    this.content.replaceChildren(people);
+    people.scrollTop = scroll;
+  }
+
+  private facesIntro(status: FacesStatus) {
+    const btn = h("button", { class: "btn primary" }, "Attiva riconoscimento volti");
+    const note = h("p", { class: "muted" });
+    btn.addEventListener("click", async () => {
+      btn.disabled = true;
+      btn.textContent = status.ready ? "Attivazione…" : "Download dei modelli…";
+      try {
+        await api.facesEnable(true);
+        this.showPeople();
+      } catch (e) {
+        btn.disabled = false;
+        btn.textContent = "Riprova";
+        note.textContent = String(e);
+      }
+    });
+    return h("div", { class: "empty" },
+      h("h2", {}, "Riconoscimento dei volti"),
+      h("p", {}, "PhotoApp può raggruppare le foto per persona, come Apple Foto. Tutto avviene su questo computer: nessuna foto lascia il disco."),
+      h("p", { class: "muted" }, status.ready
+        ? "L'analisi gira in background usando metà del processore; puoi continuare a usare l'app."
+        : `Serve scaricare una volta i modelli (circa ${status.models_mb} MB, OpenCV Zoo). Poi l'analisi gira in background usando metà del processore.`),
+      h("div", { class: "row" }, btn), note);
+  }
+
+  private personMenu(e: MouseEvent, p: Person) {
+    const others = this.persons.filter((x) => x.id !== p.id && x.name);
+    const entries: MenuEntry[] = [
+      [p.name ? "Rinomina…" : "Dai un nome…", async () => {
+        const n = await dialog.prompt(p.name ? "Rinomina" : "Chi è?", p.name ?? "", { placeholder: "Nome", ok: "Salva",
+          message: "Se un'altra persona ha già questo nome, le due vengono unite." });
+        if (n === null) return;
+        try {
+          const id = await api.namePerson(p.id, n.trim() || null);
+          if (this.view.kind === "person" && id !== p.id) this.view = { kind: "person", id };
+        } catch (err) { dialog.alert("Operazione non riuscita", String(err)); }
+        this.persons = await api.persons().catch(() => this.persons);
+        this.go(this.view);
+      }],
+    ];
+    if (others.length) {
+      entries.push("-");
+      for (const o of others.slice(0, 15)) entries.push([`Unisci a «${o.name}»`, () => this.act(async () => {
+        await api.mergePersons(p.id, o.id);
+        this.persons = await api.persons();
+        if (this.view.kind === "person") this.view = { kind: "person", id: o.id };
+      })]);
+    }
+    entries.push("-", ["Nascondi questa persona", () => this.act(async () => {
+      await api.hidePerson(p.id, true);
+      this.persons = await api.persons();
+      if (this.view.kind === "person") this.view = { kind: "people" };
+    })]);
+    this.menu(e, entries);
+  }
+
+  /** Toglie la persona dalle foto scelte ("non è lei/lui"). */
+  private async removeFromPerson(person: number, ids: number[]) {
+    for (const id of ids) {
+      for (const f of await api.assetFaces(id)) if (f.person_id === person) await api.setFacePerson(f.id, null);
+    }
+    this.persons = await api.persons();
   }
 
   private async newAlbum(parent: number | null = null, folder = false): Promise<number | null> {

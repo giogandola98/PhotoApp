@@ -187,6 +187,32 @@ export class Viewer {
     else this.renderSide();
   }
 
+  /** Volti riconosciuti nella foto: clic per dare o correggere il nome. */
+  private async renderFaces(id: number, box: HTMLElement) {
+    const faces = await api.assetFaces(id).catch(() => []);
+    if (!faces.length || this.cur?.id !== id) return;
+    const chips = faces.map((f) => {
+      const name = f.name ?? "Chi è?";
+      const chip = h("button", { class: `face-chip${f.name ? "" : " unknown"}`, title: f.name ? "Cambia nome" : "Dai un nome" },
+        h("img", { src: media.face(f.id), alt: "" }), h("span", {}, name));
+      chip.addEventListener("click", async () => {
+        const v = await dialog.prompt(f.name ? "Chi è questa persona?" : "Chi è?", f.name ?? "", { placeholder: "Nome", ok: "Salva",
+          message: f.name ? "Scrivi un altro nome per spostare il volto, oppure svuota il campo se non è questa persona." : "Le altre foto della stessa persona riceveranno lo stesso nome." });
+        if (v === null) return;
+        try {
+          const n = v.trim();
+          if (!n) await api.setFacePerson(f.id, null);
+          else if (f.person_id !== null && !f.name) await api.namePerson(f.person_id, n);
+          else await api.setFacePerson(f.id, null, n);
+          this.changed = true;
+        } catch (e) { dialog.alert("Operazione non riuscita", String(e)); }
+        this.renderFaces(id, box);
+      });
+      return chip;
+    });
+    box.replaceChildren(h("h4", {}, "Persone"), h("div", { class: "face-chips" }, ...chips));
+  }
+
   private renderSide() {
     const a = this.cur;
     if (!a || this.mode === "none") { this.side.replaceChildren(); return; }
@@ -248,7 +274,9 @@ export class Viewer {
           this.load();
         } }, showingEdit ? "Mostra l'originale" : "Mostra la versione di Apple Foto"));
       }
-      this.side.replaceChildren(h("h3", {}, "Informazioni"), title, caption, list, geo);
+      const people = h("div", { class: "side-people" });
+      if (a.kind !== "video") this.renderFaces(a.id, people);
+      this.side.replaceChildren(h("h3", {}, "Informazioni"), title, caption, list, people, geo);
       return;
     }
     // Modalità modifica.

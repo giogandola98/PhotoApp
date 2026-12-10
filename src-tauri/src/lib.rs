@@ -1,6 +1,7 @@
 //! Shell Tauri: espone il motore `photocore` all'interfaccia.
 
 mod editors;
+mod faces;
 mod media;
 
 use photocore::applephotos::{self, AppleImportReport};
@@ -18,17 +19,20 @@ pub struct AppState {
     cancel: Arc<AtomicBool>,
     importing: AtomicBool,
     export_cancel: Arc<AtomicBool>,
+    faces_running: AtomicBool,
+    faces_cancel: Arc<AtomicBool>,
+    faces_models: std::sync::Mutex<Option<Arc<photocore::faces::FaceModels>>>,
 }
 
-type R<T> = Result<T, String>;
+pub(crate) type R<T> = Result<T, String>;
 
 /// Messaggio d'errore leggibile (con le cause, senza dettagli di debug).
-fn e<E: std::fmt::Display>(err: E) -> String {
+pub(crate) fn e<E: std::fmt::Display>(err: E) -> String {
     format!("{err:#}")
 }
 
 /// Esegue lavoro bloccante (disco, decodifica) fuori dal runtime async.
-async fn blocking<T: Send + 'static>(f: impl FnOnce() -> anyhow::Result<T> + Send + 'static) -> R<T> {
+pub(crate) async fn blocking<T: Send + 'static>(f: impl FnOnce() -> anyhow::Result<T> + Send + 'static) -> R<T> {
     tauri::async_runtime::spawn_blocking(f).await.map_err(e)?.map_err(e)
 }
 
@@ -91,7 +95,7 @@ fn save_config(app: &AppHandle, cfg: &Config) {
     }
 }
 
-fn now() -> i64 {
+pub(crate) fn now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
 
@@ -149,6 +153,7 @@ async fn open_library(app: AppHandle, state: State<'_, AppState>, path: String, 
     }
     let lib = Library::open(&p).map_err(e)?;
     let stats = lib.db().stats().map_err(e)?;
+    stop_faces(&state);
     state.set_lib(lib);
     if let Ok(l) = state.lib() {
         maintenance(&app, l);
@@ -240,6 +245,7 @@ async fn restore_backup(state: State<'_, AppState>, name: String) -> R<LibraryIn
         return Err("Attendi la fine dell'import prima di ripristinare un backup".into());
     }
     let root = state.lib()?.root.clone();
+    stop_faces(&state);
     *state.lib.write().unwrap_or_else(|p| p.into_inner()) = None;
     let r = blocking({
         let root = root.clone();
@@ -361,6 +367,17 @@ const TRASH_DAYS: i64 = 30;
 /// Originali ricontrollati a caso a ogni apertura.
 const SAMPLE_VERIFY: usize = 40;
 
+/// Ferma l'analisi dei volti e aspetta che finisca (cambio di libreria).
+fn stop_faces(state: &AppState) {
+    state.faces_cancel.store(true, Ordering::SeqCst);
+    for _ in 0..300 {
+        if !state.faces_running.load(Ordering::SeqCst) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
 /// Manutenzione all'apertura, in background: pulizia del cestino, backup
 /// giornaliero del catalogo e controllo a campione degli originali (se
 /// qualcosa non torna, l'interfaccia riceve l'evento "integrity-warning").
@@ -380,6 +397,7 @@ fn maintenance(app: &AppHandle, lib: Arc<Library>) {
             Ok(_) => {}
             Err(err) => eprintln!("controllo a campione non riuscito: {err:#}"),
         }
+        faces::start_scan(&app, lib);
     });
 }
 
@@ -405,6 +423,7 @@ fn begin_import(state: &AppState) -> R<()> {
 async fn import_folder(app: AppHandle, state: State<'_, AppState>, path: String) -> R<Progress> {
     let lib = state.lib()?;
     begin_import(&state)?;
+    let app_after = app.clone();
     let cancel = state.cancel.clone();
     let res = tauri::async_runtime::spawn_blocking(move || {
         import::import_folder(&lib, &PathBuf::from(path), &cancel, &mut |p: &Progress| {
@@ -413,6 +432,9 @@ async fn import_folder(app: AppHandle, state: State<'_, AppState>, path: String)
     })
     .await;
     state.importing.store(false, Ordering::SeqCst);
+    if let Ok(l) = state.lib() {
+        faces::start_scan(&app_after, l);
+    }
     res.map_err(e)?.map_err(|err| format!("{err:#}"))
 }
 
@@ -424,6 +446,7 @@ async fn import_apple(app: AppHandle, state: State<'_, AppState>, path: Option<S
         .or_else(applephotos::default_library)
         .ok_or("Libreria Apple Foto non trovata")?;
     begin_import(&state)?;
+    let app_after = app.clone();
     let cancel = state.cancel.clone();
     let res = tauri::async_runtime::spawn_blocking(move || {
         applephotos::import_apple_photos(&lib, &src, &cancel, &mut |p: &Progress| {
@@ -432,6 +455,9 @@ async fn import_apple(app: AppHandle, state: State<'_, AppState>, path: Option<S
     })
     .await;
     state.importing.store(false, Ordering::SeqCst);
+    if let Ok(l) = state.lib() {
+        faces::start_scan(&app_after, l);
+    }
     res.map_err(e)?.map_err(|err| format!("{err:#}"))
 }
 
@@ -451,6 +477,7 @@ async fn orphans(state: State<'_, AppState>) -> R<(usize, u64)> {
 async fn recover_orphans(app: AppHandle, state: State<'_, AppState>) -> R<Progress> {
     let lib = state.lib()?;
     begin_import(&state)?;
+    let app_after = app.clone();
     let cancel = state.cancel.clone();
     let res = tauri::async_runtime::spawn_blocking(move || {
         lib.recover_orphans(&cancel, &mut |p: &Progress| {
@@ -459,6 +486,9 @@ async fn recover_orphans(app: AppHandle, state: State<'_, AppState>) -> R<Progre
     })
     .await;
     state.importing.store(false, Ordering::SeqCst);
+    if let Ok(l) = state.lib() {
+        faces::start_scan(&app_after, l);
+    }
     res.map_err(e)?.map_err(|err| format!("{err:#}"))
 }
 
@@ -596,6 +626,10 @@ fn media_pool() -> &'static rayon::ThreadPool {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // TLS per i download (aggiornamenti e modelli dei volti): lo stesso
+    // fornitore che usa il plugin degli aggiornamenti.
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
     tauri::Builder::default()
         // Una sola istanza: due finestre sulla stessa libreria si darebbero
         // fastidio. Riaprendo l'app si porta in primo piano quella già aperta.
@@ -613,6 +647,9 @@ pub fn run() {
             cancel: Arc::new(AtomicBool::new(false)),
             importing: AtomicBool::new(false),
             export_cancel: Arc::new(AtomicBool::new(false)),
+            faces_running: AtomicBool::new(false),
+            faces_cancel: Arc::new(AtomicBool::new(false)),
+            faces_models: std::sync::Mutex::new(None),
         })
         .register_asynchronous_uri_scheme_protocol("media", |ctx, req, responder| {
             let app = ctx.app_handle().clone();
@@ -641,7 +678,9 @@ pub fn run() {
             set_text, set_taken_at, set_screenshot, backups, backup_now, restore_backup, orphans, recover_orphans, delete_orphans, move_album, set_album_sort, reorder_album, set_album_cover, set_use_original, reveal, check_update, install_update, open_library, grid, grid_ids, map_points,
             asset, albums, create_album, rename_album, delete_album, add_to_album, remove_from_album,
             set_favorite, set_hidden, trash, purge, empty_trash, set_adjustments, set_location, import_folder,
-            import_apple, cancel_import, export, cancel_export, verify, external_editors, open_in_editor
+            import_apple, cancel_import, export, cancel_export, verify, external_editors, open_in_editor,
+            faces::faces_status, faces::faces_enable, faces::persons, faces::person_grid, faces::name_person,
+            faces::merge_persons, faces::hide_person, faces::asset_faces, faces::set_face_person
         ])
         .run(tauri::generate_context!())
         .expect("errore all'avvio di PhotoApp");

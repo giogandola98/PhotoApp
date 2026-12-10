@@ -42,6 +42,10 @@ export interface ExportOptions {
 }
 export interface ExportProgress { total: number; done: number; current: string; errors: string[]; cancelled: boolean }
 export interface Editor { id: string; name: string; path: string }
+export interface Person { id: number; name: string | null; count: number; face: number }
+export interface FaceInfo { id: number; rect: [number, number, number, number]; person_id: number | null; name: string | null }
+export interface FacesStatus { enabled: boolean; ready: boolean; running: boolean; done: number; total: number; models_mb: number }
+export interface FacesProgress { phase: "download" | "scan" | "done" | "error"; done: number; total: number; message: string | null }
 
 export type FilterName = "all" | "favorites" | "videos" | "raw" | "screenshots" | "hidden" | "trash";
 
@@ -102,6 +106,17 @@ export const api = {
   onIntegrityWarning: (cb: (bad: number) => void): Promise<UnlistenFn> => listen<number>("integrity-warning", (e) => cb(e.payload)),
   externalEditors: () => invoke<Editor[]>("external_editors"),
   openInEditor: (id: number, editor: string) => invoke<void>("open_in_editor", { id, editor }),
+  facesStatus: () => invoke<FacesStatus>("faces_status"),
+  facesEnable: (enabled: boolean) => invoke<void>("faces_enable", { enabled }),
+  onFacesProgress: (cb: (p: FacesProgress) => void): Promise<UnlistenFn> => listen<FacesProgress>("faces-progress", (e) => cb(e.payload)),
+  persons: () => invoke<Person[]>("persons"),
+  personGrid: (id: number) => invoke<GridItem[]>("person_grid", { id }),
+  /** Restituisce l'id della persona (diverso se unita a una con lo stesso nome). */
+  namePerson: (id: number, name: string | null) => invoke<number>("name_person", { id, name }),
+  mergePersons: (from: number, into: number) => invoke<void>("merge_persons", { from, into }),
+  hidePerson: (id: number, hidden: boolean) => invoke<void>("hide_person", { id, hidden }),
+  assetFaces: (id: number) => invoke<FaceInfo[]>("asset_faces", { id }),
+  setFacePerson: (face: number, person: number | null, name: string | null = null) => invoke<void>("set_face_person", { face, person, name }),
   onImportProgress: (cb: (p: Progress) => void): Promise<UnlistenFn> =>
     listen<Progress>("import-progress", (e) => cb(e.payload)),
 };
@@ -121,6 +136,7 @@ export const media = {
   thumb: (id: number, ver = 0, small = false) => `${base}thumb/${id}?l=${libToken}&v=${ver}${small ? "&s=1" : ""}`,
   view: (id: number, ver = "") => `${base}view/${id}?l=${libToken}&v=${ver.slice(0, 12)}`,
   video: (id: number) => `${base}video/${id}?l=${libToken}`,
+  face: (id: number) => `${base}face/${id}?l=${libToken}`,
   /** Da chiamare quando si apre una libreria. */
   setLibrary(path: string) {
     let x = 5381;

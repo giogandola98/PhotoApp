@@ -4,6 +4,7 @@
 //! - `media://localhost/thumb/<id>`  miniatura JPEG (generata al volo se manca)
 //! - `media://localhost/view/<id>`   immagine da mostrare a schermo intero
 //! - `media://localhost/video/<id>`  video originale, con supporto Range
+//! - `media://localhost/face/<id>`   ritaglio quadrato di un volto
 
 use crate::AppState;
 use std::io::{Read, Seek, SeekFrom};
@@ -76,6 +77,7 @@ fn handle_inner(app: &AppHandle, req: &Request<Vec<u8>>) -> anyhow::Result<Respo
             let (bytes, ext) = lib.display_bytes(id)?;
             Ok(ok(bytes, mime(&ext), true))
         }
+        "face" => Ok(ok(std::fs::read(lib.face_image(id)?)?, "image/jpeg", true)),
         "video" => {
             let a = lib.asset(id)?;
             let m = lib.materialize(&a.hash, &a.ext)?;

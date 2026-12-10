@@ -237,7 +237,32 @@ pub enum Filter {
     Trash,
     Screenshots,
     Album(i64),
+    Person(i64),
 }
+
+/// Una persona riconosciuta (con o senza nome).
+#[derive(Debug, Clone, Serialize)]
+pub struct Person {
+    pub id: i64,
+    pub name: Option<String>,
+    /// Foto in cui compare (visibili).
+    pub count: i64,
+    /// Volto da usare come immagine.
+    pub face: i64,
+}
+
+/// Un volto in una foto, per il visualizzatore.
+#[derive(Debug, Clone, Serialize)]
+pub struct FaceInfo {
+    pub id: i64,
+    /// x, y, larghezza, altezza in frazioni dell'immagine.
+    pub rect: [f64; 4],
+    pub person_id: Option<i64>,
+    pub name: Option<String>,
+}
+
+/// Volto da raggruppare: (id, persona, scelta manuale, vettore).
+pub type FaceVec = (i64, Option<i64>, bool, Vec<f32>);
 
 pub struct Db {
     pub conn: Connection,
@@ -255,7 +280,7 @@ fn kind_static(k: &str) -> &'static str {
 pub type FreedBlob = (String, u64);
 
 /// Versione del formato del catalogo che questa build sa gestire.
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 /// Nomi di file tipici degli screenshot (macOS, iOS, Windows, Android, in
 /// varie lingue). Confronto senza maiuscole.
@@ -316,6 +341,29 @@ const MIGRATIONS: &[&str] = &[
         WHERE rowid = new.id;
     END;
     CREATE INDEX IF NOT EXISTS assets_screenshot ON assets(taken_at DESC) WHERE screenshot = 1;
+    "#,
+    // v3: volti e persone.
+    r#"
+    CREATE TABLE persons (
+        id         INTEGER PRIMARY KEY,
+        name       TEXT,
+        hidden     INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL
+    );
+    CREATE TABLE faces (
+        -- AUTOINCREMENT: gli id non si riusano (i ritagli in cache sono per id).
+        id        INTEGER PRIMARY KEY AUTOINCREMENT,
+        asset_id  INTEGER NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+        x REAL NOT NULL, y REAL NOT NULL, w REAL NOT NULL, h REAL NOT NULL,
+        score     REAL NOT NULL,
+        embedding BLOB NOT NULL,
+        person_id INTEGER REFERENCES persons(id) ON DELETE SET NULL,
+        -- 1 = scelta fatta dall'utente: il raggruppamento automatico non la tocca.
+        manual    INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX faces_asset ON faces(asset_id);
+    CREATE INDEX faces_person ON faces(person_id);
+    ALTER TABLE assets ADD COLUMN faces_ver INTEGER NOT NULL DEFAULT 0;
     "#,
 ];
 
@@ -660,6 +708,10 @@ impl Db {
                 };
                 (format!("{base} JOIN album_assets aa ON aa.asset_id=a.id WHERE aa.album_id=?1 AND a.trashed_at IS NULL AND a.hidden=0 ORDER BY {order}"), Some(id))
             }
+            Filter::Person(id) => (
+                format!("{base} WHERE a.id IN (SELECT asset_id FROM faces WHERE person_id=?1) AND a.trashed_at IS NULL AND a.hidden=0 ORDER BY a.taken_at DESC, a.id DESC"),
+                Some(id),
+            ),
         };
         let mut stmt = self.conn.prepare_cached(&sql)?;
         let map = |r: &rusqlite::Row| -> rusqlite::Result<GridItem> {
@@ -718,11 +770,14 @@ impl Db {
             sql.push_str(
                 " AND (a.id IN (SELECT rowid FROM assets_fts WHERE assets_fts MATCH ?)
                    OR a.id IN (SELECT aa.asset_id FROM album_assets aa JOIN albums al ON al.id = aa.album_id
-                               WHERE al.name LIKE ? ESCAPE '\\'))",
+                               WHERE al.name LIKE ? ESCAPE '\\')
+                   OR a.id IN (SELECT f.asset_id FROM faces f JOIN persons p ON p.id = f.person_id
+                               WHERE p.name LIKE ? ESCAPE '\\'))",
             );
             args.push(format!("\"{}\"*", w.replace('"', "")).into());
             let like = w.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
             args.push(format!("%{like}%").into());
+            args.push(format!("{like}%").into());
         }
         if !any {
             return Ok(vec![]);
@@ -1060,6 +1115,210 @@ impl Db {
         Ok(rows)
     }
 
+    // ---- Volti e persone ----
+
+    /// Prossimi elementi da analizzare per i volti (foto, non video né screenshot).
+    pub fn faces_pending(&self, version: i64, limit: usize) -> Result<Vec<i64>> {
+        let mut st = self.conn.prepare_cached(
+            "SELECT id FROM assets WHERE faces_ver < ?1 AND kind != 'video' AND is_component = 0
+               AND trashed_at IS NULL AND screenshot = 0 ORDER BY taken_at DESC LIMIT ?2",
+        )?;
+        let v = st.query_map(params![version, limit as i64], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(v)
+    }
+
+    /// Avanzamento dell'analisi: (analizzate, totale).
+    pub fn faces_progress(&self, version: i64) -> Result<(i64, i64)> {
+        Ok(self.conn.query_row(
+            "SELECT COALESCE(SUM(faces_ver >= ?1), 0), COUNT(*) FROM assets
+             WHERE kind != 'video' AND is_component = 0 AND trashed_at IS NULL AND screenshot = 0",
+            [version],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?)
+    }
+
+    /// Segna una foto come analizzata senza volti (es. file illeggibile).
+    pub fn mark_faces_done(&self, asset: i64, version: i64) -> Result<()> {
+        self.conn.execute("UPDATE assets SET faces_ver=?2 WHERE id=?1", params![asset, version])?;
+        Ok(())
+    }
+
+    /// Salva i volti trovati in una foto (al posto di quelli automatici di
+    /// un'analisi precedente). Restituisce gli id dei nuovi volti.
+    pub fn save_faces(&self, asset: i64, version: i64, faces: &[crate::faces::Face]) -> Result<Vec<i64>> {
+        self.atomic(|| {
+            self.conn.execute("DELETE FROM faces WHERE asset_id=?1 AND manual=0", [asset])?;
+            let mut ids = Vec::with_capacity(faces.len());
+            let mut st = self.conn.prepare_cached(
+                "INSERT INTO faces(asset_id, x, y, w, h, score, embedding) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+            )?;
+            for f in faces {
+                let [x, y, w, h] = f.rect.map(f64::from);
+                st.execute(params![asset, x, y, w, h, f.score as f64, crate::faces::embedding_to_bytes(&f.embedding)])?;
+                ids.push(self.conn.last_insert_rowid());
+            }
+            self.mark_faces_done(asset, version)?;
+            Ok(ids)
+        })
+    }
+
+    /// Tutti i volti con il loro vettore, per il raggruppamento.
+    pub fn face_vectors(&self) -> Result<Vec<FaceVec>> {
+        let mut st = self.conn.prepare("SELECT id, person_id, manual, embedding FROM faces ORDER BY id")?;
+        let v = st
+            .query_map([], |r| {
+                let b: Vec<u8> = r.get(3)?;
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, crate::faces::embedding_from_bytes(&b)))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(v)
+    }
+
+    /// Applica un raggruppamento: `assign` = (volto, persona); `new_groups` =
+    /// gruppi di volti che diventano nuove persone senza nome.
+    pub fn apply_clusters(&self, assign: &[(i64, i64)], new_groups: &[Vec<i64>], now: i64) -> Result<()> {
+        self.atomic(|| {
+            let mut st = self.conn.prepare_cached("UPDATE faces SET person_id=?2 WHERE id=?1 AND manual=0")?;
+            for (f, p) in assign {
+                st.execute(params![f, p])?;
+            }
+            for g in new_groups {
+                self.conn.execute("INSERT INTO persons(created_at) VALUES (?1)", [now])?;
+                let p = self.conn.last_insert_rowid();
+                for f in g {
+                    st.execute(params![f, p])?;
+                }
+            }
+            self.drop_empty_persons()
+        })
+    }
+
+    /// Elimina le persone senza nome rimaste senza volti.
+    fn drop_empty_persons(&self) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM persons WHERE name IS NULL AND id NOT IN (SELECT person_id FROM faces WHERE person_id IS NOT NULL)",
+            [],
+        )?;
+        Ok(())
+    }
+
+    /// Persone da mostrare: prima quelle con un nome, poi le altre per numero
+    /// di foto (solo se compaiono in almeno `min_unnamed` foto).
+    pub fn persons(&self, min_unnamed: i64) -> Result<Vec<Person>> {
+        let mut st = self.conn.prepare_cached(
+            "SELECT p.id, p.name, COUNT(DISTINCT a.id),
+                    (SELECT f2.id FROM faces f2 JOIN assets a2 ON a2.id = f2.asset_id
+                      WHERE f2.person_id = p.id AND a2.trashed_at IS NULL AND a2.hidden = 0
+                      ORDER BY f2.manual DESC, f2.score * f2.w DESC LIMIT 1)
+             FROM persons p JOIN faces f ON f.person_id = p.id
+             JOIN assets a ON a.id = f.asset_id AND a.trashed_at IS NULL AND a.hidden = 0
+             WHERE p.hidden = 0
+             GROUP BY p.id
+             HAVING p.name IS NOT NULL OR COUNT(DISTINCT a.id) >= ?1
+             ORDER BY p.name IS NULL, p.name COLLATE NOCASE, COUNT(DISTINCT a.id) DESC",
+        )?;
+        let v = st
+            .query_map([min_unnamed], |r| Ok(Person { id: r.get(0)?, name: r.get(1)?, count: r.get(2)?, face: r.get(3)? }))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(v)
+    }
+
+    /// Dà un nome a una persona. Se un'altra persona ha già quel nome, le due
+    /// vengono unite: restituisce l'id di quella che resta.
+    pub fn name_person(&self, id: i64, name: Option<&str>) -> Result<i64> {
+        let name = name.map(str::trim).filter(|n| !n.is_empty());
+        if let Some(n) = name {
+            let other: Option<i64> = self
+                .conn
+                .query_row("SELECT id FROM persons WHERE name = ?1 COLLATE NOCASE AND id != ?2", params![n, id], |r| r.get(0))
+                .optional()?;
+            if let Some(o) = other {
+                self.merge_persons(id, o)?;
+                return Ok(o);
+            }
+        }
+        self.conn.execute("UPDATE persons SET name=?2 WHERE id=?1", params![id, name])?;
+        Ok(id)
+    }
+
+    /// Sposta tutti i volti di `from` in `into` ed elimina `from`.
+    pub fn merge_persons(&self, from: i64, into: i64) -> Result<()> {
+        if from == into {
+            return Ok(());
+        }
+        self.atomic(|| {
+            self.conn.execute("UPDATE faces SET person_id=?2, manual=1 WHERE person_id=?1", params![from, into])?;
+            self.conn.execute("DELETE FROM persons WHERE id=?1", [from])?;
+            Ok(())
+        })
+    }
+
+    /// Nasconde (o rimostra) una persona dall'elenco.
+    pub fn set_person_hidden(&self, id: i64, hidden: bool) -> Result<()> {
+        self.conn.execute("UPDATE persons SET hidden=?2 WHERE id=?1", params![id, hidden])?;
+        Ok(())
+    }
+
+    /// Assegna un volto a una persona. `None` = "non è questa persona": il
+    /// volto resta senza persona e il raggruppamento automatico non lo riassegna.
+    pub fn set_face_person(&self, face: i64, person: Option<i64>) -> Result<()> {
+        self.atomic(|| {
+            self.conn.execute("UPDATE faces SET person_id=?2, manual=1 WHERE id=?1", params![face, person])?;
+            self.drop_empty_persons()
+        })
+    }
+
+    /// Persona con quel nome (creata se non esiste).
+    pub fn person_by_name(&self, name: &str, now: i64) -> Result<i64> {
+        let name = name.trim();
+        anyhow::ensure!(!name.is_empty(), "nome vuoto");
+        if let Some(id) = self
+            .conn
+            .query_row("SELECT id FROM persons WHERE name = ?1 COLLATE NOCASE", [name], |r| r.get(0))
+            .optional()?
+        {
+            return Ok(id);
+        }
+        self.conn.execute("INSERT INTO persons(name, created_at) VALUES (?1, ?2)", params![name, now])?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Volti di una foto, con il nome della persona se nota.
+    pub fn asset_faces(&self, asset: i64) -> Result<Vec<FaceInfo>> {
+        let mut st = self.conn.prepare_cached(
+            "SELECT f.id, f.x, f.y, f.w, f.h, f.person_id, p.name FROM faces f
+             LEFT JOIN persons p ON p.id = f.person_id WHERE f.asset_id = ?1 ORDER BY f.x",
+        )?;
+        let v = st
+            .query_map([asset], |r| {
+                Ok(FaceInfo { id: r.get(0)?, rect: [r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?], person_id: r.get(5)?, name: r.get(6)? })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(v)
+    }
+
+    /// Foto e riquadro di un volto (per ritagliarne l'immagine).
+    pub fn face_rect(&self, face: i64) -> Result<Option<(i64, [f64; 4])>> {
+        Ok(self
+            .conn
+            .query_row("SELECT asset_id, x, y, w, h FROM faces WHERE id=?1", [face], |r| {
+                Ok((r.get(0)?, [r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?]))
+            })
+            .optional()?)
+    }
+
+    pub fn meta_get(&self, key: &str) -> Result<Option<String>> {
+        Ok(self.conn.query_row("SELECT value FROM meta WHERE key=?1", [key], |r| r.get(0)).optional()?)
+    }
+
+    pub fn meta_set(&self, key: &str, value: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO meta(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
     pub fn stats(&self) -> Result<Stats> {
         Ok(self.conn.query_row(
             "SELECT
@@ -1212,7 +1471,7 @@ mod tests {
         assert_eq!(v, SCHEMA_VERSION.to_string());
         let backups: Vec<_> = std::fs::read_dir(backup_dir(&path)).unwrap().flatten().collect();
         assert_eq!(backups.len(), 1, "un backup prima della migrazione");
-        assert!(backups[0].file_name().to_string_lossy().contains("prima-della-v2"));
+        assert!(backups[0].file_name().to_string_lossy().contains(&format!("prima-della-v{SCHEMA_VERSION}")));
         // Il backup è il catalogo v1, apribile.
         let old = Db::open_reader(&backups[0].path()).unwrap();
         let ov: String = old.conn.query_row("SELECT value FROM meta WHERE key='schema_version'", [], |r| r.get(0)).unwrap();

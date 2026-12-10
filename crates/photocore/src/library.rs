@@ -15,6 +15,9 @@ use crate::store::{BlobStore, Codec};
 use crate::thumbs;
 use anyhow::{anyhow, Context, Result};
 use std::path::{Path, PathBuf};
+use crate::faces::{self, FaceModels};
+use image::RgbImage;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard};
 
 pub struct Library {
@@ -497,7 +500,118 @@ impl Library {
             .map(|(h, _)| h.clone())
             .collect())
     }
+
+    // ---- Volti ----
+
+    fn face_crop_path(&self, face: i64) -> PathBuf {
+        self.root.join("cache/faces").join(format!("{:02x}", face & 0xff)).join(format!("{face}.jpg"))
+    }
+
+    /// Analizza le foto non ancora esaminate, a blocchi, finché non finiscono
+    /// o `cancel` diventa vero; poi raggruppa i volti in persone.
+    /// `on_progress(analizzate, totale)`.
+    pub fn scan_faces(
+        &self,
+        models: &FaceModels,
+        cancel: &AtomicBool,
+        on_progress: &mut dyn FnMut(i64, i64),
+    ) -> Result<()> {
+        use rayon::prelude::*;
+        let version = faces::ANALYSIS_VERSION;
+        // Metà dei core: l'app deve restare reattiva.
+        let threads = std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).max(1));
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).thread_name(|i| format!("faces-{i}")).build()?;
+        let mut since_cluster = 0usize;
+        loop {
+            let (done, total) = self.reader().faces_progress(version)?;
+            on_progress(done, total);
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let ids = self.reader().faces_pending(version, threads * 4)?;
+            if ids.is_empty() {
+                break;
+            }
+            let results: Vec<(i64, Result<FacesFound>)> = pool.install(|| {
+                ids.par_iter()
+                    .map(|&id| {
+                        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.analyze_faces(id, models)))
+                            .unwrap_or_else(|_| Err(anyhow!("errore interno nell'analisi")));
+                        (id, r)
+                    })
+                    .collect()
+            });
+            for (id, r) in results {
+                match r {
+                    Ok((found, crops)) => {
+                        since_cluster += found.len();
+                        let face_ids = self.db().save_faces(id, version, &found)?;
+                        for (fid, crop) in face_ids.iter().zip(crops) {
+                            let _ = thumbs::save_jpeg(&image::DynamicImage::ImageRgb8(crop), &self.face_crop_path(*fid), 85);
+                        }
+                    }
+                    Err(err) => {
+                        log::warn!("volti: elemento {id} non analizzabile: {err:#}");
+                        self.db().mark_faces_done(id, version)?;
+                    }
+                }
+            }
+            // Ogni tanto si raggruppa, così le persone compaiono mentre l'analisi procede.
+            if since_cluster >= 500 {
+                self.cluster_faces()?;
+                since_cluster = 0;
+            }
+        }
+        self.cluster_faces()
+    }
+
+    /// Volti di una foto, con il ritaglio di ciascuno.
+    fn analyze_faces(&self, id: i64, models: &FaceModels) -> Result<FacesFound> {
+        let a = self.asset(id)?;
+        let (hash, ext, kind, orientation) = Self::display(&a);
+        let m = self.materialize(&hash, &ext)?;
+        let img = thumbs::render(&m.path, kind, &ext, orientation, faces::ANALYSIS_SIZE)?.to_rgb8();
+        let found = models.analyze(&img)?;
+        let crops = found.iter().map(|f| faces::crop_face(&img, f.rect.map(f64::from), FACE_CROP)).collect();
+        Ok((found, crops))
+    }
+
+    /// Raggruppa in persone i volti che non ne hanno ancora una.
+    pub fn cluster_faces(&self) -> Result<()> {
+        let vecs = self.reader().face_vectors()?;
+        let c = faces::cluster(&vecs, faces::SAME_PERSON, faces::MIN_GROUP);
+        if c.assign.is_empty() && c.new_groups.is_empty() {
+            return Ok(());
+        }
+        let now = chrono::Utc::now().timestamp();
+        self.db().apply_clusters(&c.assign, &c.new_groups, now)
+    }
+
+    /// Immagine quadrata di un volto (generata dalla miniatura se manca).
+    pub fn face_image(&self, face: i64) -> Result<PathBuf> {
+        let dest = self.face_crop_path(face);
+        if dest.exists() {
+            return Ok(dest);
+        }
+        let (asset, rect) = self.reader().face_rect(face)?.ok_or_else(|| anyhow!("volto {face} inesistente"))?;
+        let a = self.asset(asset)?;
+        let (hash, ..) = Self::display(&a);
+        let mut thumb = self.thumb_path(&hash);
+        if !thumb.exists() {
+            thumb = self.thumbnail(asset)?;
+        }
+        let img = image::open(&thumb)?.to_rgb8();
+        let crop = faces::crop_face(&img, rect, FACE_CROP);
+        thumbs::save_jpeg(&image::DynamicImage::ImageRgb8(crop), &dest, 85)?;
+        Ok(dest)
+    }
 }
+
+/// Volti trovati in una foto, con il ritaglio di ciascuno.
+type FacesFound = (Vec<faces::Face>, Vec<RgbImage>);
+
+/// Lato dei ritagli dei volti (pixel).
+const FACE_CROP: u32 = 192;
 
 /// Estensione dai primi byte del contenuto (per recuperare file senza nome).
 pub fn sniff_ext(b: &[u8]) -> Option<&'static str> {
