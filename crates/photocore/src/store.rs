@@ -426,6 +426,17 @@ pub fn full_sync(f: &fs::File) -> std::io::Result<()> {
     f.sync_all()
 }
 
+/// Come [`full_sync`], partendo dal percorso di un file già chiuso. Su Windows
+/// `FlushFileBuffers` richiede un handle aperto in scrittura (in sola lettura
+/// dà "Accesso negato", errore 5): lì il file si apre in scrittura.
+pub fn full_sync_path(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    let f = fs::File::open(path)?;
+    #[cfg(not(unix))]
+    let f = fs::File::options().write(true).open(path)?;
+    full_sync(&f)
+}
+
 /// Porta su disco il contenuto di un file appena scritto. Su macOS un
 /// `fsync` semplice (vedi [`BlobStore::durability_barrier`] per lo
 /// svuotamento della cache del disco); altrove `sync_all`.
@@ -582,7 +593,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let f = dir.path().join("x");
         std::fs::write(&f, b"1").unwrap();
-        full_sync(&File::open(&f).unwrap()).unwrap();
+        full_sync_path(&f).unwrap();
+        // Le cartelle si possono aprire e sincronizzare solo su Unix.
+        #[cfg(unix)]
         full_sync(&File::open(dir.path()).unwrap()).unwrap();
     }
 

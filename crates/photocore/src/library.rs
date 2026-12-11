@@ -140,7 +140,7 @@ impl Library {
         }
         let tmp = root.join("library.db.restore");
         std::fs::copy(&src, &tmp)?;
-        crate::store::full_sync(&std::fs::File::open(&tmp)?)?;
+        crate::store::full_sync_path(&tmp)?;
         for ext in ["-wal", "-shm"] {
             let _ = std::fs::remove_file(root.join(format!("library.db{ext}")));
         }

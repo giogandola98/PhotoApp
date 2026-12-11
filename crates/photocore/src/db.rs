@@ -572,8 +572,8 @@ impl Db {
                 "{}-wal",
                 db_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
             ));
-            if let Ok(f) = std::fs::File::open(&wal) {
-                crate::store::full_sync(&f)?;
+            if wal.exists() {
+                crate::store::full_sync_path(&wal)?;
             }
         }
         Ok(())
@@ -1764,7 +1764,7 @@ fn backup_to(conn: &Connection, dir: &Path, label: &str) -> Result<std::path::Pa
     let tmp = dir.join(format!(".library-{stamp}-{label}.tmp"));
     let _ = std::fs::remove_file(&tmp);
     conn.execute("VACUUM INTO ?1", [tmp.to_string_lossy()])?;
-    crate::store::full_sync(&std::fs::File::open(&tmp)?)?;
+    crate::store::full_sync_path(&tmp)?;
     std::fs::rename(&tmp, &dest)?;
     prune_backups(dir);
     Ok(dest)
