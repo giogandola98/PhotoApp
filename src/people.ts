@@ -2,6 +2,7 @@
 // riconoscimento e menu della persona (nome, unione, nascondi).
 import { api, h, media, type FacesStatus, type Person } from "./api";
 import { dialog } from "./dialog";
+import { errorText } from "./errors";
 import { t } from "./i18n";
 import { menu, type MenuEntry } from "./menu";
 import type { View } from "./view";
@@ -63,7 +64,7 @@ export class People {
       const head = h("div", { class: "people-head" }, h("span", { class: "people-progress muted" }),
         h("button", { class: "link", onclick: async () => {
           if (!(await dialog.confirm(t("people.disableQ"), t("people.disableMsg"), t("people.disableOk")))) return;
-          await api.facesEnable(false).catch((e) => dialog.alert(t("common.opFailed"), String(e)));
+          await api.facesEnable(false).catch((e) => dialog.alert(t("common.opFailed"), errorText(e)));
           this.show().catch(() => {});
         } }, t("people.disable")));
       people = h("div", { class: "people" }, head, h("div", { class: "people-body" }));
@@ -118,7 +119,7 @@ export class People {
       } catch (e) {
         btn.disabled = false;
         btn.textContent = t("common.retry");
-        note.textContent = String(e);
+        note.textContent = errorText(e);
       }
     });
     return h("div", { class: "empty" },
@@ -141,7 +142,7 @@ export class People {
         try {
           const id = await api.namePerson(p.id, n.trim() || null);
           if (host.view.kind === "person" && id !== p.id) host.setView({ kind: "person", id });
-        } catch (err) { void dialog.alert(t("common.opFailed"), String(err)); }
+        } catch (err) { void dialog.alert(t("common.opFailed"), errorText(err)); }
         await this.reload();
         void host.go(host.view);
       }],

@@ -3,6 +3,7 @@
 import { api, media, h, fmtFull, fmtDuration, formatBytes, fmtShot, fmtDec, fmtCoords, keyCode, type AssetDetail, type Editor } from "./api";
 import { icon } from "./icons";
 import { dialog } from "./dialog";
+import { errorText } from "./errors";
 import { t, type Key } from "./i18n";
 import { askDate } from "./dates";
 import { GlRenderer, DEFAULT_ADJ, FULL_CROP, SLIDERS, parseAdj, isIdentity, cloneAdj, type Adjustments } from "./editor";
@@ -64,8 +65,8 @@ export class Viewer {
   peek: (id: number) => { takenAt: number; ver: number } | null = () => null;
 
   constructor() {
-    this.title = h("div", { class: "v-title" });
-    this.favBtn = h("button", { class: "icon-btn", title: t("v.favorite"), onclick: () => this.toggleFav() }, icon("heart"));
+    this.title = h("div", { class: "v-title", id: "v-title" });
+    this.favBtn = h("button", { class: "icon-btn", title: t("v.favorite"), "aria-pressed": "false", onclick: () => this.toggleFav() }, icon("heart"));
     this.trashBtn = h("button", { class: "icon-btn", title: t("common.delete"), onclick: () => this.trash() }, icon("trash"));
     const top = h("div", { class: "v-top", "data-tauri-drag-region": "" },
       h("button", { class: "icon-btn back", title: t("v.back"), onclick: () => this.close() }, icon("back"), t("nav.library")),
@@ -79,9 +80,10 @@ export class Viewer {
     );
     this.stage = h("div", { class: "v-stage" });
     this.side = h("div", { class: "v-side" });
-    const prev = h("button", { class: "v-nav left", onclick: () => this.go(-1) }, icon("back", 26));
-    const next = h("button", { class: "v-nav right", onclick: () => this.go(1) }, icon("back", 26));
-    this.el = h("div", { class: "viewer hidden" }, top, h("div", { class: "v-body" }, h("div", { class: "v-main" }, this.stage, prev, next), this.side));
+    const prev = h("button", { class: "v-nav left", "aria-label": t("v.prev"), onclick: () => this.go(-1) }, icon("back", 26));
+    const next = h("button", { class: "v-nav right", "aria-label": t("v.next"), onclick: () => this.go(1) }, icon("back", 26));
+    // Finestra modale per i lettori di schermo: il nome è il titolo (data e file).
+    this.el = h("div", { class: "viewer hidden", role: "dialog", "aria-modal": "true", "aria-labelledby": "v-title", tabindex: "-1" }, top, h("div", { class: "v-body" }, h("div", { class: "v-main" }, this.stage, prev, next), this.side));
     // Fase di cattura: quando il visualizzatore è aperto, i tasti non
     // arrivano alla griglia sottostante.
     window.addEventListener("keydown", (e) => this.onKey(e), true);
@@ -103,7 +105,31 @@ export class Viewer {
     this.changes = new Map();
     this.dropCache();
     this.el.classList.remove("hidden");
+    this.setBackgroundInert(true);
+    this.el.focus();
     this.load();
+  }
+
+  /** Elementi resi inerti all'apertura: alla chiusura si ripristinano solo loro. */
+  private madeInert: HTMLElement[] = [];
+
+  /**
+   * Il resto dell'app sotto il visualizzatore: né tastiera né lettori di
+   * schermo lo raggiungono. Restano attivi i lavori in corso (pulsante Stop)
+   * e gli avvisi; un elemento già inerte per altri motivi resta com'era.
+   */
+  private setBackgroundInert(on: boolean) {
+    if (!on) {
+      for (const el of this.madeInert) el.inert = false;
+      this.madeInert = [];
+      return;
+    }
+    for (const c of this.el.parentElement?.children ?? []) {
+      const el = c as HTMLElement;
+      if (el === this.el || el.inert || el.matches(".panels, .warnings, .live-region")) continue;
+      el.inert = true;
+      this.madeInert.push(el);
+    }
   }
 
   /** Chiude il visualizzatore; se le modifiche non si salvano resta aperto (non si perdono). */
@@ -119,6 +145,9 @@ export class Viewer {
     this.loadToken++; // annulla i caricamenti in corso
     clearTimeout(this.fullTimer);
     this.el.classList.add("hidden");
+    this.setBackgroundInert(false);
+    clearTimeout(this.liveTimer);
+    this.live.textContent = "";
     this.clearStage();
     this.gl?.release();
     this.setMode("none");
@@ -149,7 +178,7 @@ export class Viewer {
     e.imgP = detailP.then(async (d) => {
       e.detail = d;
       if (d.kind === "video") { e.ready = true; return null; }
-      const img = h("img", { crossOrigin: "anonymous", draggable: "false" });
+      const img = h("img", { crossOrigin: "anonymous", draggable: "false", alt: altText(d) });
       img.decoding = "async";
       img.src = media.view(d.id, d.edited_hash ?? "");
       e.img = img;
@@ -233,6 +262,7 @@ export class Viewer {
   }
 
   private setTitle(takenAt: number, file: string | null) {
+    this.announcePosition();
     this.title.replaceChildren(
       h("div", { class: "v-date" }, fmtFull(takenAt)),
       h("div", { class: "v-sub" }, file === null
@@ -241,13 +271,24 @@ export class Viewer {
     );
   }
 
+  /** Regione annunciata dai lettori di schermo: "n di N", dopo una breve pausa (tasto tenuto premuto). */
+  private live = h("div", { class: "live-region sr-only", role: "status", "aria-live": "polite", "aria-atomic": "true" });
+  private liveTimer = 0;
+  private announcePosition() {
+    clearTimeout(this.liveTimer);
+    if (!this.live.isConnected) document.body.append(this.live);
+    this.liveTimer = window.setTimeout(() => {
+      this.live.textContent = t("v.positionShort", { index: this.index + 1, total: this.ids.length });
+    }, 400);
+  }
+
   private async load() {
     clearTimeout(this.fullTimer);
     const token = ++this.loadToken;
     try {
       await this.loadInner(token);
     } catch (e) {
-      if (token === this.loadToken) this.clearStage(h("div", { class: "v-error" }, t("v.openFailed", { error: String(e) })));
+      if (token === this.loadToken) this.clearStage(h("div", { class: "v-error" }, t("v.openFailed", { error: errorText(e) })));
     }
   }
 
@@ -265,8 +306,7 @@ export class Viewer {
     this.cropping = false;
     this.resetZoom();
     this.setTitle(a.taken_at, a.filename);
-    this.favBtn.replaceChildren(icon(a.favorite ? "heartFill" : "heart"));
-    this.favBtn.classList.toggle("on", a.favorite);
+    this.paintFav(a.favorite);
 
     if (a.kind === "video") {
       const v = h("video", { src: media.video(a.id), controls: true, autoplay: true, playsInline: true });
@@ -298,9 +338,10 @@ export class Viewer {
   }
 
   private addLive(videoId: number) {
-    const badge = h("button", { class: "live-badge", title: t("v.liveHold") }, icon("live", 14), "LIVE");
+    const badge = h("button", { class: "live-badge", title: t("v.liveHold"), "aria-label": t("v.liveLabel") }, icon("live", 14), "LIVE");
     let video: HTMLVideoElement | null = null;
     const play = () => {
+      if (video) return;
       video = h("video", { src: media.video(videoId), autoplay: true, muted: false, playsInline: true, class: "live-video" });
       video.addEventListener("ended", stop);
       this.stage.append(video);
@@ -309,6 +350,11 @@ export class Viewer {
     badge.addEventListener("mousedown", play);
     badge.addEventListener("mouseup", stop);
     badge.addEventListener("mouseleave", stop);
+    // Da tastiera come con il mouse: Invio o Spazio tenuti premuti.
+    const isPlayKey = (e: KeyboardEvent) => e.key === "Enter" || e.key === " ";
+    badge.addEventListener("keydown", (e) => { if (isPlayKey(e)) { e.preventDefault(); if (!e.repeat) play(); } });
+    badge.addEventListener("keyup", (e) => { if (isPlayKey(e)) { e.preventDefault(); stop(); } });
+    badge.addEventListener("blur", stop);
     this.stage.append(badge);
   }
 
@@ -361,7 +407,7 @@ export class Viewer {
           else if (f.person_id !== null && !f.name) await api.namePerson(f.person_id, n);
           else await api.setFacePerson(f.id, null, n);
           this.mark(id, "other");
-        } catch (e) { dialog.alert(t("common.opFailed"), String(e)); }
+        } catch (e) { dialog.alert(t("common.opFailed"), errorText(e)); }
         this.renderFaces(id, box);
       });
       return chip;
@@ -381,7 +427,7 @@ export class Viewer {
         const ti = title.value.trim() || null, c = caption.value.trim() || null;
         if (ti === (a.title ?? null) && c === (a.caption ?? null)) return;
         try { await api.setText(a.id, ti, c); a.title = ti; a.caption = c; this.mark(a.id, "other"); }
-        catch (e) { dialog.alert(t("info.saveFailed"), String(e)); }
+        catch (e) { dialog.alert(t("info.saveFailed"), errorText(e)); }
       };
       title.addEventListener("change", saveText);
       caption.addEventListener("change", saveText);
@@ -428,7 +474,7 @@ export class Viewer {
         // Versione modificata in Apple Foto: si può tornare all'originale (e viceversa).
         const showingEdit = a.edited_hash !== null;
         geo.append(h("button", { class: "btn", onclick: async () => {
-          try { await api.setUseOriginal(a.id, showingEdit); } catch (e) { dialog.alert(t("common.opFailed"), String(e)); return; }
+          try { await api.setUseOriginal(a.id, showingEdit); } catch (e) { dialog.alert(t("common.opFailed"), errorText(e)); return; }
           this.mark(a.id, "edit");
           this.invalidate(a.id);
           this.load();
@@ -467,7 +513,7 @@ export class Viewer {
     angle.addEventListener("dblclick", () => { this.adj.angle = 0; angle.value = "0"; angleVal.textContent = deg(0); this.redraw(); });
     const ratios = h("div", { class: "ratio-row" });
     for (const [label, r] of RATIOS) {
-      ratios.append(h("button", { class: `chip${this.cropRatio === r ? " on" : ""}`, onclick: () => { this.cropRatio = r; this.applyRatio(); this.renderSide(); } }, label.includes(".") ? t(label as Key) : label));
+      ratios.append(h("button", { class: `chip${this.cropRatio === r ? " on" : ""}`, "aria-pressed": String(this.cropRatio === r), onclick: () => { this.cropRatio = r; this.applyRatio(); this.renderSide(); } }, label.includes(".") ? t(label as Key) : label));
     }
     panel.append(
       h("h4", {}, t("edit.crop")),
@@ -494,7 +540,7 @@ export class Viewer {
     if (this.editors.length) {
       const ext = h("div", { class: "side-actions" });
       for (const ed of this.editors) {
-        ext.append(h("button", { class: "btn", onclick: () => api.openInEditor(a.id, ed.id).catch((e) => dialog.alert(t("edit.openFailed", { name: ed.name }), String(e))) }, t("edit.openIn", { name: ed.name })));
+        ext.append(h("button", { class: "btn", onclick: () => api.openInEditor(a.id, ed.id).catch((e) => dialog.alert(t("edit.openFailed", { name: ed.name }), errorText(e))) }, t("edit.openIn", { name: ed.name })));
       }
       panel.append(h("h4", {}, t("edit.external")), ext);
     } else if (a.kind === "raw") {
@@ -718,7 +764,7 @@ export class Viewer {
     try {
       await api.setAdjustments(a.id, json);
     } catch (e) {
-      await dialog.alert(t("edit.saveFailed"), String(e));
+      await dialog.alert(t("edit.saveFailed"), errorText(e));
       return false;
     }
     a.adjustments = json;
@@ -732,7 +778,7 @@ export class Viewer {
     const r = await pickLocation(a.lat, a.lon);
     if (r === null) return;
     const [lat, lon] = r === "remove" ? [null, null] : r;
-    try { await api.setLocation([a.id], lat, lon); } catch (e) { dialog.alert(t("info.locationFailed"), String(e)); return; }
+    try { await api.setLocation([a.id], lat, lon); } catch (e) { dialog.alert(t("info.locationFailed"), errorText(e)); return; }
     a.lat = lat; a.lon = lon;
     this.mark(a.id, "other");
     this.renderSide();
@@ -742,7 +788,7 @@ export class Viewer {
     const a = this.cur!;
     const ts = await askDate(a.taken_at);
     if (ts === null) return;
-    try { await api.setTakenAt([a.id], ts); } catch (e) { dialog.alert(t("date.saveFailed"), String(e)); return; }
+    try { await api.setTakenAt([a.id], ts); } catch (e) { dialog.alert(t("date.saveFailed"), errorText(e)); return; }
     a.taken_at = ts;
     this.mark(a.id, "date");
     if (this.cur !== a) return;
@@ -750,13 +796,18 @@ export class Viewer {
     this.renderSide();
   }
 
+  private paintFav(on: boolean) {
+    this.favBtn.replaceChildren(icon(on ? "heartFill" : "heart"));
+    this.favBtn.classList.toggle("on", on);
+    this.favBtn.setAttribute("aria-pressed", String(on));
+  }
+
   private async toggleFav() {
     const a = this.cur;
     if (!a) return;
     const paint = () => {
       if (this.cur?.id !== a.id) return; // nel frattempo si è passati a un'altra foto
-      this.favBtn.replaceChildren(icon(a.favorite ? "heartFill" : "heart"));
-      this.favBtn.classList.toggle("on", a.favorite);
+      this.paintFav(a.favorite);
     };
     a.favorite = !a.favorite;
     paint();
@@ -766,7 +817,7 @@ export class Viewer {
     } catch (e) {
       a.favorite = !a.favorite;
       paint();
-      dialog.alert(t("v.favFailed"), String(e));
+      dialog.alert(t("v.favFailed"), errorText(e));
     }
   }
 
@@ -775,7 +826,7 @@ export class Viewer {
     const a = this.cur;
     if (!a || this.inTrash || this.trashing) return;
     this.trashing = true;
-    try { await api.trash([a.id]); } catch (e) { dialog.alert(t("v.deleteFailed"), String(e)); return; } finally { this.trashing = false; }
+    try { await api.trash([a.id]); } catch (e) { dialog.alert(t("v.deleteFailed"), errorText(e)); return; } finally { this.trashing = false; }
     this.mark(a.id, "trash");
     this.invalidate(a.id);
     // Nel frattempo si può essere passati ad altro: si toglie per id.
@@ -792,10 +843,14 @@ export class Viewer {
   private onKey(e: KeyboardEvent) {
     if (!this.isOpen) return;
     const target = e.target as HTMLElement;
-    // Campi di testo e dialoghi gestiscono i propri tasti.
-    if (target.closest?.("input:not([type=range]),textarea,select,[contenteditable],.dlg-back") || document.querySelector(".dlg-back")) return;
+    // Campi di testo e dialoghi gestiscono i propri tasti; il pulsante Live
+    // Invio e Spazio (riproduzione tenendoli premuti); i lavori in corso e
+    // gli avvisi (fuori dal visualizzatore) i loro.
+    if (target.closest?.("input:not([type=range]),textarea,select,[contenteditable],.dlg-back,.panels,.warnings") || document.querySelector(".dlg-back")) return;
+    if (target.closest?.(".live-badge") && (e.key === "Enter" || e.key === " ")) return;
     e.stopPropagation();
     if (e.metaKey || e.ctrlKey || e.altKey) return;
+    const onRange = target.matches?.("input[type=range]") ?? false;
     // Lettere anche con tastiere non latine (keyCode); i simboli dello zoom per carattere.
     const zoomBy = (k: number) => { const r = this.stage.getBoundingClientRect(); this.zoomAt(this.zoom * k, r.left + r.width / 2, r.top + r.height / 2); };
     switch (e.key === "+" || e.key === "=" ? "Equal" : e.key === "-" ? "Minus" : keyCode(e)) {
@@ -803,8 +858,9 @@ export class Viewer {
       case "Equal": case "NumpadAdd": zoomBy(1.5); break;
       case "Minus": case "NumpadSubtract": zoomBy(1 / 1.5); break;
       case "Digit0": case "Numpad0": this.resetZoom(); break;
-      case "ArrowLeft": if (this.zoom === 1) void this.go(-1, e.repeat); break;
-      case "ArrowRight": if (this.zoom === 1) void this.go(1, e.repeat); break;
+      // Sui cursori le frecce cambiano il valore, non la foto.
+      case "ArrowLeft": if (onRange) return; if (this.zoom === 1) void this.go(-1, e.repeat); break;
+      case "ArrowRight": if (onRange) return; if (this.zoom === 1) void this.go(1, e.repeat); break;
       case "KeyF": void this.toggleFav(); break;
       case "KeyI": this.setMode(this.mode === "info" ? "none" : "info"); break;
       case "KeyE": this.setMode(this.mode === "edit" ? "none" : "edit"); break;
@@ -813,6 +869,17 @@ export class Viewer {
     }
     e.preventDefault();
   }
+}
+
+/**
+ * Testo alternativo della foto: titolo o didascalia scritti dall'utente,
+ * altrimenti data e luogo (il nome del file non descrive la foto).
+ */
+function altText(d: AssetDetail): string {
+  const own = d.title?.trim() || d.caption?.trim();
+  if (own) return own;
+  const place = d.lat != null && d.lon != null ? fmtCoords(d.lat, d.lon) : "";
+  return [fmtFull(d.taken_at), place].filter(Boolean).join(" · ");
 }
 
 /**

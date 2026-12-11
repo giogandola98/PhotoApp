@@ -32,9 +32,19 @@ pub struct Adjustments {
 impl Adjustments {
     pub fn parse(json: &str) -> Option<Self> {
         let mut a: Self = serde_json::from_str(json).ok()?;
-        a.angle = if a.angle.is_finite() { a.angle.clamp(-45.0, 45.0) } else { 0.0 };
+        a.angle = if a.angle.is_finite() {
+            a.angle.clamp(-45.0, 45.0)
+        } else {
+            0.0
+        };
         a.crop = a.crop.filter(|&[x, y, w, h]| {
-            [x, y, w, h].iter().all(|v| v.is_finite()) && w >= 0.01 && h >= 0.01 && x >= 0.0 && y >= 0.0 && x + w <= 1.0001 && y + h <= 1.0001
+            [x, y, w, h].iter().all(|v| v.is_finite())
+                && w >= 0.01
+                && h >= 0.01
+                && x >= 0.0
+                && y >= 0.0
+                && x + w <= 1.0001
+                && y + h <= 1.0001
         });
         Some(a)
     }
@@ -62,11 +72,19 @@ fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 fn to_lin(c: f32) -> f32 {
-    if c < 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+    if c < 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
 }
 fn to_srgb(c: f32) -> f32 {
     let c = c.max(0.0);
-    if c < 0.0031308 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 }
+    if c < 0.0031308 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
 }
 fn luma(p: [f32; 3]) -> f32 {
     0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2]
@@ -91,7 +109,11 @@ impl Params {
         let gain = a.exposure.exp2();
         let contrast = a.contrast / 100.0;
         Params {
-            wb_gain: [(1.0 + temp * 0.25) * gain, (1.0 - tint * 0.2) * gain, (1.0 - temp * 0.25) * gain],
+            wb_gain: [
+                (1.0 + temp * 0.25) * gain,
+                (1.0 - tint * 0.2) * gain,
+                (1.0 - temp * 0.25) * gain,
+            ],
             shadows: a.shadows / 100.0,
             highlights: a.highlights / 100.0,
             whites: a.whites / 100.0,
@@ -117,8 +139,16 @@ fn pixel(rgb: [u8; 3], u: f32, v: f32, k: &Params, lut: &[f32; 256]) -> [u8; 3] 
     let wh = smoothstep(0.75, 1.0, l);
     for c in p.iter_mut() {
         *c *= 1.0 + sh * k.shadows * 0.8;
-        *c += if k.highlights < 0.0 { *c * hi * k.highlights * 0.5 } else { (1.0 - *c) * hi * k.highlights * 0.4 };
-        *c += if k.whites > 0.0 { (1.0 - *c) * wh * k.whites * 0.6 } else { *c * wh * k.whites * 0.4 };
+        *c += if k.highlights < 0.0 {
+            *c * hi * k.highlights * 0.5
+        } else {
+            (1.0 - *c) * hi * k.highlights * 0.4
+        };
+        *c += if k.whites > 0.0 {
+            (1.0 - *c) * wh * k.whites * 0.6
+        } else {
+            *c * wh * k.whites * 0.4
+        };
         *c += bl * k.blacks * 0.08;
         *c = (*c - 0.5) * k.contrast_k + 0.5;
     }
@@ -146,7 +176,12 @@ fn sample(src: &RgbImage, u: f32, v: f32) -> [u8; 3] {
     let (x0, y0) = (x.floor() as u32, y.floor() as u32);
     let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
     let (fx, fy) = (x - x0 as f32, y - y0 as f32);
-    let (a, b, c, d) = (src.get_pixel(x0, y0).0, src.get_pixel(x1, y0).0, src.get_pixel(x0, y1).0, src.get_pixel(x1, y1).0);
+    let (a, b, c, d) = (
+        src.get_pixel(x0, y0).0,
+        src.get_pixel(x1, y0).0,
+        src.get_pixel(x0, y1).0,
+        src.get_pixel(x1, y1).0,
+    );
     let mut o = [0u8; 3];
     for i in 0..3 {
         let top = a[i] as f32 * (1.0 - fx) + b[i] as f32 * fx;
@@ -176,38 +211,40 @@ pub fn apply(img: &DynamicImage, a: &Adjustments) -> RgbImage {
     }
     let params = Params::new(a);
     let mut out = RgbImage::new(out_w, out_h);
-    out.par_chunks_mut(out_w as usize * 3).enumerate().for_each(|(y, row)| {
-        for x in 0..out_w as usize {
-            // Stessa mappatura dello shader (sourceUv in editor.ts).
-            let qu = (x as f32 + 0.5) / out_w as f32;
-            let qv = (y as f32 + 0.5) / out_h as f32;
-            let (mut tu, mut tv) = (cx + qu * cw, cy + qv * ch);
-            if straight {
-                let (px, py) = ((tu - 0.5) * aspect, tv - 0.5);
-                let (rx, ry) = ((cos * px + sin * py) / fill, (-sin * px + cos * py) / fill);
-                tu = rx / aspect + 0.5;
-                tv = ry + 0.5;
+    out.par_chunks_mut(out_w as usize * 3)
+        .enumerate()
+        .for_each(|(y, row)| {
+            for x in 0..out_w as usize {
+                // Stessa mappatura dello shader (sourceUv in editor.ts).
+                let qu = (x as f32 + 0.5) / out_w as f32;
+                let qv = (y as f32 + 0.5) / out_h as f32;
+                let (mut tu, mut tv) = (cx + qu * cw, cy + qv * ch);
+                if straight {
+                    let (px, py) = ((tu - 0.5) * aspect, tv - 0.5);
+                    let (rx, ry) = ((cos * px + sin * py) / fill, (-sin * px + cos * py) / fill);
+                    tu = rx / aspect + 0.5;
+                    tv = ry + 0.5;
+                }
+                if a.flip {
+                    tu = 1.0 - tu;
+                }
+                let (su, sv) = match a.rot {
+                    90 => (tv, 1.0 - tu),
+                    180 => (1.0 - tu, 1.0 - tv),
+                    270 => (1.0 - tv, tu),
+                    _ => (tu, tv),
+                };
+                let px = if straight {
+                    sample(&src, su, sv)
+                } else {
+                    let sx = ((su * w as f32) as u32).min(w - 1);
+                    let sy = ((sv * h as f32) as u32).min(h - 1);
+                    src.get_pixel(sx, sy).0
+                };
+                let o = pixel(px, su, sv, &params, &lut);
+                row[x * 3..x * 3 + 3].copy_from_slice(&o);
             }
-            if a.flip {
-                tu = 1.0 - tu;
-            }
-            let (su, sv) = match a.rot {
-                90 => (tv, 1.0 - tu),
-                180 => (1.0 - tu, 1.0 - tv),
-                270 => (1.0 - tv, tu),
-                _ => (tu, tv),
-            };
-            let px = if straight {
-                sample(&src, su, sv)
-            } else {
-                let sx = ((su * w as f32) as u32).min(w - 1);
-                let sy = ((sv * h as f32) as u32).min(h - 1);
-                src.get_pixel(sx, sy).0
-            };
-            let o = pixel(px, su, sv, &params, &lut);
-            row[x * 3..x * 3 + 3].copy_from_slice(&o);
-        }
-    });
+        });
     out
 }
 
@@ -217,7 +254,9 @@ mod tests {
 
     #[test]
     fn identity_keeps_pixels() {
-        let img = DynamicImage::ImageRgb8(RgbImage::from_fn(8, 4, |x, y| image::Rgb([x as u8 * 30, y as u8 * 60, 128])));
+        let img = DynamicImage::ImageRgb8(RgbImage::from_fn(8, 4, |x, y| {
+            image::Rgb([x as u8 * 30, y as u8 * 60, 128])
+        }));
         let out = apply(&img, &Adjustments::default());
         for (a, b) in out.pixels().zip(img.to_rgb8().pixels()) {
             for i in 0..3 {
@@ -229,7 +268,11 @@ mod tests {
     #[test]
     fn rotation_swaps_dimensions_and_exposure_brightens() {
         let img = DynamicImage::ImageRgb8(RgbImage::from_pixel(6, 3, image::Rgb([100, 100, 100])));
-        let a = Adjustments { rot: 90, exposure: 1.0, ..Default::default() };
+        let a = Adjustments {
+            rot: 90,
+            exposure: 1.0,
+            ..Default::default()
+        };
         let out = apply(&img, &a);
         assert_eq!(out.dimensions(), (3, 6));
         assert!(out.get_pixel(1, 1).0[0] > 120);
@@ -238,19 +281,36 @@ mod tests {
     #[test]
     fn crop_and_straighten() {
         // Metà sinistra nera, metà destra bianca.
-        let img = DynamicImage::ImageRgb8(RgbImage::from_fn(200, 100, |x, _| image::Rgb(if x < 100 { [0; 3] } else { [255; 3] })));
-        let a = Adjustments { crop: Some([0.5, 0.0, 0.5, 1.0]), ..Default::default() };
+        let img = DynamicImage::ImageRgb8(RgbImage::from_fn(200, 100, |x, _| {
+            image::Rgb(if x < 100 { [0; 3] } else { [255; 3] })
+        }));
+        let a = Adjustments {
+            crop: Some([0.5, 0.0, 0.5, 1.0]),
+            ..Default::default()
+        };
         let out = apply(&img, &a);
         assert_eq!(out.dimensions(), (100, 100));
-        assert!(out.pixels().all(|p| p.0[0] > 200), "resta solo la metà bianca");
+        assert!(
+            out.pixels().all(|p| p.0[0] > 200),
+            "resta solo la metà bianca"
+        );
         // Raddrizzando, nessun angolo vuoto: i bordi hanno ancora contenuto.
-        let a = Adjustments { angle: 10.0, ..Default::default() };
+        let a = Adjustments {
+            angle: 10.0,
+            ..Default::default()
+        };
         let out = apply(&img, &a);
         assert_eq!(out.dimensions(), (200, 100));
         assert!(out.get_pixel(0, 0).0[0] < 50 && out.get_pixel(199, 99).0[0] > 200);
         // JSON dell'editor.
         let p = Adjustments::parse(r#"{"angle":3.5,"crop":[0.1,0.1,0.8,0.8]}"#).unwrap();
         assert_eq!(p.crop, Some([0.1, 0.1, 0.8, 0.8]));
-        assert!(Adjustments::parse(r#"{"crop":[0.5,0.5,0.9,0.9]}"#).unwrap().crop.is_none(), "ritaglio fuori dai bordi scartato");
+        assert!(
+            Adjustments::parse(r#"{"crop":[0.5,0.5,0.9,0.9]}"#)
+                .unwrap()
+                .crop
+                .is_none(),
+            "ritaglio fuori dai bordi scartato"
+        );
     }
 }

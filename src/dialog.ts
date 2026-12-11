@@ -28,6 +28,8 @@ interface DialogSpec<T> {
 
 /** Finestre aperte, l'ultima sopra: solo quella risponde ai tasti. */
 const stack: { box: HTMLElement; key: (e: KeyboardEvent) => void }[] = [];
+/** Per gli id di titolo e messaggio di ogni finestra. */
+let dialogSeq = 0;
 document.addEventListener("keydown", (e) => stack[stack.length - 1]?.key(e), true);
 
 const FOCUSABLE = "button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex='-1'])";
@@ -53,9 +55,11 @@ function custom<T>(spec: DialogSpec<T> | ((close: (v: T) => void) => DialogSpec<
     const s = typeof spec === "function" ? spec(close) : spec;
     const buttons = s.buttons.map((b) => !b || b instanceof HTMLElement ? b
       : h("button", { class: `btn${b.primary ? " primary" : ""}${b.danger ? " danger" : ""}`, onclick: () => close(b.value) }, b.label));
-    const box = h("div", { class: `dlg${s.cls ? ` ${s.cls}` : ""}`, role: "dialog", "aria-modal": "true" },
-      h("h3", {}, s.title),
-      s.message ? h("p", { class: "dlg-msg" }, s.message) : null,
+    // Titolo e messaggio danno nome e descrizione alla finestra (lettori di schermo).
+    const id = `dlg-${++dialogSeq}`;
+    const box = h("div", { class: `dlg${s.cls ? ` ${s.cls}` : ""}`, role: "dialog", "aria-modal": "true", "aria-labelledby": `${id}-t`, "aria-describedby": s.message ? `${id}-m` : null },
+      h("h3", { id: `${id}-t` }, s.title),
+      s.message ? h("p", { class: "dlg-msg", id: `${id}-m` }, s.message) : null,
       ...(s.body ?? []),
       h("div", { class: "dlg-buttons" }, ...buttons),
     );

@@ -1,0 +1,426 @@
+# PhotoApp v0.1.6 — piano di implementazione
+
+Piano scritto con Fable il 2026-12-11 sul codice v0.1.4 + lavoro v0.1.5. Dimensioni di
+crate e modelli sono stime: vanno confermate negli spike indicati.
+
+## Decisioni prese
+
+| Domanda | Decisione |
+|---|---|
+| Forma del rilascio | Tutto nella 0.1.6, come chiesto dall'utente; release solo dopo la full review obbligatoria (vedi `CLAUDE.md`) |
+| Backup solo con l'app aperta | Sì, con avvisi quando la copia è vecchia |
+| Rilettura di verifica per SFTP/FTPS | Attiva di default, con l'opzione "fidati del trasferimento (più veloce)"; FTP in chiaro sempre riletto |
+| Import da dispositivo su Windows (WPD) | Rinviato alla 0.1.7. Nella 0.1.6: volumi con DCIM ovunque, iPhone diretto su macOS, gvfs su Linux |
+| XMP all'export | `dc:subject` = parole chiave vere; album come `Albums|<nome>` con opzione (attiva per Esporta libreria); preferiti come 5 stelle solo se rating 0 e opzione attiva |
+| Modello per la ricerca | CLIP ViT-B/32 + text tower multilingue (int8 se lo spike lo consente), su `tract`, con `candle` come ripiego |
+| Richieste del Portachiavi dopo ogni aggiornamento (firma ad-hoc) | Accettate e documentate |
+| Fuori dalla 0.1.6 | Presentazione, ritaglio video, firma Apple |
+
+## 0. Stato di partenza
+
+- **Catalogo** (`crates/photocore/src/db.rs`):
+  - `SCHEMA_VERSION = 4`; `MIGRATIONS` è una lista solo in aggiunta, eseguita dentro un unico `atomic`.
+  - Prima di migrare si fa il backup `prima-della-vN`, dopo si esegue `VACUUM`; un catalogo più nuovo della build viene rifiutato.
+  - `Db.conn` è privato.
+- **Library**:
+  - un writer e tre reader;
+  - `store_gate` è un RwLock: l'import lo prende condiviso, la purge esclusivo.
+- **Blob store**: indirizzato per BLAKE3 dei byte originali; codec `raw`, `zstd` o `jxl`.
+- **Analisi volti**: `Library::scan_faces` è il modello per l'indicizzazione in background (lotti, metà dei core, versione in `assets.faces_ver`).
+- **Download dei modelli**: `src-tauri/src/faces.rs`, bloccati con BLAKE3, oggi tutto in memoria con limite di 64 MB.
+- **Shell**:
+  - `AppState` ha un atomic per ogni lavoro;
+  - `maintenance()` gira all'apertura;
+  - il menu nativo è solo macOS e ha un'unica voce custom.
+- **Frontend**:
+  - `main.ts` è grande; `importMenu()` mescola import, verifica, export, backup e aggiornamenti;
+  - le viste seguono il modello di `People`;
+  - nel record da 16 byte della griglia sono liberi il byte 15 e i bit dei flag 4–7.
+- **Regolazioni**: una stringa JSON per asset. `set_taken_at` e `set_location` lavorano già su più foto.
+- **XMP**: scritto solo all'export, mai letto.
+- **CI**: esegue `cargo audit`, quindi ogni nuovo crate deve passarlo.
+
+Nella v0.1.5 `SCHEMA_VERSION` resta 4 (le tabelle `damaged` e `pending_deletes` sono nello schema base): la prossima migrazione è la v5.
+
+## 1. Decisioni trasversali
+
+### 1.1 Una sola migrazione v5, congelata, fatta per prima
+- **`assets`**: nuove colonne `rating`, `phash`, `analysis_ver`, `place_id`, `country`.
+- **`albums`**: nuova colonna `rules` (NULL = album normale).
+- **Nuove tabelle**: `keywords`, `asset_keywords`, `dup_ignored`, `undo_log`, `memories`, `memory_assets`.
+- **Ricerca**: `assets_fts` ricreata con la colonna `keywords` e i trigger nuovi.
+- **Indici**:
+  - parziale su `rating > 0`;
+  - `asset_keywords(keyword_id, asset_id)`;
+  - `assets(place_id)`.
+- **`meta.library_id`** (UUID): impostato all'apertura se manca.
+- **Regola**: una volta fatto il merge, la v5 non si tocca più; le correzioni vanno in v6. Il downgrade si fa con il backup `prima-della-v5`.
+
+### 1.2 Punti di aggancio, per non far collidere gli agenti
+- **`db.rs`**: `conn` diventa `pub(crate)`; le query di ogni funzione vivono nel proprio modulo (`keywords.rs`, `smart.rs`, `undo.rs`, `dupes.rs`, `memories.rs`).
+- **`src-tauri`**:
+  - un modulo di comandi per ogni funzione;
+  - righe già predisposte in `generate_handler!`;
+  - `AppState.jobs: JobRegistry` per i lavori in background: backup, analisi, import da dispositivo.
+- **i18n**: sezioni predisposte con prefissi riservati: `bk.`, `opt.`, `batch.`, `dup.`, `smart.`, `search.`, `kw.`, `dev.`, `mem.`.
+- **Frontend**:
+  - varianti di `View`: `smart`, `duplicates`, `memories`, `memory`;
+  - un registro delle sezioni della barra laterale;
+  - l'evento generico `menu-action`.
+
+### 1.3 Gli indici rigenerabili stanno fuori dal catalogo
+Restano fuori dai backup del catalogo, sono indicizzati per hash e quindi non si sfasano dopo un ripristino:
+- `<libreria>/backup/state.db`: stato della copia di sicurezza;
+- `<libreria>/index/search.db`: vettori CLIP.
+
+### 1.4 Una sola pipeline di analisi
+`scan_faces` diventa `analysis.rs`: ogni foto si decodifica una volta sola, poi girano i passaggi attivi (volti, pHash, luogo, CLIP), ognuno con il proprio marcatore di versione.
+
+## 2. Funzione 1 — Copia di sicurezza (priorità massima)
+
+### 2.1 Come è organizzata la destinazione
+**A. Specchio**: cartella locale non cifrata. La copia è una libreria apribile `<dest>/<Nome>.photoapp/` con:
+- `originals/`: i byte memorizzati, identici a quelli locali;
+- `library.db`: snapshot sostituito solo a fine giro;
+- `backups/`: snapshot datati;
+- `edits/`: solo le copie di lavoro modificate;
+- `photoapp-backup.json`: il marcatore.
+
+Restano fuori cache, log e indici.
+
+**B. Repository**: S3, FTP, FTPS, SFTP e qualsiasi destinazione cifrata:
+- `photoapp-backup.json`: il manifesto;
+- `blobs/ab/<nome>`: i blob, cifrati se richiesto;
+- `catalog/<utc>.db.zst[.age]`: gli snapshot del catalogo;
+- `index/<utc>.idx.zst[.age]`: hash, codec, dimensioni, hash dei byte caricati, registro delle eliminazioni.
+
+### 2.2 Stato e configurazione
+- **`backup/state.db`** contiene le tabelle `destinations`, `objects` (stato per blob), `runs` e `multipart`. È una cache della destinazione: con "adotta copia esistente" si ricostruisce senza ricaricare nulla.
+- **Segreti**: solo nel portachiavi del sistema, una voce per destinazione.
+- **Lo specchio esclude `backup/`**, quindi una copia aperta come libreria non può fare backup di se stessa.
+
+### 2.3 Motore
+Nuovo crate `crates/photobackup`, con API sincrona; S3 e SFTP usano internamente tokio. Trait `Remote` con `probe`, `stat`, `put_atomic`, `get`, `list`, `delete`, `rename`. Implementazioni: `fs`, `s3`, `ftp`, `sftp`, più un finto backend con iniezione di guasti per i test.
+
+Un giro di copia:
+1. **Verifica della destinazione**: il marcatore o manifesto deve avere l'id destinazione e il `library_id` attesi. Un percorso che semplicemente esiste non viene mai scritto. Se l'ultimo a scrivere non siamo noi, ci si ferma e si chiede se subentrare.
+2. **Snapshot del catalogo** con l'API di backup online e `integrity_check`. Se fallisce, il giro si interrompe.
+3. **Caricamento immediato dello snapshot** con `complete: false`.
+4. **Lista del lavoro**: i blob dello snapshot meno quelli già `done`, dai più recenti.
+5. **Per ogni blob**, con `store_gate` condiviso solo durante la lettura:
+   - verifica della sorgente (il BLAKE3 dei byte decodificati deve coincidere con il nome; altrimenti va in `damaged` e non si carica);
+   - caricamento su nome temporaneo, poi rinomina atomica o PUT;
+   - verifica della copia:
+     - fs: rilettura con `F_NOCACHE`;
+     - S3: `Content-MD5` più HEAD;
+     - FTP e SFTP: rilettura;
+   - registrazione come fatto solo dopo la verifica.
+6. **Chiusura**: snapshot finale e indice, poi il manifesto con `complete: true` per ultimo. Nello specchio, `library.db` si sostituisce solo qui.
+7. **Eliminazioni**: vedi 2.5.
+8. **Conservazione degli snapshot del catalogo**: uno al giorno per 7 giorni, poi uno a settimana per 6 settimane.
+
+Ripresa e convivenza con gli altri lavori:
+- lo stato è per singolo blob, quindi la copia riprende da dove si era fermata;
+- S3 usa il multipart sopra i 64 MB, con ripresa delle parti;
+- FTP e SFTP ricominciano solo il file in corso;
+- lavora su uno snapshot, quindi convive con import, verifica ed export;
+- si ferma prima di un cambio libreria o di un ripristino;
+- alla chiusura dell'app si annulla senza chiedere conferma, perché riprende da sola.
+
+### 2.4 Pianificazione e stato
+- **Quando parte**:
+  - dopo `maintenance()`;
+  - dopo ogni import;
+  - ogni 15 minuti;
+  - quando la destinazione torna raggiungibile (controllo leggero ogni 60 secondi).
+- Le destinazioni si copiano una alla volta, con attesa esponenziale dopo un errore.
+- **Stato per destinazione**: ultima riuscita, ultimo errore, quanto resta da copiare, livello di "vecchiaia" (oltre 7 giorni avviso, oltre 30 allarme).
+- **Dove si vede**: nelle impostazioni, in una riga disabilitata del menu Opzioni e in un avviso in fondo alla barra laterale.
+
+### 2.5 Propagazione delle eliminazioni
+- **Registro**: un blob che non è più nel catalogo riceve `missing_since`. Dopo 30 giorni viene cancellato dalla destinazione; se ricompare, il segno si toglie. Il registro sta anche nell'indice sulla destinazione.
+- **Protezione contro le cancellazioni di massa**: se un giro segnerebbe più del 5% dei blob, o più di 500, non segna nulla e chiede conferma esplicita.
+- **Mai eliminazioni** in un giro con il catalogo non integro o con originali danneggiati.
+
+### 2.6 Cartelle sincronizzate dal cloud
+- **Rilevamento**:
+  - **macOS**: `~/Library/CloudStorage/`, `~/Library/Mobile Documents/`, `~/Dropbox`, `~/OneDrive*`, oppure il flag `SF_DATALESS`;
+  - **Windows**: radici OneDrive, Dropbox, iCloud, oppure `FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS`/`OFFLINE`;
+  - **Linux**: dal nome della cartella.
+- C'è anche una casella per attivarlo o toglierlo a mano.
+- **Modalità cloud**:
+  - ogni file si rilegge una volta sola, subito dopo averlo scritto;
+  - in seguito si controlla solo con `stat`;
+  - "Verifica copia" è disattivata, con la spiegazione del perché;
+  - si sconsiglia di aprire la copia direttamente da lì.
+
+### 2.7 Cifratura
+- **Facoltativa**, spenta di default, consigliata per le destinazioni remote.
+- **Formato `age`**:
+  - un'identità X25519 per destinazione;
+  - l'identità sta nel manifesto, protetta con scrypt dalla password;
+  - i backup automatici non chiedono la password;
+  - i file si possono aprire anche con `age` o `rage`, senza PhotoApp.
+- **Nomi degli oggetti**: `keyed_blake3(name_key, hash)`, così da fuori non si capisce quali foto ci sono. Le dimensioni dei file restano visibili.
+- **Configurazione**:
+  - password inserita due volte;
+  - casella obbligatoria "se perdo la password perdo la copia";
+  - "Salva chiave di recupero…";
+  - prova di decifratura prima del primo caricamento.
+- **Una cartella locale cifrata** usa il formato repository, quindi non è una libreria apribile.
+
+### 2.8 Ripristino da copia di sicurezza
+- **Passaggi della procedura guidata** (da Opzioni e dalla schermata iniziale):
+  1. scegli la destinazione;
+  2. inserisci password o chiave di recupero;
+  3. scegli lo snapshot;
+  4. scegli una cartella nuova e vuota, con controllo dello spazio;
+  5. il download riprende da dove si è fermato;
+  6. verifica completa;
+  7. apertura e resoconto.
+- Non scrive mai dentro una libreria esistente.
+- **Se si apre uno specchio come libreria**, PhotoApp avvisa e lo "stacca" (nuovo `library_id`): da quel momento il motore non ci scrive più.
+
+### 2.9 Crate
+| Scopo | Scelta | Note |
+|---|---|---|
+| S3 | `rusty-s3` + `reqwest` già presente (rustls) | firma senza I/O, multipart, endpoint personalizzati |
+| FTP/FTPS | `suppaftp`, API sincrona, rustls | Rust puro |
+| SFTP | `russh` + `russh-sftp`, backend ring | Rust puro. Controllare `rsa` (RUSTSEC-2023-0071) con `cargo audit`; le chiavi host si fidano al primo uso e un cambio blocca |
+| Portachiavi | `keyring` v3, nativo su macOS e Windows, Secret Service su Linux | su Linux senza Secret Service: password per sessione, mai in chiaro su file |
+| Cifratura | `age` | formato standard e rivisto |
+| Checksum | `md-5` | per `Content-MD5` |
+
+Aumento stimato dell'app: circa 5–7 MB. Va misurato.
+
+### 2.10 Interfaccia
+`src/backup.ts` contiene:
+- **elenco delle destinazioni** con il loro stato;
+- **procedura guidata**: tipo, connessione (con preset per AWS, B2, Wasabi, R2, MinIO), prova di connessione, cifratura e opzioni;
+- **azioni**: copia ora, pausa, verifica copia, ripristina, rimuovi (rimuovere una destinazione non cancella mai i dati remoti);
+- **pannello di avanzamento** tramite `Jobs`.
+
+### 2.11 Rischi e come vengono evitati
+- **Originali corrotti**: verifica della sorgente prima di caricare; i blob sono immutabili.
+- **Cancellazioni a cascata**: 30 giorni di attesa, protezione contro le cancellazioni di massa, controllo di integrità.
+- **Disco sbagliato**: serve il marcatore con gli id.
+- **Due Mac sulla stessa destinazione**: subentro solo esplicito.
+- **Copie parziali**: nomi temporanei, il manifesto come ultimo passo, il flag `complete`.
+- **File del cloud riscaricati**: in modalità cloud non si rilegge.
+- **Credenziali**: solo nel portachiavi, mai nei log.
+
+### 2.12 Test
+- **Backend finto con guasti**: interruzione e ripresa a ogni passo, scrittura corrotta, upload troncato, destinazione che sparisce, protezione dalle cancellazioni di massa, tempi di attesa, adozione, subentro.
+- **fs**: lo specchio si apre e supera `verify_originals`.
+- **Server veri nella CI Linux**: MinIO, SFTP e FTP in container.
+- **Cifratura**: andata e ritorno, password sbagliata, compatibilità con la CLI `age`.
+- **Ripristino**: andata e ritorno con confronto byte per byte, ripresa dopo interruzione.
+- **Modalità cloud**: verificare che non apra file in lettura.
+- **`photoctl`**: comandi `backup` e `restore`.
+
+Stima: circa 20 giorni.
+
+## 3. Funzione 2 — Menu Opzioni
+- **Menu nativo** su tutte le piattaforme:
+  - macOS: la struttura attuale più Opzioni;
+  - Windows e Linux: File, Opzioni, Aiuto.
+- **Voci di Opzioni**:
+  - Verifica libreria…
+  - Backup del catalogo…
+  - Esporta libreria…
+  - Cerca originali non collegati…
+  - separatore
+  - Copia di sicurezza…
+  - Copia ora
+  - riga di stato, disabilitata
+  - Ripristina da copia di sicurezza…
+- **Altre posizioni**:
+  - "Controlla aggiornamenti…" va nel menu dell'app su macOS e in Aiuto altrove;
+  - Esporta libreria esce da File.
+- **Eventi**: ogni voce emette `menu-action` con il suo id.
+- **Annulla/Ripeti personalizzati**, per la funzione 3. Nei campi di testo si usa l'annulla del webview.
+- **Pulsante Importa**: restano solo "Cartella o disco…", "Libreria di Foto Apple…" e i dispositivi.
+- **Test**: ogni id del menu ha un gestore nel frontend.
+
+Stima: 3 giorni, compresi i punti di aggancio e la v5.
+
+## 4. Funzione 3 — Modifica di più foto insieme (come Lightroom)
+- **Schema**: `undo_log`, con payload JSON compresso zstd; si tengono gli ultimi 30.
+- **`apply_adjustments(ids, source_json, groups)`**: unione a livello di valori JSON, le chiavi sconosciute restano. Gruppi:
+  - Luce
+  - Bilanciamento del bianco
+  - Colore
+  - Effetti
+  - Rotazione/specchio
+  - Raddrizza
+  - Ritaglio
+- **Rotazione**: `rotate(ids, ±90)`, con la stessa matematica di ritaglio del visore, spostata in un'unica funzione Rust testata.
+- **Data, ora e luogo**: usano le funzioni esistenti.
+- **Transazioni**: ogni operazione sta in una transazione con la sua voce di annullamento.
+- **Video**: esclusi e contati nel risultato.
+- **Annulla e ripeti**: ripristinano solo dove il valore attuale è ancora quello registrato.
+- **Frontend**:
+  - copia regolazioni con Cmd/Ctrl+Shift+C;
+  - "Incolla…" con caselle per gruppo (la geometria è deselezionata di default);
+  - "Sincronizza da questa foto";
+  - rotazione di più foto insieme;
+  - "Annulla <operazione>" nel menu Modifica e un toast con Annulla;
+  - conferma sopra le 50 foto.
+
+Stima: 5 giorni.
+
+## 5. Funzione 4 — Doppioni e foto simili
+- **pHash** (DCT 32×32) e dHash scritti da noi, calcolati sulla decodifica non modificata. La ricerca è a bande, seguita dalla distanza di Hamming esatta.
+- **Categorie**:
+  - "Stessa foto, file diverso": Hamming ≤ 4 e stesse proporzioni;
+  - "Raffiche e quasi identiche": stessa fotocamera, pochi secondi di distanza, Hamming ≤ 12, oppure coseno CLIP ≥ 0,93.
+- **Esclusi** le coppie RAW+JPEG e i componenti delle Live Photo.
+- **Quale tenere, suggerito**:
+  - risoluzione più alta;
+  - poi quella con modifiche, stelline, preferito o album;
+  - poi il file più grande;
+  - poi quella importata prima.
+- **`resolve`**: unisce album, parole chiave, preferito e stelline nella foto tenuta, poi manda le altre **nel cestino**. Mai eliminazione diretta.
+- **Interfaccia**:
+  - gruppi affiancati con la foto da tenere selezionabile;
+  - "Tieni tutte";
+  - lo spazio che si libererà;
+  - "accetta i suggerimenti" solo per la categoria più sicura.
+
+Stima: 5 giorni, più 2 per la pipeline condivisa.
+
+## 6. Funzione 5 — Album smart
+- **Schema**: `albums.rules` in JSON `{match: all|any, rules: [...]}`, con un livello di gruppi annidati.
+- **Campi delle regole**:
+  - date, anche relative;
+  - preferito, tipo;
+  - fotocamera, obiettivo;
+  - persona, luogo (riquadro sulla mappa, poi città e paese);
+  - stelline, parole chiave;
+  - modificata, durata, ha posizione, tipo di file;
+  - ISO, diaframma, focale;
+  - testo;
+  - appartenenza ad album, data di import.
+- **Compilatore verso `WHERE`** con solo parametri collegati. Un campo sconosciuto dà un risultato vuoto con avviso.
+- **Interfaccia**:
+  - editor delle regole con il conteggio in tempo reale;
+  - icona propria;
+  - niente trascinamento sopra;
+  - "Converti in album normale".
+
+Stima: 4 giorni.
+
+## 7. Funzione 6 — Ricerca per contenuto (locale)
+- **Spike di 2 giorni** per scegliere il modello. Candidato preferito: CLIP ViT-B/32 + `clip-ViT-B-32-multilingual-v1` (MIT + Apache-2.0, circa 225 MB in int8). Alternative: SigLIP 2 o OpenCLIP XLM-R. Vanno confermati:
+  - che giri in tract;
+  - la qualità nelle 8 lingue;
+  - la velocità;
+  - la perdita con int8.
+- **Download generalizzato** in `src-tauri/src/models.rs`:
+  - scrive su disco in streaming con ripresa;
+  - verifica BLAKE3;
+  - scarica dalla release del progetto, con Hugging Face di riserva.
+- **Indice** in `index/search.db`: circa 51 MB ogni 100.000 foto in int8. Non entra nei backup.
+- **Indicizzazione**: un passaggio della pipeline comune, dalle foto più recenti, sospendibile.
+- **Ricerca**: confronto diretto in memoria, in pochi millisecondi. "Trova simili" viene gratis.
+- **Interfaccia**: prima i risultati per metadati, poi la sezione "Per contenuto".
+
+Stima: 8 giorni più lo spike.
+
+## 8. Funzione 7 — Stelline e parole chiave
+- **Schema**:
+  - `assets.rating` da 0 a 5;
+  - `keywords` ad albero;
+  - `asset_keywords`;
+  - colonna FTS.
+- **Gestione**: creazione, modifica, unione e rinomina; suggerimenti mentre scrivi; aggiunta e rimozione su più foto (con annulla).
+- **Lettura XMP** con `quick-xml`:
+  - file `name.xmp` e `name.ext.xmp` accanto alla foto;
+  - se c'è tempo, anche l'XMP incorporato nel file;
+  - campi `xmp:Rating`, `dc:subject`, `lr:hierarchicalSubject`, `dc:title`, `dc:description`;
+  - un XMP rovinato non fa mai fallire l'import.
+- **Foto Apple**: le parole chiave arrivano da `ZKEYWORD` e dalla tabella di collegamento, con le colonne trovate tramite `pragma_table_info`. Reimportando si aggiungono soltanto.
+- **Scrittura XMP all'export**: rating, `dc:subject` piatto, `lr:hierarchicalSubject`. Gli originali non si toccano mai.
+- **Interfaccia**:
+  - stelline nel pannello Info e nella griglia (byte 15 del record);
+  - tasti da 0 a 5;
+  - parole chiave con suggerimenti;
+  - gestore delle parole chiave;
+  - filtri.
+
+Stima: 5 giorni.
+
+## 9. Funzione 8 — Import diretto da iPhone e fotocamere
+- **Ovunque**: i volumi con una cartella DCIM compaiono nel menu Importa.
+- **macOS**:
+  - **Come**: ImageCaptureCore via `objc2-image-capture-core`; originali HEIC/HEVC non convertiti; Live Photo abbinate; `IMG_E` come versione modificata; `.AAE` ignorati; ProRAW conservato esatto.
+  - **Foto già importate**: saltate senza scaricarle, tramite `source_map` con `device:<id>` e `percorso|dimensione|data`.
+  - **Flusso**: lista, selezione, staging sul volume della libreria, `import_items`, pulizia dello staging.
+  - **Limiti**: niente "elimina dal dispositivo"; le foto che stanno solo su iCloud non sono raggiungibili, e va detto.
+- **Linux**: mount gvfs (`gphoto2:`, `mtp:`, `afc:`), senza garanzie.
+- **Windows WPD**: nella 0.1.7.
+- **File**: `src-tauri/src/devices/`, `src/devices.ts`.
+
+Stima: 7,5 giorni.
+
+## 10. Funzione 9 — Ricordi e viaggi
+- **Schema**:
+  - `assets.place_id`, `assets.country`;
+  - `memories`, con chiave da giorno di inizio e luogo, così le modifiche dell'utente sopravvivono;
+  - `memory_assets`.
+- **Gazetteer offline**:
+  - da GeoNames `cities15000`, con i nomi nelle 8 lingue, circa 2 MB;
+  - licenza CC BY 4.0: va citato in Informazioni e nel README;
+  - serve anche alla ricerca per luogo e alla regola "luogo" degli album smart.
+- **Algoritmo**:
+  - **Casa**: la zona dominante per anno.
+  - **Viaggio**: giorni consecutivi a più di circa 75 km da casa; si aggiungono le foto senza GPS di quei giorni.
+  - **Evento**: un gruppo fitto di foto a casa.
+  - L'aggiornamento è incrementale dopo ogni import.
+- **Titoli**: "Luogo, intervallo di date" con `Intl.DateTimeFormat.formatRange`.
+- **Copertina**: la foto migliore, che l'utente può cambiare.
+- **Interfaccia**: schede per anno; rinomina, cambia copertina, nascondi. Niente presentazione.
+
+Stima: 6 giorni.
+
+## 11. Accessibilità — lavori più grandi
+
+Nella review prima della 0.1.5 sono state corrette le cose rapide (etichette, `aria-pressed`, `aria-current`, barre di avanzamento, visualizzatore come finestra modale, contrasti). Restano, da fare nella 0.1.6:
+- **Griglia**: semantica `listbox`/`grid` con `aria-selected`, elemento attivo con `aria-activedescendant` (la griglia è virtualizzata: le celle fuori schermo non esistono), annuncio di posizione e totale.
+- **Menu contestuali e del tema**: `role="menu"`/`menuitem` (o `menuitemradio` per il tema), apertura da tastiera (Maiusc+F10, tasto Menu), frecce, Esc, fuoco che torna dove era.
+- **Ritaglio da tastiera**: riquadro e maniglie spostabili con le frecce (Maiusc per passi grandi), proporzione bloccata come col mouse, valori annunciati.
+- **Mappa**: segnaposti raggiungibili con Tab e attivabili con Invio, con nome (luogo e numero di foto); alternativa a elenco per chi non usa la mappa.
+- **Visualizzatore ingrandito**: con lo zoom attivo le frecce spostano la foto (Maiusc per passi grandi) invece di non fare nulla.
+- **Scorciatoie di un solo tasto** (F, I, E, Canc…): limitate al visualizzatore e alla griglia con il fuoco, mai mentre un altro controllo lo ha; un'opzione per disattivarle (WCAG 2.1.4).
+
+Stima: 4 giorni.
+
+## 12. Fasi
+
+| Fase | Contenuto | Dipende da | Giorni |
+|---|---|---|---|
+| 1 | Menu Opzioni, punti di aggancio, v5, `JobRegistry`, `menu-action` | v0.1.5 | 3 |
+| 2 | Copia di sicurezza: motore, specchio, cartelle cloud, pianificazione, stato, attesa sulle eliminazioni, `photoctl backup` | 1 | 7 |
+| 3 | Copia di sicurezza: S3, SFTP, FTP/FTPS, portachiavi, cifratura, ripristino | 2 | 13 |
+| 4 | Modifica di più foto e annulla | 1 | 5 |
+| 5 | Stelline e parole chiave | 1 | 5 |
+| 6 | Album smart | 1 (e 5 per stelline e parole chiave) | 4 |
+| 7 | Pipeline di analisi, pHash, doppioni | 1 | 7 |
+| 8 | Ricerca per contenuto | 7 | 10 |
+| 9 | Import da dispositivo | 1 | 7,5 |
+| 10 | Ricordi e gazetteer | 1 | 6 |
+
+### Lavori in parallelo dopo la fase 1, file separati
+- **B — Copia di sicurezza** (fasi 2–3): `crates/photobackup/**`, `src-tauri/src/backup.rs`, `src/backup.ts`.
+- **M — Metadati** (4 → 5 → 6): `photocore/src/{batch,undo,keywords,xmp,smart}.rs`, `export.rs`, `applephotos.rs`, `import.rs` (file XMP accanto alle foto), `src/{batch,keywords,smart}.ts`, `viewer.ts`, `grid.ts`.
+- **A — Analisi** (7 → 8): `photocore/src/{analysis,dupes,clip}.rs`, `faces.rs`, la parte di scansione di `library.rs`, `src-tauri/src/{faces,models,analysis}.rs`, `src/{duplicates,search}.ts`.
+- **D — Dispositivi** (9): `src-tauri/src/devices/**`, `src/devices.ts`.
+- **T — Viaggi** (10): `photocore/src/{memories,places}.rs`, gazetteer, `src/memories.ts`.
+
+Regole tra i lavori:
+- **M e D** toccano entrambi `import.rs`: M cambia `ImportItem` per primo.
+- **A** possiede la ricerca (`search.ts`, `Db::search`).
+- **File condivisi** (`main.ts`, `lib.rs`, `i18n.rs`, `locales`): ognuno modifica solo la propria sezione predisposta.
+- **Prove**: solo su copie di librerie di prova. Le build di sviluppo migrano a v5.
+
+Prima della pubblicazione: full review con tutti gli agenti (vedi `CLAUDE.md`).

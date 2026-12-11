@@ -1,6 +1,6 @@
 import { open } from "@tauri-apps/plugin-dialog";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { api, h, media, formatBytes, fmtInt, fmtShortDate, fmtList, keyCode, type Album, type FilterName, type GridData, type LibraryInfo, type Progress, type ExportOptions, type ExportProgress, type AlbumSort } from "./api";
+import { api, h, media, formatBytes, fmtInt, fmtShortDate, fmtList, keyCode, type Album, type BackupInfo, type FilterName, type GridData, type LibraryInfo, type OfflineLibrary, type Progress, type ExportOptions, type ExportProgress, type AlbumSort } from "./api";
 import { Grid, MIN_THUMB, MAX_THUMB } from "./grid";
 import { icon, type IconName } from "./icons";
 import { dialog } from "./dialog";
@@ -13,6 +13,7 @@ import { People } from "./people";
 import { askDate, askShift } from "./dates";
 import { beginDrag, dropTarget } from "./dnd";
 import { getPref, setPref } from "./prefs";
+import { errorCode, errorText, stripCode } from "./errors";
 import { sameView, navKey, type View } from "./view";
 // La mappa (MapLibre, ~1 MB) si carica solo quando serve.
 import type { PhotoMap } from "./map";
@@ -89,9 +90,36 @@ class App {
     this.buildToolbar();
     this.setupDragDrop();
     api.onMenuExportLibrary(() => this.exportLibrary()).catch(noop);
-
-    api.onIntegrityWarning((bad) => {
-      void dialog.alert(t("integrity.title"), t("integrity.msg", { count: bad }));
+    api.onLibraryWarning(showWarning).catch(noop);
+    // Uscita con un import, un export o una verifica in corso: si conferma.
+    // Una domanda alla volta: altre richieste di uscita (Cmd+Q ripetuto)
+    // mentre la conferma è aperta non ne impilano altre.
+    let quitAsking = false;
+    api.onQuitRequested(async () => {
+      if (quitAsking) return;
+      quitAsking = true;
+      try {
+        if (await dialog.confirm(t("quit.title"), t("quit.msg"), t("quit.ok"), true)) {
+          api.quitApp().catch((e) => dialog.alert(t("common.opFailed"), errorText(e)));
+        }
+      } finally {
+        quitAsking = false;
+      }
+    }).catch(noop);
+    // I link verso il web si aprono nel browser di sistema, mai nell'app.
+    document.addEventListener("click", (e) => {
+      const a = (e.target as Element | null)?.closest?.("a[href]");
+      const href = a?.getAttribute("href") ?? "";
+      if (!/^https?:\/\//i.test(href)) return;
+      e.preventDefault();
+      api.openExternal(href).catch(noop);
+    });
+    // La libreria non si è potuta riaprire (dopo un ripristino o un
+    // aggiornamento non riuscito): la schermata con il motivo e il ripristino.
+    api.onLibraryOffline(async () => {
+      this.info = null;
+      const off = await api.offlineLibrary().catch(() => null);
+      if (off) this.offline(off);
     }).catch(noop);
     api.onFacesProgress((p) => {
       if (p.phase === "scan") this.facesLine = p.total ? t("faces.progressScan", { done: p.done, total: p.total }) : "";
@@ -112,8 +140,9 @@ class App {
       }
       // Album e griglia in parallelo (le statistiche sono già arrivate).
       await Promise.all([this.loadAlbums(false), this.go(this.view)]);
+      this.checkWarnings();
     } catch (e) {
-      void dialog.alert(t("common.loadFailed"), String(e));
+      void dialog.alert(t("common.loadFailed"), errorText(e));
     }
   }
 
@@ -128,7 +157,7 @@ class App {
     try {
       up = await api.checkUpdate();
     } catch (e) {
-      if (manual) void dialog.alert(t("update.checkFailed"), String(e));
+      if (manual) void dialog.alert(t("update.checkFailed"), errorText(e));
       return;
     }
     if (!up) {
@@ -149,39 +178,110 @@ class App {
       if (total) panel.set(got, total, label);
     });
     try {
-      await api.installUpdate();
+      await api.installUpdate(up.version);
     } catch (e) {
-      void dialog.alert(t("update.failed"), String(e));
+      void dialog.alert(t("update.failed"), errorText(e));
     } finally {
       un();
       panel.el.remove();
     }
   }
 
-  /** L'ultima libreria non è raggiungibile: non proporre di crearne una nuova. */
-  private offline(path: string) {
-    const retry = async () => {
-      try {
-        this.info = await api.openLibrary(path, false);
-        await this.loadAlbums();
-        await this.go({ kind: "filter", filter: "all" });
-      } catch {
-        void dialog.alert(t("offline.retryFailed"), t("offline.retryFailedMsg", { path }));
+  /**
+   * L'ultima libreria non si è aperta. Non raggiungibile (disco scollegato):
+   * non proporre di crearne una nuova. Non apribile: il motivo vero e la
+   * possibilità di ripristinare un backup del catalogo.
+   */
+  private offline({ path, error, kind }: OfflineLibrary) {
+    const retryBtn = h("button", { class: "btn primary" }, t("common.retry"));
+    // Catalogo bloccato da un'altra app o di una versione più nuova: un backup non aiuta.
+    const canRestore = !!error && kind !== "locked" && kind !== "too_new";
+    const restoreBtn = canRestore ? h("button", { class: "btn" }, t("offline.restoreBackup")) : null;
+    const otherBtn = h("button", { class: "btn" }, t("offline.useOther"));
+    const buttons = [retryBtn, restoreBtn, otherBtn].filter((b): b is HTMLButtonElement => !!b);
+    /**
+     * Una chiamata alla volta: i pulsanti restano disattivati finché non
+     * finisce. Se si resta su questa schermata (azione non riuscita), la
+     * tastiera torna su "Riprova".
+     */
+    const busy = async (fn: () => Promise<void>) => {
+      if (retryBtn.disabled) return;
+      for (const b of buttons) b.disabled = true;
+      try { await fn(); } finally {
+        for (const b of buttons) b.disabled = false;
+        if (retryBtn.isConnected) retryBtn.focus();
       }
     };
+    retryBtn.addEventListener("click", () => busy(async () => {
+      // Solo l'apertura vale come "non si apre": gli errori dopo hanno il loro messaggio.
+      try {
+        this.info = await api.openLibrary(path, false);
+      } catch (e) {
+        // Il backend ha ricordato il motivo (catalogo rovinato, in uso…): la
+        // schermata si ridisegna con l'errore di questo tentativo e, se
+        // serve, il ripristino (il tipo viene dallo stato del backend).
+        const now = await api.offlineLibrary().catch(() => null);
+        if (now?.error) { this.offline({ ...now, error: errorText(e) }); return; }
+        if (error) void dialog.alert(t("offline.openFailedTitle"), errorText(e));
+        else void dialog.alert(t("offline.retryFailed"), t("offline.retryFailedMsg", { path }));
+        return;
+      }
+      await this.showLibrary();
+    }));
+    restoreBtn?.addEventListener("click", () => busy(() => this.restoreOffline(path)));
+    otherBtn.addEventListener("click", () => busy(() => this.welcome()));
     this.sidebar.replaceChildren();
     this.toolbar.replaceChildren();
     this.content.replaceChildren(
       h("div", { class: "welcome" },
-        h("img", { src: "/icon.svg", class: "welcome-icon" }),
-        h("h1", {}, t("offline.title")),
-        h("p", {}, t("offline.msg")),
+        h("img", { src: "/icon.svg", class: "welcome-icon", alt: "" }),
+        h("h1", {}, t(error ? "offline.openFailedTitle" : "offline.title")),
+        h("p", {}, t(error ? "offline.openFailedMsg" : "offline.msg")),
+        error ? h("p", { class: "error-text", role: "alert" }, error) : null,
         h("p", { class: "muted" }, path),
-        h("div", { class: "row" },
-          h("button", { class: "btn primary", onclick: retry }, t("common.retry")),
-          h("button", { class: "btn", onclick: () => this.welcome() }, t("offline.useOther"))),
+        h("div", { class: "row" }, ...buttons),
       ),
     );
+    // Tastiera e lettori di schermo partono dall'azione principale.
+    retryBtn.focus();
+  }
+
+  /** Dopo aver aperto o ripristinato una libreria: album e griglia (un errore qui non è un'apertura fallita). */
+  private async showLibrary() {
+    try {
+      await this.loadAlbums();
+      await this.go({ kind: "filter", filter: "all" });
+    } catch (e) {
+      void dialog.alert(t("common.loadFailed"), errorText(e));
+    }
+    this.checkWarnings();
+  }
+
+  /** Avvisi sulla libreria aperta (file system senza lock, backup che falliscono): in un riquadro, senza bloccare. */
+  private checkWarnings() {
+    api.libraryWarnings().then((list) => list.forEach(showWarning)).catch(noop);
+  }
+
+  /** Ripristino di un backup del catalogo di una libreria che non si apre. */
+  private async restoreOffline(path: string) {
+    let list: BackupInfo[];
+    try { list = await api.libraryBackups(path); } catch (e) { void dialog.alert(t("backup.restoreFailed"), errorText(e)); return; }
+    if (!list.length) { void dialog.alert(t("backup.title"), t("offline.noBackups")); return; }
+    const name = await dialog.custom<string | null>((close) => ({
+      title: t("backup.title"),
+      message: t("offline.pickBackup"),
+      cls: "wide",
+      body: [backupList(list, (n) => close(n))],
+      buttons: [{ label: t("common.cancel"), value: null }],
+      cancel: null,
+    }));
+    if (!name) return;
+    if (!(await dialog.confirm(t("backup.restoreQ"), t("backup.restoreMsg", { label: backupLabel(name) }), t("backup.restore"), true))) return;
+    try {
+      this.info = await api.restoreLibraryBackup(path, name);
+    } catch (e) { void dialog.alert(t("backup.restoreFailed"), errorText(e)); return; }
+    await this.showLibrary();
+    void dialog.alert(t("backup.restored"), t("backup.restoredMsg"));
   }
 
   // ---------- Schermata iniziale ----------
@@ -200,9 +300,10 @@ class App {
         await this.loadAlbums();
         await this.go({ kind: "filter", filter: "all" });
       } catch (e) {
-        void dialog.alert(t("welcome.openFailed"), String(e));
+        void dialog.alert(t("welcome.openFailed"), errorText(e));
         return;
       }
+      this.checkWarnings();
       if (apple && await dialog.confirm(t("welcome.importAppleQ"), t("welcome.importAppleMsg"), t("common.import"))) void this.importApple(apple);
     };
     const back = this.view;
@@ -210,7 +311,7 @@ class App {
     this.toolbar.replaceChildren();
     this.content.replaceChildren(
       h("div", { class: "welcome" },
-        h("img", { src: "/icon.svg", class: "welcome-icon" }),
+        h("img", { src: "/icon.svg", class: "welcome-icon", alt: "" }),
         h("h1", {}, switching ? t("welcome.switchTitle") : t("welcome.title")),
         h("p", {}, t("welcome.intro")),
         switching ? h("p", { class: "muted" }, t("welcome.current", { path: this.info?.path ?? "" })) : null,
@@ -301,7 +402,7 @@ class App {
         return;
       }
     } catch (e) {
-      if (this.view === v) void dialog.alert(t("common.loadFailed"), String(e));
+      if (this.view === v) void dialog.alert(t("common.loadFailed"), errorText(e));
       return;
     }
     if (this.grid.el.parentElement !== this.content || this.content.childElementCount > 1) this.content.replaceChildren(this.grid.el);
@@ -328,7 +429,7 @@ class App {
       if (view.kind === "map") { await (await this.getMap()).show(); return; }
       if (view.kind === "people") { await this.people.show(); return; }
     } catch (e) {
-      if (this.view === view) void dialog.alert(t("common.loadFailed"), String(e));
+      if (this.view === view) void dialog.alert(t("common.loadFailed"), errorText(e));
       return;
     }
     // Solo la risposta più recente conta: click rapidi o aggiornamenti durante
@@ -343,7 +444,7 @@ class App {
       else if (view.kind === "person") items = await api.personGrid(view.id);
       else items = await api.grid(view.filter);
     } catch (e) {
-      if (seq === this.refreshSeq && view === this.view) void dialog.alert(t("common.loadFailed"), String(e));
+      if (seq === this.refreshSeq && view === this.view) void dialog.alert(t("common.loadFailed"), errorText(e));
       return;
     } finally {
       if (this.refreshing === seq) this.refreshing = 0;
@@ -392,14 +493,19 @@ class App {
 
   private navItem(label: string, ic: IconName, key: string, onclick: () => void, extra?: HTMLElement) {
     const active = key === navKey(this.view);
-    return h("button", { class: `nav-item${active ? " active" : ""}`, "data-nav": key, onclick }, h("span", { class: "nav-icon" }, icon(ic)), h("span", { class: "nav-label" }, label), extra ?? null);
+    return h("button", { class: `nav-item${active ? " active" : ""}`, "data-nav": key, "aria-current": active ? "page" : null, onclick }, h("span", { class: "nav-icon" }, icon(ic)), h("span", { class: "nav-label" }, label), extra ?? null);
   }
 
   /** Evidenzia la voce attiva senza ricostruire la barra (e senza perderne lo scroll). */
   private markActive() {
     if (!this.sidebar.querySelector(".nav-scroll")) { this.renderSidebar(); return; }
     const key = navKey(this.view);
-    for (const el of this.sidebar.querySelectorAll<HTMLElement>("[data-nav]")) el.classList.toggle("active", el.dataset.nav === key);
+    for (const el of this.sidebar.querySelectorAll<HTMLElement>("[data-nav]")) {
+      const on = el.dataset.nav === key;
+      el.classList.toggle("active", on);
+      // Voce attiva anche per i lettori di schermo.
+      if (on) el.setAttribute("aria-current", "page"); else el.removeAttribute("aria-current");
+    }
   }
 
   /** L'album o la cartella e tutto ciò che contiene (dove non lo si può spostare). */
@@ -517,7 +623,7 @@ class App {
   async act(fn: () => Promise<unknown>, opts: ActOpts = {}) {
     const view = this.view;
     let ok = true;
-    try { await fn(); } catch (e) { ok = false; void dialog.alert(t("common.opFailed"), String(e)); }
+    try { await fn(); } catch (e) { ok = false; void dialog.alert(t("common.opFailed"), errorText(e)); }
     const stale = this.refreshing !== 0;
     if (stale) this.refreshSeq++; // la sua risposta non va mostrata
     if (opts.info) await this.reloadInfo();
@@ -714,7 +820,7 @@ class App {
     if (!ids.length) return;
     if (ids.length === 1) {
       let current: number;
-      try { current = (await api.asset(ids[0])).taken_at; } catch (e) { return dialog.alert(t("common.opFailed"), String(e)); }
+      try { current = (await api.asset(ids[0])).taken_at; } catch (e) { return dialog.alert(t("common.opFailed"), errorText(e)); }
       const ts = await askDate(current);
       // La data cambia l'ordine: si ricarica la vista.
       if (ts !== null) await this.act(() => api.setTakenAt(ids, ts));
@@ -727,29 +833,17 @@ class App {
   /** Backup del catalogo: elenco, backup immediato, ripristino. */
   private async backupsDialog(): Promise<void> {
     const list = await api.backups().catch(() => []);
-    const label = (n: string) => {
-      const m = n.match(/^library-(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})\d{2}-(.+)\.db$/);
-      if (!m) return n;
-      // I suffissi dei nomi dei file sono fissi (scritti dal backend in italiano).
-      // "giornaliero" non si crea più, ma i vecchi backup restano in elenco.
-      const kind: Record<string, Key> = { "prima-dell-import": "backup.beforeImport", giornaliero: "backup.daily", manuale: "backup.manual", "prima-del-ripristino": "backup.beforeRestore", danneggiato: "backup.corrupt" };
-      const why = kind[m[6]] ? t(kind[m[6]]) : m[6].startsWith("prima-della-v") ? t("backup.beforeUpdate", { version: m[6].slice(10) }) : m[6];
-      return `${fmtShortDate(Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]) / 1000)} — ${why}`;
-    };
+    const label = backupLabel;
     const action = await dialog.custom<{ restore: string } | "now" | null>((close) => ({
       title: t("backup.title"),
       message: t("backup.intro"),
       cls: "wide",
-      body: [h("div", { class: "backup-list" }, ...(list.length
-        ? list.map((b) => h("div", { class: "backup-row" },
-            h("span", {}, label(b.name)), h("span", { class: "muted" }, formatBytes(b.size)),
-            h("button", { class: "btn", onclick: () => close({ restore: b.name }) }, t("backup.restore"))))
-        : [h("p", { class: "muted" }, t("backup.none"))]))],
+      body: [list.length ? backupList(list, (name) => close({ restore: name })) : h("p", { class: "muted" }, t("backup.none"))],
       buttons: [{ label: t("backup.now"), value: "now" }, { label: t("common.close"), value: null, primary: true }],
       cancel: null,
     }));
     if (action === "now") {
-      try { await api.backupNow(); } catch (e) { await dialog.alert(t("backup.failed"), String(e)); }
+      try { await api.backupNow(); } catch (e) { await dialog.alert(t("backup.failed"), errorText(e)); }
       return this.backupsDialog();
     }
     if (!action) return;
@@ -758,41 +852,69 @@ class App {
     if (!this.jobs.canStart("any")) return;
     try {
       this.info = await api.restoreBackup(name);
-      await this.loadAlbums();
-      await this.go({ kind: "filter", filter: "all" });
-      void dialog.alert(t("backup.restored"), t("backup.restoredMsg"));
-    } catch (e) { void dialog.alert(t("backup.restoreFailed"), String(e)); }
+    } catch (e) { void dialog.alert(t("backup.restoreFailed"), errorText(e)); return; }
+    await this.showLibrary();
+    void dialog.alert(t("backup.restored"), t("backup.restoredMsg"));
   }
 
   /**
-   * Verifica della libreria: ricontrolla ogni originale e rigenera anteprime
-   * e miniature. Gira in sottofondo: l'app resta utilizzabile.
+   * Verifica della libreria: ricontrolla ogni originale e, se richiesto,
+   * rigenera anteprime e miniature. Gira in sottofondo: l'app resta
+   * utilizzabile. Il registro completo va nella cartella logs della libreria.
    */
   private async verifyLibrary() {
     if (!this.jobs.canStart("rebuild")) return;
-    if (!(await dialog.confirm(t("rebuild.q"), t("rebuild.msg"), t("rebuild.ok")))) return;
+    const regen = h("input", { type: "checkbox", checked: false });
+    const ok = await dialog.custom<boolean>({
+      title: t("rebuild.q"),
+      message: t("rebuild.msg"),
+      body: [h("label", { class: "check" }, regen, t("rebuild.regenerate"))],
+      buttons: [{ label: t("common.cancel"), value: false }, { label: t("rebuild.ok"), value: true, primary: true }],
+      cancel: false,
+      enter: () => true,
+    });
+    if (!ok) return;
+    const regenerate = regen.checked;
     const r = await this.jobs.run("rebuild", {
       label: t("verify.running"),
       cancel: api.cancelRebuild,
       listen: (panel) => api.onRebuildProgress((p) =>
         panel.set(p.done, p.total, t(p.phase === "verify" ? "rebuild.verify" : "rebuild.caches", { done: p.done, total: p.total }))),
-      run: api.rebuildLibrary,
+      run: () => api.rebuildLibrary(regenerate),
       failed: "verify.failed",
     });
     // Anteprime e miniature rigenerate: la cache delle immagini va rinnovata.
-    await this.reloadInfo();
+    if (regenerate) await this.reloadInfo();
     if (!r) return;
-    const { bad } = r.value;
-    if (bad.length) {
-      await dialog.alert(t("verify.badTitle"), t("verify.badMsg", { count: bad.length, ...fmtList(bad) }));
+    const { bad, bad_count, unreadable, unreadable_count, log_file, mark_error, log_error } = r.value;
+    // Interrotta da Stop qui o dal backend (es. uscita): in entrambi i casi non è completa.
+    const stopped = r.stopped || r.value.cancelled;
+    // Gli elenchi arrivano troncati: il totale vero viene dai contatori, il resto è nel registro.
+    const listOf = (items: string[], total: number) => {
+      const l = fmtList(items, 10, total);
+      if (total > items.length) l.more = `\n${t("verify.andMoreLog", { count: total - Math.min(10, items.length) })}`;
+      return l;
+    };
+    const markLine = [
+      mark_error ? t("verify.markFailed", { error: mark_error }) : "",
+      log_error ? t("verify.logFailed", { error: log_error }) : "",
+    ].filter(Boolean).join("\n\n");
+    if (bad_count || unreadable_count) {
+      const parts = [
+        bad_count ? t("verify.badMsg", { count: bad_count, ...listOf(bad, bad_count) }) : "",
+        unreadable_count ? t("verify.unreadableMsg", { count: unreadable_count, ...listOf(unreadable, unreadable_count) }) : "",
+        markLine,
+      ].filter(Boolean);
+      await alertWithLog(t(bad_count ? "verify.badTitle" : "verify.unreadableTitle"), parts.join("\n\n"), log_file);
     } else {
-      await dialog.alert(r.stopped ? t("common.stopped") : t("verify.okTitle"), r.stopped ? t("rebuild.stopped") : t("rebuild.okMsg"));
+      const msg = stopped ? t("rebuild.stopped") : regenerate ? t("rebuild.okMsg") : t("rebuild.okMsgVerifyOnly");
+      await dialog.alert(stopped ? t("common.stopped") : t("verify.okTitle"), markLine ? `${msg}\n\n${markLine}` : msg);
     }
-    if (!r.stopped) {
+    if (!stopped) {
       try {
         const [orphans, orphanBytes] = await api.orphans();
         if (orphans) await this.handleOrphans(orphans, orphanBytes);
-      } catch (e) { void dialog.alert(t("verify.failed"), String(e)); }
+      } catch (e) { void dialog.alert(t("verify.failed"), errorText(e)); }
     }
   }
 
@@ -815,7 +937,7 @@ class App {
         const [k, b] = await api.deleteOrphans();
         void dialog.alert(t("orphans.cleaned"), t("orphans.cleanedMsg", { count: k, size: formatBytes(b) }));
         await this.act(async () => {}, { info: true });
-      } catch (e) { void dialog.alert(t("orphans.cleanFailed"), String(e)); }
+      } catch (e) { void dialog.alert(t("orphans.cleanFailed"), errorText(e)); }
     }
   }
 
@@ -915,7 +1037,7 @@ class App {
       await this.loadAlbums();
       return id;
     } catch (e) {
-      void dialog.alert(t("album.createFailed"), String(e));
+      void dialog.alert(t("album.createFailed"), errorText(e));
       return null;
     }
   }
@@ -923,7 +1045,7 @@ class App {
   // ---------- Export ----------
 
   private exportOpts: ExportOptions = (() => {
-    const def: ExportOptions = { format: "original", apply_edits: false, quality: 92, max_side: null, folders: "flat", xmp: false, set_mtime: true, live_video: true };
+    const def: ExportOptions = { format: "original", apply_edits: false, quality: 92, max_side: null, folders: "flat", xmp: false, set_mtime: true, live_video: true, edited_copy: false };
     try { return { ...def, ...JSON.parse(getPref("exportOptions") ?? "{}") }; } catch { return def; }
   })();
 
@@ -985,9 +1107,16 @@ class App {
     if (!info) return;
     this.setInfo(info);
     const s = info.stats;
-    const ok = await dialog.confirm(t("exportLib.q"),
-      t("exportLib.msg", { count: s.assets, size: formatBytes(s.orig_bytes), dir }), t("exportLib.ok"));
-    if (ok) await this.runExport(() => api.exportLibrary(dir));
+    const edited = h("input", { type: "checkbox", checked: true });
+    const ok = await dialog.custom<boolean>({
+      title: t("exportLib.q"),
+      message: t("exportLib.msg", { count: s.assets, size: formatBytes(s.orig_bytes), dir }),
+      body: [h("label", { class: "check" }, edited, t("exportLib.edited"))],
+      buttons: [{ label: t("common.cancel"), value: false }, { label: t("exportLib.ok"), value: true, primary: true }],
+      cancel: false,
+      enter: () => true,
+    });
+    if (ok) await this.runExport(() => api.exportLibrary(dir, edited.checked));
   }
 
   /** Avanzamento dell'export (Stop compreso) e riepilogo finale. */
@@ -995,16 +1124,18 @@ class App {
     const res = await this.jobs.run("export", {
       label: t("export.running"),
       cancel: api.cancelExport,
-      listen: (panel) => api.onExportProgress((p) => panel.set(p.done, p.total, t("export.progress", { done: p.done, total: p.total }))),
+      // Prima si preparano i nomi dei file (`done` conta quelli pronti), poi si esporta.
+      listen: (panel) => api.onExportProgress((p) => panel.set(p.done, p.total,
+        p.preparing ? t("export.preparing") : t("export.progress", { done: p.done, total: p.total }))),
       run: fn,
       failed: "export.failed",
     });
     if (!res) return;
     const r = res.value;
-    const ok = r.done - r.errors.length;
+    const ok = r.done - r.failed;
     const head = r.cancelled ? t("export.cancelledHead", { count: ok }) : t("export.doneHead", { count: ok });
-    if (r.errors.length) {
-      void dialog.alert(t("export.withErrors"), t("export.errorsMsg", { head, count: r.errors.length, ...fmtList(r.errors) }));
+    if (r.failed) {
+      void dialog.alert(t("export.withErrors"), t("export.errorsMsg", { head, count: r.failed, ...fmtList(r.errors, 10, r.failed) }));
     } else {
       void dialog.alert(r.cancelled ? t("export.cancelled") : t("export.done"), head);
     }
@@ -1017,24 +1148,29 @@ class App {
       if (ev.payload.type !== "drop" || !this.info) return;
       for (const p of ev.payload.paths) {
         if (p.endsWith(".photoslibrary")) await this.importApple(p);
-        else await this.runImport(() => api.importFolder(p));
+        else await this.runImport((force) => api.importFolder(p, force));
       }
     }).catch(noop);
   }
 
   private async importFolder() {
     const dir = await open({ directory: true, title: t("import.pickDir") });
-    if (typeof dir === "string") await this.runImport(() => api.importFolder(dir));
+    if (typeof dir === "string") await this.runImport((force) => api.importFolder(dir, force));
   }
 
   private async importApple(path?: string, choose = false) {
     let p = path ?? (choose ? null : await this.appleLibrary());
     if (!p) p = await this.pickAppleLibrary();
     if (!p) return;
-    const r = await this.runImport(() => api.importApple(p));
+    const r = await this.runImport((force) => api.importApple(p, force));
     if (r) {
       let msg = t("apple.summary", { albums: r.albums, live: r.live_photos, edited: r.edited });
       if (r.missing_originals) msg += `\n\n${t("apple.missing", { count: r.missing_originals })}`;
+      // File della libreria di Foto senza elemento: mai ignorati in silenzio.
+      if (r.unmatched.length) {
+        msg += `\n\n${t("apple.unmatched", { count: r.unmatched.length, ...fmtList(r.unmatched, 5) })}`;
+        if (r.progress.log_file) msg += `\n${t("importErr.where", { path: r.progress.log_file })}`;
+      }
       void dialog.alert(t("apple.done"), msg);
     }
   }
@@ -1042,12 +1178,21 @@ class App {
   /** Dopo un import: interruzione, foto tornate dal cestino, file non verificati, errori. */
   private async afterImport(res: Progress | { progress: Progress }) {
     const p = "progress" in res ? res.progress : res;
-    const msgs = [p.cancelled ? t("import.stopped", { count: p.imported }) : "", p.restored ? t("import.restored", { count: p.restored }) : ""];
+    const msgs = [p.cancelled ? t("import.stopped", { count: p.imported }) : "", p.restored ? t("import.restored", { count: p.restored }) : "",
+      p.repaired ? t("import.repaired", { count: p.repaired }) : ""];
     if (msgs.some(Boolean)) notice(msgs.filter(Boolean).join(" "));
-    const bad = p.unverified ?? [];
+    // Avvisi sull'import nel suo insieme (backup non fatto, registro non scritto…).
+    p.warnings.forEach(showWarning);
+    const bad = p.unverified;
     if (bad.length) {
       await dialog.alert(t("import.unverifiedTitle", { count: bad.length }),
         t("import.unverifiedMsg", { count: bad.length, ...fmtList(bad) }));
+    }
+    // Cartelle non leggibili (permessi, Accesso completo al disco su macOS).
+    const dirs = p.unreadable_dirs;
+    if (p.unreadable) {
+      const { list, more } = fmtList(dirs, 5, p.unreadable);
+      await alertWithLog(t("import.unreadableTitle", { count: p.unreadable }), `${list}${more}`, p.log_file);
     }
     await this.reportImportErrors(p);
   }
@@ -1056,20 +1201,21 @@ class App {
   private async reportImportErrors(p: Progress) {
     if (!p.failed) return;
     const { list, more } = fmtList(p.errors, 8, p.failed);
-    const where = p.log_file ? `\n\n${t("importErr.where", { path: p.log_file })}` : "";
-    const buttons = [{ id: "copy", label: t("importErr.copy") }, ...(p.log_file ? [{ id: "log", label: t("importErr.showLog") }] : []), { id: "ok", label: t("common.ok"), primary: true }];
-    const i = await dialog.choose(t("importErr.title", { count: p.failed }), `${list}${more}${where}`, buttons);
-    const choice = buttons[i]?.id;
-    if (choice === "copy") {
+    const choice = await alertWithLog(t("importErr.title", { count: p.failed }), `${list}${more}`, p.log_file, t("importErr.copy"));
+    if (choice === "extra") {
       await navigator.clipboard.writeText(logText(p)).catch(noop);
       void dialog.alert(t("importErr.copied"), t("importErr.copiedMsg"));
-    } else if (choice === "log" && p.log_file) {
-      api.reveal(p.log_file).catch((e) => dialog.alert(t("importErr.revealFailed"), String(e)));
     }
   }
 
-  private async runImport<T extends Progress | { progress: Progress }>(fn: () => Promise<T>): Promise<T | null> {
+  /**
+   * Import in sottofondo. `fn(force)`: con `force` il backend importa anche se
+   * stima che lo spazio libero non basti (lo si chiede all'utente).
+   */
+  private async runImport<T extends Progress | { progress: Progress }>(fn: (force: boolean) => Promise<T>, force = false): Promise<T | null> {
     let lastRefresh = Date.now();
+    /** Messaggio dell'errore "spazio insufficiente", se è questo che ha fermato l'import. */
+    let noSpace: string | null = null;
     let refreshing = false;
     const r = await this.jobs.run("import", {
       label: t("import.preparing"),
@@ -1093,9 +1239,19 @@ class App {
           this.refresh(true).finally(() => { refreshing = false; lastRefresh = Date.now(); });
         }
       }),
-      run: fn,
+      run: () => fn(force),
       failed: "import.failed",
+      errorText: (e) => {
+        const raw = String(e);
+        if (!force && errorCode(raw) === "no_space") { noSpace = stripCode(raw); return null; }
+        return stripCode(raw);
+      },
     });
+    if (noSpace !== null) {
+      // La stima può essere pessimista (doppioni, spazio che macOS libera da sé): decide l'utente.
+      const go = await dialog.confirm(t("import.noSpaceTitle"), `${noSpace}\n\n${t("import.noSpaceNote")}`, t("import.anyway"));
+      return go ? this.runImport(fn, true) : null;
+    }
     if (r) void this.afterImport(r.value);
     await this.loadAlbums().catch(noop);
     await this.refresh(true);
@@ -1105,6 +1261,73 @@ class App {
 
 // La lingua va caricata prima di costruire l'interfaccia.
 initLang().finally(() => new App().start());
+
+/**
+ * Nome leggibile di un backup del catalogo: data e motivo. I suffissi dei
+ * nomi dei file sono fissi (scritti dal backend in italiano); "giornaliero"
+ * non si crea più (ora "automatico"), ma i vecchi backup restano in elenco.
+ */
+/** Inizio dell'etichetta dei backup fatti prima di una migrazione del catalogo ("prima-della-v4"). */
+const BEFORE_UPDATE = "prima-della-v";
+
+function backupLabel(n: string): string {
+  const m = n.match(/^library-(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})\d{2}-(.+)\.db$/);
+  if (!m) return n;
+  const kind: Record<string, Key> = {
+    "prima-dell-import": "backup.beforeImport", automatico: "backup.auto",
+    // Legacy: nome dei backup automatici delle versioni precedenti.
+    giornaliero: "backup.auto",
+    manuale: "backup.manual", "prima-del-ripristino": "backup.beforeRestore", danneggiato: "backup.corrupt",
+  };
+  const why = kind[m[6]] ? t(kind[m[6]])
+    : m[6].startsWith(BEFORE_UPDATE) ? t("backup.beforeUpdate", { version: m[6].slice(BEFORE_UPDATE.length) }) : m[6];
+  return `${fmtShortDate(Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]) / 1000)} — ${why}`;
+}
+
+/** Elenco dei backup (lista per i lettori di schermo), con un pulsante Ripristina per ognuno. */
+function backupList(list: readonly BackupInfo[], pick: (name: string) => void): HTMLElement {
+  return h("ul", { class: "backup-list" }, ...list.map((b) => {
+    const label = backupLabel(b.name);
+    return h("li", { class: "backup-row" },
+      h("span", {}, label), h("span", { class: "muted" }, formatBytes(b.size)),
+      h("button", { class: "btn", "aria-label": t("backup.restoreFrom", { label }), onclick: () => pick(b.name) }, t("backup.restore")));
+  }));
+}
+
+
+/**
+ * Messaggio con, se c'è un file di registro, dove si trova e il pulsante
+ * "Mostra registro" (che lo apre nel Finder/Esplora risorse). `extra`:
+ * etichetta di un pulsante in più a sinistra. Restituisce il pulsante premuto.
+ */
+async function alertWithLog(title: string, message: string, logFile: string | null, extra?: string): Promise<"extra" | "log" | "ok"> {
+  const where = logFile ? `\n\n${t("importErr.where", { path: logFile })}` : "";
+  const buttons = [
+    ...(extra ? [{ label: extra, value: "extra" as const }] : []),
+    ...(logFile ? [{ label: t("importErr.showLog"), value: "log" as const }] : []),
+    { label: t("common.ok"), value: "ok" as const, primary: true },
+  ];
+  const v = await dialog.custom<"extra" | "log" | "ok">({ title, message: `${message}${where}`, buttons, cancel: "ok", cls: "wide" });
+  if (v === "log" && logFile) api.reveal(logFile).catch((e) => dialog.alert(t("importErr.revealFailed"), errorText(e)));
+  return v;
+}
+
+/** Avvisi già mostrati in questa sessione (anche se chiusi): ognuno una volta sola. */
+const warningsShown = new Set<string>();
+let warningsBox: HTMLElement | null = null;
+
+/** Avviso visibile finché l'utente non lo chiude; non blocca l'app. */
+function showWarning(msg: string) {
+  if (!msg || warningsShown.has(msg)) return;
+  warningsShown.add(msg);
+  if (!warningsBox?.isConnected) document.body.append((warningsBox = h("div", { class: "warnings" })));
+  const box = warningsBox;
+  const el = h("div", { class: "warning", role: "alert" },
+    h("span", { class: "warning-text" }, msg),
+    h("button", { class: "icon-btn", "aria-label": t("common.close"), title: t("common.close"), onclick: () => el.remove() }, "×"));
+  box.append(el);
+}
+
 
 /** Testo da copiare: gli errori (tutti quelli mostrati) con un riepilogo. */
 function logText(p: Progress): string {

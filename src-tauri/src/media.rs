@@ -36,37 +36,56 @@ fn status(code: StatusCode, msg: &str) -> Response<Vec<u8>> {
 }
 
 fn ok(body: Vec<u8>, content_type: &str, cache: bool) -> Response<Vec<u8>> {
-    let mut b = Response::builder()
-        .header(header::CONTENT_TYPE, content_type);
+    let mut b = Response::builder().header(header::CONTENT_TYPE, content_type);
     if cache {
         b = b.header(header::CACHE_CONTROL, "max-age=31536000, immutable");
     }
     b.body(body).unwrap()
 }
 
-/// Origini dell'app (produzione su macOS/Linux e Windows, sviluppo con Vite):
-/// solo queste possono leggere i pixel delle immagini (WebGL nell'editor).
-/// Pagine di altre origini (un link aperto per errore nel webview) no.
-const APP_ORIGINS: &[&str] = &["tauri://localhost", "http://tauri.localhost", "https://tauri.localhost", "http://localhost:1420"];
+/// Origini dell'app (produzione su macOS/Linux e Windows): solo queste
+/// possono leggere i pixel delle immagini (WebGL nell'editor). Pagine di
+/// altre origini (un link aperto per errore nel webview) no.
+#[cfg(not(debug_assertions))]
+const APP_ORIGINS: &[&str] = &[
+    "tauri://localhost",
+    "http://tauri.localhost",
+    "https://tauri.localhost",
+];
+/// In sviluppo anche il server di Vite (mai nelle build pubblicate: un
+/// qualsiasi programma in ascolto sulla porta 1420 leggerebbe le foto).
+#[cfg(debug_assertions)]
+const APP_ORIGINS: &[&str] = &[
+    "tauri://localhost",
+    "http://tauri.localhost",
+    "https://tauri.localhost",
+    "http://localhost:1420",
+];
 
 /// `Access-Control-Allow-Origin` da rimandare per l'origine della richiesta.
 fn allowed_origin(req: &Request<Vec<u8>>) -> Option<header::HeaderValue> {
     let o = req.headers().get(header::ORIGIN)?;
-    APP_ORIGINS.iter().any(|a| o.as_bytes() == a.as_bytes()).then(|| o.clone())
+    APP_ORIGINS
+        .iter()
+        .any(|a| o.as_bytes() == a.as_bytes())
+        .then(|| o.clone())
 }
 
 pub fn handle(app: &AppHandle, req: &Request<Vec<u8>>) -> Response<Vec<u8>> {
     // Un panic in una richiesta (file strano, decoder) non deve chiudere l'app.
-    let mut r = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle_inner(app, req))) {
-        Ok(Ok(r)) => r,
-        Ok(Err(err)) => status(StatusCode::INTERNAL_SERVER_ERROR, &format!("{err:#}")),
-        Err(_) => status(StatusCode::INTERNAL_SERVER_ERROR, tr!(InternalError)),
-    };
+    let mut r =
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle_inner(app, req))) {
+            Ok(Ok(r)) => r,
+            Ok(Err(err)) => status(StatusCode::INTERNAL_SERVER_ERROR, &format!("{err:#}")),
+            Err(_) => status(StatusCode::INTERNAL_SERVER_ERROR, tr!(InternalError)),
+        };
     // La risposta cambia con l'origine: la cache del webview non deve
     // riusare quella senza permesso per una richiesta che lo chiede.
-    r.headers_mut().insert(header::VARY, header::HeaderValue::from_static("Origin"));
+    r.headers_mut()
+        .insert(header::VARY, header::HeaderValue::from_static("Origin"));
     if let Some(o) = allowed_origin(req) {
-        r.headers_mut().insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, o);
+        r.headers_mut()
+            .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, o);
     }
     r
 }
@@ -74,7 +93,10 @@ pub fn handle(app: &AppHandle, req: &Request<Vec<u8>>) -> Response<Vec<u8>> {
 fn handle_inner(app: &AppHandle, req: &Request<Vec<u8>>) -> anyhow::Result<Response<Vec<u8>>> {
     let path = req.uri().path().trim_start_matches('/');
     let mut parts = path.split('/');
-    let (Some(kind), Some(id)) = (parts.next(), parts.next().and_then(|s| s.parse::<i64>().ok())) else {
+    let (Some(kind), Some(id)) = (
+        parts.next(),
+        parts.next().and_then(|s| s.parse::<i64>().ok()),
+    ) else {
         return Ok(status(StatusCode::BAD_REQUEST, tr!(BadRequest)));
     };
     let lib = match app.state::<AppState>().lib() {
@@ -84,8 +106,15 @@ fn handle_inner(app: &AppHandle, req: &Request<Vec<u8>>) -> anyhow::Result<Respo
 
     match kind {
         "thumb" => {
-            let small = req.uri().query().is_some_and(|q| q.split('&').any(|kv| kv == "s=1"));
-            let p = if small { lib.thumbnail_small(id)? } else { lib.thumbnail(id)? };
+            let small = req
+                .uri()
+                .query()
+                .is_some_and(|q| q.split('&').any(|kv| kv == "s=1"));
+            let p = if small {
+                lib.thumbnail_small(id)?
+            } else {
+                lib.thumbnail(id)?
+            };
             Ok(ok(std::fs::read(p)?, "image/jpeg", true))
         }
         "view" => {
@@ -97,16 +126,21 @@ fn handle_inner(app: &AppHandle, req: &Request<Vec<u8>>) -> anyhow::Result<Respo
         }
         "face" => Ok(ok(std::fs::read(lib.face_image(id)?)?, "image/jpeg", true)),
         "video" => {
-            let a = lib.asset(id)?;
-            let m = lib.materialize(&a.hash, &a.ext)?;
-            serve_range(&m.path, mime(&a.ext), req)
+            // La versione modificata, se c'è (render di Apple Foto).
+            let (hash, ext) = lib.playback(id)?;
+            let m = lib.materialize(&hash, &ext)?;
+            serve_range(&m.path, mime(&ext), req)
         }
         _ => Ok(status(StatusCode::NOT_FOUND, tr!(UnknownResource))),
     }
 }
 
 /// Risponde a richieste HTTP Range: indispensabile per far scorrere i video.
-fn serve_range(path: &std::path::Path, content_type: &str, req: &Request<Vec<u8>>) -> anyhow::Result<Response<Vec<u8>>> {
+fn serve_range(
+    path: &std::path::Path,
+    content_type: &str,
+    req: &Request<Vec<u8>>,
+) -> anyhow::Result<Response<Vec<u8>>> {
     const MAX_CHUNK: u64 = 4 * 1024 * 1024;
     let mut f = std::fs::File::open(path)?;
     let len = f.metadata()?.len();
@@ -120,8 +154,16 @@ fn serve_range(path: &std::path::Path, content_type: &str, req: &Request<Vec<u8>
         .and_then(|v| v.strip_prefix("bytes="))
         .and_then(|v| {
             let (a, b) = v.split_once('-')?;
-            let start: u64 = if a.is_empty() { len.saturating_sub(b.parse().ok()?) } else { a.parse().ok()? };
-            let end: u64 = if a.is_empty() || b.is_empty() { len - 1 } else { b.parse().ok()? };
+            let start: u64 = if a.is_empty() {
+                len.saturating_sub(b.parse().ok()?)
+            } else {
+                a.parse().ok()?
+            };
+            let end: u64 = if a.is_empty() || b.is_empty() {
+                len - 1
+            } else {
+                b.parse().ok()?
+            };
             if !a.is_empty() && !b.is_empty() && end < start {
                 return None;
             }
@@ -178,30 +220,41 @@ struct Lifo {
 pub fn submit(job: impl FnOnce() + Send + 'static) {
     static POOL: OnceLock<Arc<Lifo>> = OnceLock::new();
     let pool = POOL.get_or_init(|| {
-        let lifo = Arc::new(Lifo { jobs: Mutex::new(Vec::new()), ready: Condvar::new() });
-        let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(2, 6);
+        let lifo = Arc::new(Lifo {
+            jobs: Mutex::new(Vec::new()),
+            ready: Condvar::new(),
+        });
+        let n = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(2, 6);
         for i in 0..n {
             let l = lifo.clone();
-            let _ = std::thread::Builder::new().name(format!("media-{i}")).spawn(move || loop {
-                let job = {
-                    let mut jobs = l.jobs.lock().unwrap_or_else(|e| e.into_inner());
-                    loop {
-                        if let Some(j) = jobs.pop() {
-                            break j;
+            let _ = std::thread::Builder::new()
+                .name(format!("media-{i}"))
+                .spawn(move || loop {
+                    let job = {
+                        let mut jobs = l.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if let Some(j) = jobs.pop() {
+                                break j;
+                            }
+                            jobs = l.ready.wait(jobs).unwrap_or_else(|e| e.into_inner());
                         }
-                        jobs = l.ready.wait(jobs).unwrap_or_else(|e| e.into_inner());
+                    };
+                    // Un panic non deve uccidere il thread (handle ha già il suo
+                    // catch_unwind, questo è per sicurezza).
+                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).is_err() {
+                        eprintln!("panic nel protocollo media");
                     }
-                };
-                // Un panic non deve uccidere il thread (handle ha già il suo
-                // catch_unwind, questo è per sicurezza).
-                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).is_err() {
-                    eprintln!("panic nel protocollo media");
-                }
-            });
+                });
         }
         lifo
     });
-    pool.jobs.lock().unwrap_or_else(|e| e.into_inner()).push(Box::new(job));
+    pool.jobs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(Box::new(job));
     pool.ready.notify_one();
 }
 
@@ -224,6 +277,12 @@ mod tests {
         }
         assert!(allowed_origin(&req(Some("https://example.com"))).is_none());
         assert!(allowed_origin(&req(Some("null"))).is_none());
+        // Il server di sviluppo solo nelle build di debug.
+        assert_eq!(
+            allowed_origin(&req(Some("http://localhost:1420"))).is_some(),
+            cfg!(debug_assertions)
+        );
+
         assert!(allowed_origin(&req(None)).is_none());
     }
 }

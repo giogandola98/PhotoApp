@@ -166,7 +166,8 @@ export class PhotoMap {
   }
 
   private makeMarker(f: GeoJSONFeature, p: Record<string, number>): HTMLElement {
-    const img = h("img", { draggable: "false" });
+    // Decorativa (miniatura dentro il segnaposto): i lettori di schermo la saltano.
+    const img = h("img", { draggable: "false", alt: "" });
     const el = h("div", { class: "pin" }, img);
     const src = this.map!.getSource("photos") as GeoJSONSource;
     if (p.cluster) {

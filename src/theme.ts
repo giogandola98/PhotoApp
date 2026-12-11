@@ -39,7 +39,7 @@ export function themePicker(): HTMLElement {
     const cur = loadTheme();
     wrap.replaceChildren(
       ...THEMES.map((th) =>
-        h("button", { class: `theme-opt${cur === th ? " on" : ""}`, onclick: () => { applyTheme(th); render(); } },
+        h("button", { class: `theme-opt${cur === th ? " on" : ""}`, "aria-pressed": String(cur === th), onclick: () => { applyTheme(th); render(); } },
           h("span", { class: `theme-swatch ${th}` }, h("i")), themeLabel(th))),
     );
   };

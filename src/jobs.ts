@@ -3,6 +3,7 @@
 import type { UnlistenFn } from "@tauri-apps/api/event";
 import { h } from "./api";
 import { dialog } from "./dialog";
+import { errorText } from "./errors";
 import { t, type Key } from "./i18n";
 
 type JobKind = "import" | "export" | "rebuild";
@@ -28,6 +29,9 @@ export function notice(text: string) {
   setTimeout(() => n.remove(), 7000);
 }
 
+/** Per gli id delle etichette dei pannelli. */
+let panelSeq = 0;
+
 export class Jobs {
   /** Pannelli di avanzamento, impilati in basso a destra. */
   readonly panels = h("div", { class: "panels" });
@@ -47,15 +51,19 @@ export class Jobs {
 
   /** Barra di avanzamento con pulsante Stop (se `onStop`), nella pila in basso a destra. */
   panel(startLabel: string, onStop?: () => void): Panel {
-    const bar = h("div", { class: "bar-fill" });
-    const label = h("div", { class: "imp-label" }, startLabel);
+    const fill = h("div", { class: "bar-fill" });
+    const label = h("div", { class: "imp-label", id: `job-label-${++panelSeq}` }, startLabel);
+    // Barra di avanzamento per i lettori di schermo, con il nome dell'etichetta sopra.
+    const bar = h("div", { class: "bar", role: "progressbar", "aria-valuemin": "0", "aria-valuemax": "100", "aria-valuenow": "0", "aria-labelledby": label.id }, fill);
     const detail = h("div", { class: "muted imp-detail" });
     const stop = onStop ? h("button", { class: "btn" }, t("common.stop")) : null;
     const p: Panel = {
-      el: h("div", { class: "import-panel" }, label, h("div", { class: "bar" }, bar), detail, stop),
+      el: h("div", { class: "import-panel" }, label, bar, detail, stop),
       detail, stopping: false,
       set(done, total, text) {
-        bar.style.width = `${total ? Math.min(100, (100 * done) / total) : 0}%`;
+        const pct = total ? Math.min(100, (100 * done) / total) : 0;
+        fill.style.width = `${pct}%`;
+        bar.setAttribute("aria-valuenow", String(Math.round(pct)));
         if (!p.stopping) label.textContent = text;
       },
     };
@@ -81,6 +89,8 @@ export class Jobs {
     listen: (p: Panel) => Promise<UnlistenFn>;
     run: () => Promise<T>;
     failed: Key;
+    /** Testo dell'errore da mostrare; `null`: lo gestisce il chiamante (niente finestra). */
+    errorText?: (e: unknown) => string | null;
   }): Promise<{ value: T; stopped: boolean } | null> {
     if (!this.canStart(kind)) return null;
     this.running.add(kind);
@@ -92,7 +102,8 @@ export class Jobs {
       const value = await o.run();
       return { value, stopped: p.stopping };
     } catch (e) {
-      void dialog.alert(t(o.failed), String(e));
+      const msg = o.errorText ? o.errorText(e) : errorText(e);
+      if (msg !== null) void dialog.alert(t(o.failed), msg);
       return null;
     } finally {
       un?.();
