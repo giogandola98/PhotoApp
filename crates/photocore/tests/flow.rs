@@ -533,9 +533,14 @@ fn apple_photos_fixture() {
     // video Live di A non è un elemento a sé.
     assert_eq!(all.len(), 6);
     // `UUID-C.aae` (modifiche di Foto) appartiene a C: non è "senza elemento".
+    // Percorsi nel formato del sistema (su Windows con `\`).
     assert_eq!(
         r.unmatched,
-        ["originals/B/SCONOSCIUTO.jpeg"].map(|x| std::path::PathBuf::from(x).display().to_string())
+        [std::path::Path::new("originals")
+            .join("B")
+            .join("SCONOSCIUTO.jpeg")
+            .display()
+            .to_string()]
     );
     assert!(
         r.progress
