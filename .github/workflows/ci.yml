@@ -1,10 +1,16 @@
 # Test e controlli a ogni push / pull request, su Linux, macOS e Windows.
+# Le azioni di terzi sono fissate a un commit (il commento dice la versione):
+# un tag spostato non può cambiare cosa gira qui.
 name: ci
 
 on:
   push:
     branches: [main]
   pull_request:
+
+# Solo lettura del repository: la CI non scrive nulla.
+permissions:
+  contents: read
 
 jobs:
   test:
@@ -14,38 +20,44 @@ jobs:
         platform: [ubuntu-22.04, macos-latest, windows-latest]
     runs-on: ${{ matrix.platform }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Dipendenze Linux
         if: matrix.platform == 'ubuntu-22.04'
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
           cache: npm
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
+          # Con l'azione fissata a un commit la versione va detta qui.
+          toolchain: stable
           components: clippy
-      - uses: swatinem/rust-cache@v2
-      - run: npm ci
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: npm ci --ignore-scripts
       - run: npx tsc --noEmit
+      - run: npm run check:i18n
       - run: npm run build
+      # Gli stessi test della regola in CLAUDE.md (`cargo test --workspace`);
+      # photocore in release per la velocità dei test sulle immagini.
       - run: cargo test -p photocore --release
+      - run: cargo test --workspace --exclude photocore
       - run: cargo clippy --workspace --all-targets -- -D warnings
 
   checks:
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      # Il controllo tag = versione è in release.yml (questo flusso non gira sui tag).
       - name: Versione unica (Cargo = package.json)
         run: |
           cargo_v=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
           npm_v=$(node -p "require('./package.json').version")
           echo "Cargo $cargo_v, package.json $npm_v"
           test "$cargo_v" = "$npm_v"
-          if [ "${GITHUB_REF_TYPE}" = tag ]; then test "v$cargo_v" = "${GITHUB_REF_NAME}"; fi
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: cargo-audit
       # Fallisce sulle vulnerabilità; le librerie "non mantenute" restano avvisi.

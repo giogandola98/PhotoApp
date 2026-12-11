@@ -2,11 +2,13 @@
 //!
 //! - JPEG/PNG/TIFF/WebP/GIF/BMP: decodifica con `image`.
 //! - RAW: anteprima JPEG incorporata via `rawler` (veloce), altrimenti sviluppo completo.
-//! - HEIC/AVIF: `sips` su macOS, altrimenti `ffmpeg` se presente.
+//! - HEIC/HEIF: decodificatore Rust integrato (zune-heic), su ogni sistema;
+//!   solo se non ce la fa `sips`/Quick Look su macOS o `ffmpeg` se presente.
+//! - AVIF: `sips` su macOS, altrimenti `ffmpeg` se presente.
 //! - Video: Quick Look su macOS, altrimenti un fotogramma con `ffmpeg` se presente.
 
-use crate::tr;
 use crate::meta::Kind;
+use crate::tr;
 use anyhow::{anyhow, bail, Context, Result};
 use image::{imageops::FilterType, DynamicImage, ImageDecoder, ImageReader};
 use std::path::Path;
@@ -28,8 +30,12 @@ pub(crate) fn orientation_from_exif(o: Option<u16>) -> image::metadata::Orientat
 }
 
 fn decode_with_image(path: &Path) -> Result<DynamicImage> {
-    let mut dec = ImageReader::open(path)?.with_guessed_format()?.into_decoder()?;
-    let orient = dec.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut dec = ImageReader::open(path)?
+        .with_guessed_format()?
+        .into_decoder()?;
+    let orient = dec
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
     let mut img = DynamicImage::from_decoder(dec)?;
     img.apply_orientation(orient);
     Ok(img)
@@ -41,18 +47,34 @@ fn decode_with_image(path: &Path) -> Result<DynamicImage> {
 /// decodificatore software: quello via VideoToolbox (macOS) dà blocchi di
 /// colore sbagliati su alcune foto.
 pub fn decode_heic(path: &Path) -> Result<DynamicImage> {
-    use zune_heic::zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions};
+    use zune_heic::zune_core::{
+        bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions,
+    };
     let data = std::fs::read(path)?;
-    let opts = DecoderOptions::default().hvec_set_use_videotoolbox(false).set_max_width(1 << 16).set_max_height(1 << 16);
+    let opts = DecoderOptions::default()
+        .hvec_set_use_videotoolbox(false)
+        .set_max_width(1 << 16)
+        .set_max_height(1 << 16);
     let mut dec = zune_heic::HeifDecoder::new_with_options(ZCursor::new(data.as_slice()), opts);
     let px = dec.decode().map_err(|e| anyhow!("heic: {e:?}"))?;
-    let (w, h) = (dec.width().context(tr!(HeicNoWidth))? as u32, dec.height().context(tr!(HeicNoHeight))? as u32);
+    let (w, h) = (
+        dec.width().context(tr!(HeicNoWidth))? as u32,
+        dec.height().context(tr!(HeicNoHeight))? as u32,
+    );
     let cs = dec.colorspace().context(tr!(HeicNoColorSpace))?;
     Ok(match cs {
-        ColorSpace::RGB => DynamicImage::ImageRgb8(image::RgbImage::from_raw(w, h, px).context("heic rgb")?),
-        ColorSpace::RGBA => DynamicImage::ImageRgba8(image::RgbaImage::from_raw(w, h, px).context("heic rgba")?),
-        ColorSpace::Luma => DynamicImage::ImageLuma8(image::GrayImage::from_raw(w, h, px).context("heic luma")?),
-        ColorSpace::LumaA => DynamicImage::ImageLumaA8(image::GrayAlphaImage::from_raw(w, h, px).context("heic luma+a")?),
+        ColorSpace::RGB => {
+            DynamicImage::ImageRgb8(image::RgbImage::from_raw(w, h, px).context("heic rgb")?)
+        }
+        ColorSpace::RGBA => {
+            DynamicImage::ImageRgba8(image::RgbaImage::from_raw(w, h, px).context("heic rgba")?)
+        }
+        ColorSpace::Luma => {
+            DynamicImage::ImageLuma8(image::GrayImage::from_raw(w, h, px).context("heic luma")?)
+        }
+        ColorSpace::LumaA => DynamicImage::ImageLumaA8(
+            image::GrayAlphaImage::from_raw(w, h, px).context("heic luma+a")?,
+        ),
         other => bail!(tr!(HeicColorSpace, cs = format!("{other:?}"))),
     })
 }
@@ -77,8 +99,12 @@ fn decode_jpeg_scaled(path: &Path, max: u32, orientation: Option<u16>) -> Result
     let info = dec.info().context("jpeg")?;
     let (w, h) = (info.width as u32, info.height as u32);
     let mut img = match info.pixel_format {
-        jpeg_decoder::PixelFormat::RGB24 => DynamicImage::ImageRgb8(image::RgbImage::from_raw(w, h, px).context("jpeg rgb")?),
-        jpeg_decoder::PixelFormat::L8 => DynamicImage::ImageLuma8(image::GrayImage::from_raw(w, h, px).context("jpeg luma")?),
+        jpeg_decoder::PixelFormat::RGB24 => {
+            DynamicImage::ImageRgb8(image::RgbImage::from_raw(w, h, px).context("jpeg rgb")?)
+        }
+        jpeg_decoder::PixelFormat::L8 => {
+            DynamicImage::ImageLuma8(image::GrayImage::from_raw(w, h, px).context("jpeg luma")?)
+        }
         other => bail!("jpeg: formato {other:?} non gestito dal percorso veloce"),
     };
     // Orientamento dall'EXIF del file stesso (come fa il decoder di `image`):
@@ -130,7 +156,9 @@ fn decode_raw(path: &Path, orientation: Option<u16>, want: u32) -> Result<Dynami
 pub fn develop_raw(path: &Path) -> Result<DynamicImage> {
     let raw = rawler::decode_file(path).map_err(|e| anyhow!("rawler decode: {e:?}"))?;
     let dev = rawler::imgop::develop::RawDevelop::default();
-    let inter = dev.develop_intermediate(&raw).map_err(|e| anyhow!("develop: {e:?}"))?;
+    let inter = dev
+        .develop_intermediate(&raw)
+        .map_err(|e| anyhow!("develop: {e:?}"))?;
     let img = inter.to_dynamic_image().context(tr!(DevelopEmpty))?;
     Ok(DynamicImage::ImageRgb8(raw_base_look(&img.into_rgb8())))
 }
@@ -169,7 +197,9 @@ pub fn raw_base_look(src: &image::RgbImage) -> image::RgbImage {
     let gamma = (0.42f32.ln() / median.ln()).clamp(0.55, 1.5);
     let mut lut = [0u8; 256];
     for (i, v) in lut.iter_mut().enumerate() {
-        let x = ((i as f32 / 255.0 - black) / (white - black)).clamp(0.0, 1.0).powf(gamma);
+        let x = ((i as f32 / 255.0 - black) / (white - black))
+            .clamp(0.0, 1.0)
+            .powf(gamma);
         // Curva a S leggera.
         let s = x * x * (3.0 - 2.0 * x);
         let y = x + 0.18 * (s - x);
@@ -178,15 +208,26 @@ pub fn raw_base_look(src: &image::RgbImage) -> image::RgbImage {
     const SAT: f32 = 1.12;
     let mut out = image::RgbImage::new(src.width(), src.height());
     let w = src.width() as usize * 3;
-    out.par_chunks_mut(w).zip(src.par_chunks(w)).for_each(|(o, i)| {
-        for (op, ip) in o.as_chunks_mut::<3>().0.iter_mut().zip(i.as_chunks::<3>().0) {
-            let c = [lut[ip[0] as usize] as f32, lut[ip[1] as usize] as f32, lut[ip[2] as usize] as f32];
-            let g = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
-            for k in 0..3 {
-                op[k] = (g + (c[k] - g) * SAT).clamp(0.0, 255.0) as u8;
+    out.par_chunks_mut(w)
+        .zip(src.par_chunks(w))
+        .for_each(|(o, i)| {
+            for (op, ip) in o
+                .as_chunks_mut::<3>()
+                .0
+                .iter_mut()
+                .zip(i.as_chunks::<3>().0)
+            {
+                let c = [
+                    lut[ip[0] as usize] as f32,
+                    lut[ip[1] as usize] as f32,
+                    lut[ip[2] as usize] as f32,
+                ];
+                let g = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+                for k in 0..3 {
+                    op[k] = (g + (c[k] - g) * SAT).clamp(0.0, 255.0) as u8;
+                }
             }
-        }
-    });
+        });
     out
 }
 
@@ -196,7 +237,11 @@ fn via_command(path: &Path, max: u32, video: bool) -> Result<DynamicImage> {
     let mut ok = false;
     if cfg!(target_os = "macos") && !video {
         ok = run_with_timeout(
-            Command::new("sips").args(["-s", "format", "jpeg", "-Z", &max.to_string()]).arg(path).arg("--out").arg(&out_path),
+            Command::new("sips")
+                .args(["-s", "format", "jpeg", "-Z", &max.to_string()])
+                .arg(path)
+                .arg("--out")
+                .arg(&out_path),
             TOOL_TIMEOUT_SECS,
         );
     }
@@ -213,7 +258,16 @@ fn via_command(path: &Path, max: u32, video: bool) -> Result<DynamicImage> {
         if video {
             cmd.args(["-ss", "0.5"]);
         }
-        cmd.arg("-i").arg(path).args(["-frames:v", "1", "-vf", &format!("scale='min({max},iw)':-2")]).arg(&out_path);
+        cmd.arg("-i")
+            .arg(path)
+            .args([
+                "-frames:v",
+                "1",
+                "-vf",
+                &format!("scale='min({max},iw)':-2"),
+            ])
+            .arg(&out_path);
+        no_console_window(&mut cmd);
         ok = run_with_timeout(&mut cmd, TOOL_TIMEOUT_SECS);
     }
     if !ok {
@@ -222,18 +276,38 @@ fn via_command(path: &Path, max: u32, video: bool) -> Result<DynamicImage> {
     Ok(image::open(&out_path)?)
 }
 
+/// Su Windows un programma a riga di comando (ffmpeg) lanciato da un'app
+/// grafica apre una finestra di console per ogni miniatura: si evita.
+fn no_console_window(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    let _ = cmd;
+}
+
 /// Esegue un programma esterno con un tempo massimo: un file danneggiato non
 /// deve bloccare un import (Quick Look, per esempio, può restare appeso).
 fn run_with_timeout(cmd: &mut Command, secs: u64) -> bool {
     use std::process::Stdio;
-    let Ok(mut child) = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else {
+    let Ok(mut child) = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
         return false;
     };
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return status.success(),
-            Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(25)),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(25))
+            }
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -249,7 +323,10 @@ const TOOL_TIMEOUT_SECS: u64 = 30;
 const RETRY_FAILED_SECS: u64 = 24 * 3600;
 
 fn failed_marker(thumb: &Path) -> std::path::PathBuf {
-    let stem = thumb.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let stem = thumb
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
     thumb.with_file_name(format!("{stem}-failed"))
 }
 
@@ -274,11 +351,17 @@ pub fn recently_failed(thumb: &Path) -> bool {
 fn via_quicklook(path: &Path, max: u32) -> Result<DynamicImage> {
     let dir = tempfile::tempdir()?;
     let ok = run_with_timeout(
-        Command::new("qlmanage").args(["-t", "-s", &max.to_string(), "-o"]).arg(dir.path()).arg(path),
+        Command::new("qlmanage")
+            .args(["-t", "-s", &max.to_string(), "-o"])
+            .arg(dir.path())
+            .arg(path),
         TOOL_TIMEOUT_SECS,
     );
     // qlmanage scrive "<nome file>.png" nella cartella indicata.
-    let out = std::fs::read_dir(dir.path())?.flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|e| e == "png"));
+    let out = std::fs::read_dir(dir.path())?
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|e| e == "png"));
     match out {
         Some(p) if ok => Ok(image::open(p)?),
         _ => bail!(tr!(QuickLookFailed, path = path.display())),
@@ -286,7 +369,13 @@ fn via_quicklook(path: &Path, max: u32) -> Result<DynamicImage> {
 }
 
 /// Produce un'immagine ridimensionata (lato lungo <= `max`).
-pub fn render(path: &Path, kind: Kind, ext: &str, orientation: Option<u16>, max: u32) -> Result<DynamicImage> {
+pub fn render(
+    path: &Path,
+    kind: Kind,
+    ext: &str,
+    orientation: Option<u16>,
+    max: u32,
+) -> Result<DynamicImage> {
     let img = match kind {
         Kind::Raw => decode_raw(path, orientation, max)?,
         Kind::Video => via_command(path, max, true)?,
@@ -307,8 +396,15 @@ pub fn render(path: &Path, kind: Kind, ext: &str, orientation: Option<u16>, max:
     // Riduzione in due passi: veloce `thumbnail` fino a 2x, poi filtro di qualità.
     let (w, h) = (img.width(), img.height());
     let scale = max as f64 / w.max(h) as f64;
-    let (tw, th) = (((w as f64) * scale).round() as u32, ((h as f64) * scale).round() as u32);
-    let img = if w > tw * 3 { img.thumbnail(tw * 2, th * 2) } else { img };
+    let (tw, th) = (
+        ((w as f64) * scale).round() as u32,
+        ((h as f64) * scale).round() as u32,
+    );
+    let img = if w > tw * 3 {
+        img.thumbnail(tw * 2, th * 2)
+    } else {
+        img
+    };
     Ok(img.resize(tw.max(1), th.max(1), FilterType::CatmullRom))
 }
 
@@ -343,7 +439,8 @@ pub fn encode_jpeg(img: &DynamicImage, quality: u8) -> Result<Vec<u8>> {
             (converted.as_raw(), ColorType::Rgb)
         }
     };
-    enc.encode(data, w, h, color).map_err(|e| anyhow!("jpeg: {e}"))?;
+    enc.encode(data, w, h, color)
+        .map_err(|e| anyhow!("jpeg: {e}"))?;
     Ok(out)
 }
 
@@ -370,7 +467,11 @@ pub fn save_thumb_pair(img: &DynamicImage, big: &Path, small: &Path) -> Result<(
 /// Miniatura piccola (lato lungo `SMALL_THUMB`) da un'immagine in memoria.
 pub fn save_small(img: &DynamicImage, small: &Path) -> Result<()> {
     if img.width().max(img.height()) > SMALL_THUMB {
-        save_jpeg(&img.thumbnail(SMALL_THUMB, SMALL_THUMB), small, THUMB_QUALITY)
+        save_jpeg(
+            &img.thumbnail(SMALL_THUMB, SMALL_THUMB),
+            small,
+            THUMB_QUALITY,
+        )
     } else {
         save_jpeg(img, small, THUMB_QUALITY)
     }
@@ -403,7 +504,10 @@ mod tests {
         for ((x, y), want) in [((80, 20), [56, 129, 187]), ((40, 70), [113, 148, 132])] {
             let got = img.get_pixel(x, y).0;
             for k in 0..3 {
-                assert!((got[k] as i32 - want[k]).abs() <= 6, "pixel {x},{y}: {got:?} invece di {want:?}");
+                assert!(
+                    (got[k] as i32 - want[k]).abs() <= 6,
+                    "pixel {x},{y}: {got:?} invece di {want:?}"
+                );
             }
         }
     }
@@ -417,7 +521,13 @@ mod tests {
         enc.set_sampling_factor(SamplingFactor::R_4_2_0);
         enc.set_optimized_huffman_tables(optimize);
         enc.set_progressive(progressive);
-        enc.encode(rgb.as_raw(), rgb.width() as u16, rgb.height() as u16, ColorType::Rgb).unwrap();
+        enc.encode(
+            rgb.as_raw(),
+            rgb.width() as u16,
+            rgb.height() as u16,
+            ColorType::Rgb,
+        )
+        .unwrap();
         out.len()
     }
 
@@ -430,15 +540,22 @@ mod tests {
             .flatten()
             .flatten()
             .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("heic")))
+            .filter(|p| {
+                p.extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("heic"))
+            })
             .take(4)
             .filter_map(|p| decode_heic(&p).ok())
             .collect();
         if imgs.is_empty() {
-            imgs.push(DynamicImage::ImageRgb8(image::RgbImage::from_fn(1600, 1200, |x, y| {
-                let n = ((x * 7919 + y * 104729) % 31) as u8;
-                image::Rgb([(x / 7) as u8 ^ n, (y / 5) as u8, ((x + y) / 13) as u8])
-            })));
+            imgs.push(DynamicImage::ImageRgb8(image::RgbImage::from_fn(
+                1600,
+                1200,
+                |x, y| {
+                    let n = ((x * 7919 + y * 104729) % 31) as u8;
+                    image::Rgb([(x / 7) as u8 ^ n, (y / 5) as u8, ((x + y) / 13) as u8])
+                },
+            )));
         }
         let mut sums = [0usize; 3];
         for img in &imgs {
@@ -458,10 +575,16 @@ mod tests {
             sums[2],
             100.0 * (sums[2] as f64 / sums[0] as f64 - 1.0),
         );
-        assert!(sums[1] < sums[0], "le tabelle ottimizzate devono ridurre le dimensioni");
+        assert!(
+            sums[1] < sums[0],
+            "le tabelle ottimizzate devono ridurre le dimensioni"
+        );
         // Quella in uso non è più grande dell'alternativa scartata.
         let t = downscale(&imgs[0], THUMB_SIZE);
-        assert_eq!(encode_jpeg(&t, THUMB_QUALITY).unwrap().len(), encode_variant(&t, THUMB_QUALITY, true, PROGRESSIVE));
+        assert_eq!(
+            encode_jpeg(&t, THUMB_QUALITY).unwrap().len(),
+            encode_variant(&t, THUMB_QUALITY, true, PROGRESSIVE)
+        );
     }
 
     #[test]
@@ -472,7 +595,9 @@ mod tests {
             image::Rgb([v, v + 5, v])
         });
         let out = raw_base_look(&src);
-        let mean = |img: &image::RgbImage| img.pixels().map(|p| p.0[1] as f64).sum::<f64>() / img.pixels().len() as f64;
+        let mean = |img: &image::RgbImage| {
+            img.pixels().map(|p| p.0[1] as f64).sum::<f64>() / img.pixels().len() as f64
+        };
         assert!(mean(&out) > mean(&src) * 2.0, "più luminosa");
         let range = |img: &image::RgbImage| {
             let v: Vec<u8> = img.pixels().map(|p| p.0[1]).collect();

@@ -1,10 +1,11 @@
-//! Localization of the user-facing texts produced in Rust (errors shown in
-//! the interface, import phases, import log, native macOS menu).
+//! Traduzione dei testi per l'utente prodotti in Rust (errori mostrati
+//! nell'interfaccia, fasi dell'import, registro dell'import, menu nativo di
+//! macOS).
 //!
-//! The language is chosen once at startup from the OS preferences (see
-//! `set_lang`); until then, and outside the app (CLI, tests), it is English.
-//! Every key has a text for every language: the table rows are fixed-size
-//! arrays, so a missing translation does not compile.
+//! La lingua si sceglie una volta all'avvio dalle preferenze del sistema
+//! (vedi `set_lang`); fino ad allora, e fuori dall'app (CLI, test), è
+//! l'inglese. Ogni chiave ha un testo per ogni lingua: le righe della tabella
+//! sono array di lunghezza fissa, quindi una traduzione mancante non compila.
 //!
 //! ```ignore
 //! tr!(NoLibraryOpen)                    // -> &'static str
@@ -14,7 +15,7 @@
 use std::fmt::{Display, Write as _};
 use std::sync::atomic::{AtomicU8, Ordering};
 
-/// Supported languages, in the order of the columns of the table.
+/// Lingue supportate, nell'ordine delle colonne della tabella.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Lang {
@@ -31,51 +32,67 @@ pub enum Lang {
 const LANGS: usize = 8;
 
 impl Lang {
-    pub const ALL: [Lang; LANGS] = [Lang::En, Lang::It, Lang::Fr, Lang::De, Lang::Es, Lang::Pt, Lang::Uk, Lang::Ru];
+    pub const ALL: [Lang; LANGS] = [
+        Lang::En,
+        Lang::It,
+        Lang::Fr,
+        Lang::De,
+        Lang::Es,
+        Lang::Pt,
+        Lang::Uk,
+        Lang::Ru,
+    ];
 
-    /// ISO 639-1 code ("en", "it", …).
+    /// Codice ISO 639-1 ("en", "it", …).
     pub fn code(self) -> &'static str {
         ["en", "it", "fr", "de", "es", "pt", "uk", "ru"][self as usize]
     }
 
-    /// Language of a locale tag such as "it-IT", "pt_BR.UTF-8" or "uk":
-    /// only the primary subtag counts. `None` if not supported.
+    /// Lingua di un tag di localizzazione come "it-IT", "pt_BR.UTF-8" o "uk":
+    /// conta solo il primo sottotag. `None` se non è supportata.
     pub fn from_tag(tag: &str) -> Option<Lang> {
         let primary = tag.split(['-', '_', '.', '@']).next()?.trim();
-        Lang::ALL.into_iter().find(|l| primary.eq_ignore_ascii_case(l.code()))
+        Lang::ALL
+            .into_iter()
+            .find(|l| primary.eq_ignore_ascii_case(l.code()))
     }
 
-    /// First supported language in a preference list (most preferred
-    /// first), as macOS itself does to pick the app's localization;
-    /// English if none is supported.
+    /// Prima lingua supportata in un elenco di preferenze (la preferita per
+    /// prima), come fa macOS stesso per scegliere la localizzazione dell'app;
+    /// l'inglese se nessuna è supportata.
     pub fn pick<S: AsRef<str>>(tags: impl IntoIterator<Item = S>) -> Lang {
-        tags.into_iter().find_map(|t| Lang::from_tag(t.as_ref())).unwrap_or(Lang::En)
+        tags.into_iter()
+            .find_map(|t| Lang::from_tag(t.as_ref()))
+            .unwrap_or(Lang::En)
     }
 }
 
 static LANG: AtomicU8 = AtomicU8::new(Lang::En as u8);
 
-/// Sets the language of the texts (once, at startup).
+/// Imposta la lingua dei testi (una volta, all'avvio).
 pub fn set_lang(lang: Lang) {
     LANG.store(lang as u8, Ordering::Relaxed);
 }
 
-/// Current language.
+/// Lingua attuale.
 pub fn lang() -> Lang {
-    Lang::ALL.get(LANG.load(Ordering::Relaxed) as usize).copied().unwrap_or(Lang::En)
+    Lang::ALL
+        .get(LANG.load(Ordering::Relaxed) as usize)
+        .copied()
+        .unwrap_or(Lang::En)
 }
 
-/// Text of a key in the current language.
+/// Testo di una chiave nella lingua attuale.
 pub fn tr(key: Key) -> &'static str {
     tr_in(key, lang())
 }
 
-/// Text of a key in a given language.
+/// Testo di una chiave in una lingua data.
 pub fn tr_in(key: Key, lang: Lang) -> &'static str {
     TABLE[key as usize][lang as usize]
 }
 
-/// Text of a key with its `{name}` placeholders filled in.
+/// Testo di una chiave con i segnaposto `{name}` riempiti.
 pub fn fill(key: Key, args: &[(&str, &dyn Display)]) -> String {
     fill_template(tr(key), args)
 }
@@ -107,8 +124,26 @@ fn fill_template(t: &str, args: &[(&str, &dyn Display)]) -> String {
     out
 }
 
-/// `tr!(Key)` gives the text (`&'static str`); `tr!(Key, name = value, …)`
-/// gives a `String` with the `{name}` placeholders filled in.
+/// Dimensione per un messaggio: "3.2 GB" / "850 MB" (con la virgola
+/// decimale dove la lingua la usa).
+pub fn fmt_bytes(n: u64) -> String {
+    const MB: f64 = 1024.0 * 1024.0;
+    let (v, unit) = if n as f64 >= 1024.0 * MB {
+        (n as f64 / (1024.0 * MB), Key::UnitGB)
+    } else {
+        (n as f64 / MB, Key::UnitMB)
+    };
+    let s = format!("{v:.1}");
+    let s = if lang() == Lang::En {
+        s
+    } else {
+        s.replace('.', ",")
+    };
+    format!("{s}\u{a0}{}", tr(unit))
+}
+
+/// `tr!(Key)` dà il testo (`&'static str`); `tr!(Key, name = value, …)` dà
+/// una `String` con i segnaposto `{name}` riempiti.
 #[macro_export]
 macro_rules! tr {
     ($key:ident) => {
@@ -124,7 +159,7 @@ macro_rules! tr {
 
 macro_rules! table {
     ($($key:ident => [$($text:expr),* $(,)?],)*) => {
-        /// Translatable texts. Columns: en, it, fr, de, es, pt, uk, ru.
+        /// Testi traducibili. Colonne: en, it, fr, de, es, pt, uk, ru.
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub enum Key {
             $($key,)*
@@ -139,7 +174,7 @@ macro_rules! table {
 }
 
 table! {
-    // ---- macOS menu bar (AppKit's own wording in each language) ----
+    // ---- Barra dei menu di macOS (le parole di AppKit in ogni lingua) ----
     MenuAbout => ["About PhotoApp", "Informazioni su PhotoApp", "À propos de PhotoApp", "Über PhotoApp", "Acerca de PhotoApp", "Sobre o PhotoApp", "Про PhotoApp", "О приложении PhotoApp"],
     MenuServices => ["Services", "Servizi", "Services", "Dienste", "Servicios", "Serviços", "Служби", "Службы"],
     MenuHide => ["Hide PhotoApp", "Nascondi PhotoApp", "Masquer PhotoApp", "PhotoApp ausblenden", "Ocultar PhotoApp", "Ocultar PhotoApp", "Сховати PhotoApp", "Скрыть PhotoApp"],
@@ -217,11 +252,31 @@ table! {
         "Дочекайтеся завершення поточного імпорту, перевірки або експорту",
         "Дождитесь окончания текущего импорта, проверки или экспорта",
     ],
+    LockFileNotAFile => [
+        "The library's lock file (library.lock) is not a regular file: remove it and try again",
+        "Il file di blocco della libreria (library.lock) non è un file normale: toglilo e riprova",
+        "Le fichier de verrouillage de la bibliothèque (library.lock) n’est pas un fichier ordinaire : supprimez-le et réessayez",
+        "Die Sperrdatei der Mediathek (library.lock) ist keine normale Datei: Entferne sie und versuche es erneut",
+        "El archivo de bloqueo de la biblioteca (library.lock) no es un archivo normal: elimínalo y vuelve a intentarlo",
+        "O arquivo de bloqueio da biblioteca (library.lock) não é um arquivo comum: remova-o e tente novamente",
+        "Файл блокування бібліотеки (library.lock) не є звичайним файлом: видаліть його й спробуйте ще раз",
+        "Файл блокировки библиотеки (library.lock) не является обычным файлом: удалите его и попробуйте снова",
+    ],
     ExportRunning => ["An export is already in progress", "Un export è già in corso", "Une exportation est déjà en cours", "Es läuft bereits ein Export", "Ya hay una exportación en curso", "Já há uma exportação em andamento", "Експорт уже триває", "Экспорт уже выполняется"],
     ModelTooLarge => ["{name}: the downloaded file is too large", "{name}: il file scaricato è troppo grande", "{name} : le fichier téléchargé est trop volumineux", "{name}: Die geladene Datei ist zu groß", "{name}: el archivo descargado es demasiado grande", "{name}: o arquivo baixado é grande demais", "{name}: завантажений файл завеликий", "{name}: загруженный файл слишком большой"],
     FaceModelsMissing => ["face models are missing", "modelli dei volti mancanti", "modèles de visages manquants", "Gesichtsmodelle fehlen", "faltan los modelos de caras", "modelos de rostos ausentes", "відсутні моделі облич", "отсутствуют модели лиц"],
 
-    // ---- Engine (photocore) ----
+    // ---- Motore (photocore) ----
+    RestoreNotCompleted => [
+        "The backup was not restored and the current catalog is unchanged. Close other programs that may be using the library folder (antivirus, backup or sync tools) and try again",
+        "Il backup non è stato ripristinato e il catalogo attuale non è cambiato. Chiudi gli altri programmi che potrebbero usare la cartella della libreria (antivirus, backup o sincronizzazione) e riprova",
+        "La sauvegarde n’a pas été restaurée et le catalogue actuel est inchangé. Fermez les autres programmes qui pourraient utiliser le dossier de la photothèque (antivirus, sauvegarde ou synchronisation) et réessayez",
+        "Das Backup wurde nicht wiederhergestellt, der aktuelle Katalog ist unverändert. Schließe andere Programme, die den Mediathek-Ordner verwenden könnten (Virenschutz, Backup oder Synchronisierung), und versuche es erneut",
+        "La copia de seguridad no se ha restaurado y el catálogo actual no ha cambiado. Cierra otros programas que puedan estar usando la carpeta de la fototeca (antivirus, copias de seguridad o sincronización) e inténtalo de nuevo",
+        "O backup não foi restaurado e o catálogo atual não foi alterado. Feche outros programas que possam estar usando a pasta da fototeca (antivírus, backup ou sincronização) e tente novamente",
+        "Резервну копію не відновлено, поточний каталог не змінено. Закрийте інші програми, які можуть використовувати папку медіатеки (антивірус, резервне копіювання чи синхронізація), і спробуйте ще раз",
+        "Резервная копия не восстановлена, текущий каталог не изменен. Закройте другие программы, которые могут использовать папку медиатеки (антивирус, резервное копирование или синхронизация), и повторите попытку",
+    ],
     InvalidPath => ["invalid path", "percorso non valido", "chemin non valide", "ungültiger Pfad", "ruta no válida", "caminho inválido", "недійсний шлях", "недопустимый путь"],
     CannotRead => ["can’t read {path}", "impossibile leggere {path}", "impossible de lire {path}", "{path} kann nicht gelesen werden", "no se puede leer {path}", "não é possível ler {path}", "не вдається прочитати {path}", "не удается прочитать {path}"],
     ApplePhotosSchema => ["unrecognized Photos.sqlite schema (ZASSET missing)", "schema di Photos.sqlite non riconosciuto (manca ZASSET)", "schéma de Photos.sqlite non reconnu (ZASSET manquant)", "Schema von Photos.sqlite nicht erkannt (ZASSET fehlt)", "esquema de Photos.sqlite no reconocido (falta ZASSET)", "esquema do Photos.sqlite não reconhecido (falta ZASSET)", "схему Photos.sqlite не розпізнано (немає ZASSET)", "схема Photos.sqlite не распознана (нет ZASSET)"],
@@ -252,14 +307,14 @@ table! {
         "{name}: копия в медиатеке не совпадает с импортированным файлом (резервная копия каталога, сделанная перед импортом, сохранена)",
     ],
     ImportVerifyRemoved => [
-        "{name}: the copy written to the library was damaged and the original file could no longer be read, so it was not imported. Import it again.",
-        "{name}: la copia scritta nella libreria era danneggiata e il file di origine non era più leggibile, quindi non è stato importato. Importalo di nuovo.",
-        "{name} : la copie écrite dans la photothèque était endommagée et le fichier d’origine n’était plus lisible ; il n’a donc pas été importé. Importez-le à nouveau.",
-        "{name}: Die in die Mediathek geschriebene Kopie war beschädigt und die Originaldatei war nicht mehr lesbar, daher wurde sie nicht importiert. Importiere sie erneut.",
-        "{name}: la copia escrita en la fototeca estaba dañada y el archivo de origen ya no se podía leer, por lo que no se ha importado. Vuelve a importarlo.",
-        "{name}: a cópia gravada na fototeca estava danificada e o arquivo de origem não pôde mais ser lido, por isso não foi importado. Importe-o novamente.",
-        "{name}: копія, записана в медіатеку, була пошкоджена, а вихідний файл уже не читався, тому його не імпортовано. Імпортуйте його ще раз.",
-        "{name}: копия, записанная в медиатеку, была повреждена, а исходный файл больше не читался, поэтому он не импортирован. Импортируйте его снова.",
+        "{name}: the copy written to the library was damaged and the original file could no longer be read ({reason}), so it was not imported. Import it again.",
+        "{name}: la copia scritta nella libreria era danneggiata e il file di origine non era più leggibile ({reason}), quindi non è stato importato. Importalo di nuovo.",
+        "{name} : la copie écrite dans la photothèque était endommagée et le fichier d’origine n’était plus lisible ({reason}) ; il n’a donc pas été importé. Importez-le à nouveau.",
+        "{name}: Die in die Mediathek geschriebene Kopie war beschädigt und die Originaldatei war nicht mehr lesbar ({reason}), daher wurde sie nicht importiert. Importiere sie erneut.",
+        "{name}: la copia escrita en la fototeca estaba dañada y el archivo de origen ya no se podía leer ({reason}), por lo que no se ha importado. Vuelve a importarlo.",
+        "{name}: a cópia gravada na fototeca estava danificada e o arquivo de origem não pôde mais ser lido ({reason}), por isso não foi importado. Importe-o novamente.",
+        "{name}: копія, записана в медіатеку, була пошкоджена, а вихідний файл уже не читався ({reason}), тому його не імпортовано. Імпортуйте його ще раз.",
+        "{name}: копия, записанная в медиатеку, была повреждена, а исходный файл больше не читался ({reason}), поэтому он не импортирован. Импортируйте его снова.",
     ],
     OrphanUnrecognized => [
         "{name}: file type not recognized, left in the library folder",
@@ -273,17 +328,17 @@ table! {
     ],
     PhaseDone => ["Done", "Completato", "Terminé", "Fertig", "Completado", "Concluído", "Завершено", "Завершено"],
     LogSourceApple => ["Apple Photos: {path}", "Apple Foto: {path}", "Photos d’Apple : {path}", "Apple Fotos: {path}", "Fotos de Apple: {path}", "Fotos da Apple: {path}", "Фото Apple: {path}", "Apple «Фото»: {path}"],
-    // chrono format of the date in the import log.
+    // Formato chrono della data nel registro dell'import.
     LogDateFormat => ["%Y-%m-%d %H:%M", "%d/%m/%Y %H:%M", "%d/%m/%Y %H:%M", "%d.%m.%Y %H:%M", "%d/%m/%Y %H:%M", "%d/%m/%Y %H:%M", "%d.%m.%Y %H:%M", "%d.%m.%Y %H:%M"],
     LogHeader => [
-        "PhotoApp {version} — import of {date}\nSource: {source}\nNew: {imported}  Already in library: {duplicates}  Restored from the trash: {restored}  Previously deleted: {skipped}  Errors: {failed}\n\n",
-        "PhotoApp {version} — import del {date}\nSorgente: {source}\nNuovi: {imported}  Già presenti: {duplicates}  Ripristinati dal cestino: {restored}  Eliminati in passato: {skipped}  Errori: {failed}\n\n",
-        "PhotoApp {version} — importation du {date}\nSource : {source}\nNouveaux : {imported}  Déjà présents : {duplicates}  Récupérés de la corbeille : {restored}  Supprimés auparavant : {skipped}  Erreurs : {failed}\n\n",
-        "PhotoApp {version} — Import vom {date}\nQuelle: {source}\nNeu: {imported}  Bereits vorhanden: {duplicates}  Aus dem Papierkorb wiederhergestellt: {restored}  Früher gelöscht: {skipped}  Fehler: {failed}\n\n",
-        "PhotoApp {version} — importación del {date}\nOrigen: {source}\nNuevos: {imported}  Ya presentes: {duplicates}  Recuperados de la papelera: {restored}  Eliminados anteriormente: {skipped}  Errores: {failed}\n\n",
-        "PhotoApp {version} — importação de {date}\nOrigem: {source}\nNovos: {imported}  Já presentes: {duplicates}  Recuperados do lixo: {restored}  Apagados anteriormente: {skipped}  Erros: {failed}\n\n",
-        "PhotoApp {version} — імпорт від {date}\nДжерело: {source}\nНові: {imported}  Уже є: {duplicates}  Відновлені з кошика: {restored}  Видалені раніше: {skipped}  Помилки: {failed}\n\n",
-        "PhotoApp {version} — импорт от {date}\nИсточник: {source}\nНовые: {imported}  Уже есть: {duplicates}  Восстановлены из корзины: {restored}  Удалены ранее: {skipped}  Ошибки: {failed}\n\n",
+        "PhotoApp {version} — import of {date}\nSource: {source}\nNew: {imported}  Already in library: {duplicates}  Restored from the trash: {restored}  Previously deleted: {skipped}  Errors: {failed}  Repaired: {repaired}\n\n",
+        "PhotoApp {version} — import del {date}\nSorgente: {source}\nNuovi: {imported}  Già presenti: {duplicates}  Ripristinati dal cestino: {restored}  Eliminati in passato: {skipped}  Errori: {failed}  Riparati: {repaired}\n\n",
+        "PhotoApp {version} — importation du {date}\nSource : {source}\nNouveaux : {imported}  Déjà présents : {duplicates}  Récupérés de la corbeille : {restored}  Supprimés auparavant : {skipped}  Erreurs : {failed}  Réparés : {repaired}\n\n",
+        "PhotoApp {version} — Import vom {date}\nQuelle: {source}\nNeu: {imported}  Bereits vorhanden: {duplicates}  Aus dem Papierkorb wiederhergestellt: {restored}  Früher gelöscht: {skipped}  Fehler: {failed}  Repariert: {repaired}\n\n",
+        "PhotoApp {version} — importación del {date}\nOrigen: {source}\nNuevos: {imported}  Ya presentes: {duplicates}  Recuperados de la papelera: {restored}  Eliminados anteriormente: {skipped}  Errores: {failed}  Reparados: {repaired}\n\n",
+        "PhotoApp {version} — importação de {date}\nOrigem: {source}\nNovos: {imported}  Já presentes: {duplicates}  Recuperados do lixo: {restored}  Apagados anteriormente: {skipped}  Erros: {failed}  Reparados: {repaired}\n\n",
+        "PhotoApp {version} — імпорт від {date}\nДжерело: {source}\nНові: {imported}  Уже є: {duplicates}  Відновлені з кошика: {restored}  Видалені раніше: {skipped}  Помилки: {failed}  Відновлені: {repaired}\n\n",
+        "PhotoApp {version} — импорт от {date}\nИсточник: {source}\nНовые: {imported}  Уже есть: {duplicates}  Восстановлены из корзины: {restored}  Удалены ранее: {skipped}  Ошибки: {failed}  Восстановлены: {repaired}\n\n",
     ],
     UnsupportedFormat => ["unsupported format", "formato non supportato", "format non pris en charge", "nicht unterstütztes Format", "formato no compatible", "formato não suportado", "непідтримуваний формат", "неподдерживаемый формат"],
     LibraryTooNew => [
@@ -298,7 +353,7 @@ table! {
     ],
     CannotMoveHere => ["it can’t be moved here", "non si può spostare qui", "impossible de déplacer ici", "kann nicht hierher bewegt werden", "no se puede mover aquí", "não é possível mover para cá", "сюди не можна перемістити", "сюда нельзя переместить"],
     EmptyName => ["empty name", "nome vuoto", "nom vide", "leerer Name", "nombre vacío", "nome vazio", "порожнє ім’я", "пустое имя"],
-    // Folder created by an export grouped by album, for items in no album.
+    // Cartella creata da un export per album, per gli elementi in nessun album.
     NoAlbumFolder => ["No Album", "Senza album", "Sans album", "Ohne Album", "Sin álbum", "Sem Álbum", "Без альбому", "Без альбома"],
     UnknownCodec => ["unknown codec: {codec}", "codec sconosciuto: {codec}", "codec inconnu : {codec}", "unbekannter Codec: {codec}", "códec desconocido: {codec}", "codec desconhecido: {codec}", "невідомий кодек: {codec}", "неизвестный кодек: {codec}"],
     JxlNoReconstruction => ["the JPEG XL file has no JPEG reconstruction data", "il file JPEG XL non contiene i dati di ricostruzione JPEG", "le fichier JPEG XL ne contient pas les données de reconstruction JPEG", "die JPEG-XL-Datei enthält keine JPEG-Rekonstruktionsdaten", "el archivo JPEG XL no contiene los datos de reconstrucción JPEG", "o arquivo JPEG XL não contém os dados de reconstrução JPEG", "файл JPEG XL не містить даних для відновлення JPEG", "файл JPEG XL не содержит данных для восстановления JPEG"],
@@ -320,29 +375,301 @@ table! {
     ExportMismatch => ["{name}: the exported content doesn’t match the original", "{name}: il contenuto esportato non corrisponde all'originale", "{name} : le contenu exporté ne correspond pas à l’original", "{name}: Der exportierte Inhalt stimmt nicht mit dem Original überein", "{name}: el contenido exportado no coincide con el original", "{name}: o conteúdo exportado não corresponde ao original", "{name}: експортований вміст не збігається з оригіналом", "{name}: экспортированное содержимое не совпадает с оригиналом"],
     FaceDetectionModel => ["face detection model", "modello rilevamento volti", "modèle de détection des visages", "Modell zur Gesichtsdetektion", "modelo de detección de caras", "modelo de detecção de rostos", "модель виявлення облич", "модель обнаружения лиц"],
     FaceRecognitionModel => ["face recognition model", "modello riconoscimento volti", "modèle de reconnaissance des visages", "Modell zur Gesichtserkennung", "modelo de reconocimiento de caras", "modelo de reconhecimento de rostos", "модель розпізнавання облич", "модель распознавания лиц"],
+
+    // ---- Spazio libero, cartelle non leggibili, recupero degli orfani,
+    // registro della verifica, blocco della libreria, nomi dei file ----
+    NotEnoughSpace => [
+        "not enough free space on the library’s disk: the import needs about {needed}, but only {free} are free. Free up space or move the library to a larger disk.",
+        "spazio libero insufficiente sul disco della libreria: l'import richiede circa {needed}, ma ne restano solo {free}. Libera spazio o sposta la libreria su un disco più grande.",
+        "espace libre insuffisant sur le disque de la photothèque : l’importation nécessite environ {needed}, mais il ne reste que {free}. Libérez de l’espace ou déplacez la photothèque sur un disque plus grand.",
+        "nicht genug freier Speicher auf dem Laufwerk der Mediathek: Der Import braucht etwa {needed}, frei sind nur {free}. Gib Speicher frei oder verschiebe die Mediathek auf ein größeres Laufwerk.",
+        "no hay suficiente espacio libre en el disco de la fototeca: la importación necesita unos {needed}, pero solo quedan {free}. Libera espacio o mueve la fototeca a un disco más grande.",
+        "espaço livre insuficiente no disco da fototeca: a importação precisa de cerca de {needed}, mas só restam {free}. Libere espaço ou mova a fototeca para um disco maior.",
+        "недостатньо вільного місця на диску медіатеки: для імпорту потрібно близько {needed}, а вільно лише {free}. Звільніть місце або перемістіть медіатеку на більший диск.",
+        "недостаточно свободного места на диске медиатеки: для импорта нужно около {needed}, а свободно только {free}. Освободите место или переместите медиатеку на диск побольше.",
+    ],
+    ScanUnreadable => [
+        "{path}: can’t be read ({error})",
+        "{path}: non leggibile ({error})",
+        "{path} : illisible ({error})",
+        "{path}: nicht lesbar ({error})",
+        "{path}: no se puede leer ({error})",
+        "{path}: não pode ser lido ({error})",
+        "{path}: не вдається прочитати ({error})",
+        "{path}: не удается прочитать ({error})",
+    ],
+    ScanNeedsFullDiskAccess => [
+        "{path}: macOS denied access. Give PhotoApp Full Disk Access (System Settings → Privacy & Security → Full Disk Access), then import again.",
+        "{path}: macOS ha negato l'accesso. Concedi a PhotoApp l'Accesso completo al disco (Impostazioni di Sistema → Privacy e sicurezza → Accesso completo al disco), poi ripeti l'import.",
+        "{path} : macOS a refusé l’accès. Accordez à PhotoApp l’accès complet au disque (Réglages Système → Confidentialité et sécurité → Accès complet au disque), puis relancez l’importation.",
+        "{path}: macOS hat den Zugriff verweigert. Erteile PhotoApp den Festplattenvollzugriff (Systemeinstellungen → Datenschutz & Sicherheit → Festplattenvollzugriff) und importiere erneut.",
+        "{path}: macOS ha denegado el acceso. Da a PhotoApp acceso total al disco (Ajustes del Sistema → Privacidad y seguridad → Acceso total al disco) y vuelve a importar.",
+        "{path}: o macOS negou o acesso. Conceda ao PhotoApp Acesso Total ao Disco (Ajustes do Sistema → Privacidade e Segurança → Acesso Total ao Disco) e importe novamente.",
+        "{path}: macOS заборонила доступ. Надайте PhotoApp повний доступ до диска (Системні параметри → Приватність і безпека → Повний доступ до диска) і повторіть імпорт.",
+        "{path}: macOS запретила доступ. Предоставьте PhotoApp полный доступ к диску (Системные настройки → Конфиденциальность и безопасность → Полный доступ к диску) и повторите импорт.",
+    ],
+    // Nome su disco di un file recuperato: "<prefisso>-<hash>.<ext>".
+    RecoveredPrefix => ["recovered", "recuperato", "récupéré", "wiederhergestellt", "recuperado", "recuperado", "відновлено", "восстановлено"],
+    VerifyLogHeader => [
+        "PhotoApp {version} — library verification of {date}\nOriginals checked: {checked}  Damaged: {corrupt}  Unreadable: {unreadable}\n",
+        "PhotoApp {version} — verifica della libreria del {date}\nOriginali controllati: {checked}  Rovinati: {corrupt}  Illeggibili: {unreadable}\n",
+        "PhotoApp {version} — vérification de la photothèque du {date}\nOriginaux contrôlés : {checked}  Endommagés : {corrupt}  Illisibles : {unreadable}\n",
+        "PhotoApp {version} — Prüfung der Mediathek vom {date}\nGeprüfte Originale: {checked}  Beschädigt: {corrupt}  Nicht lesbar: {unreadable}\n",
+        "PhotoApp {version} — verificación de la fototeca del {date}\nOriginales comprobados: {checked}  Dañados: {corrupt}  Ilegibles: {unreadable}\n",
+        "PhotoApp {version} — verificação da fototeca de {date}\nOriginais verificados: {checked}  Danificados: {corrupt}  Ilegíveis: {unreadable}\n",
+        "PhotoApp {version} — перевірка медіатеки від {date}\nПеревірено оригіналів: {checked}  Пошкоджені: {corrupt}  Нечитабельні: {unreadable}\n",
+        "PhotoApp {version} — проверка медиатеки от {date}\nПроверено оригиналов: {checked}  Повреждены: {corrupt}  Нечитаемые: {unreadable}\n",
+    ],
+    VerifyLogStopped => ["Verification stopped before the end.", "Verifica interrotta prima della fine.", "Vérification interrompue avant la fin.", "Prüfung vor dem Ende abgebrochen.", "Verificación detenida antes del final.", "Verificação interrompida antes do fim.", "Перевірку зупинено до завершення.", "Проверка остановлена до завершения."],
+    VerifyLogCorrupt => [
+        "Damaged originals (the content no longer matches what was imported; import the source again to repair them):",
+        "Originali rovinati (il contenuto non corrisponde più a quello importato; reimporta la sorgente per ripararli):",
+        "Originaux endommagés (le contenu ne correspond plus à ce qui a été importé ; réimportez la source pour les réparer) :",
+        "Beschädigte Originale (der Inhalt stimmt nicht mehr mit dem Import überein; importiere die Quelle erneut, um sie zu reparieren):",
+        "Originales dañados (el contenido ya no coincide con lo importado; vuelve a importar la fuente para repararlos):",
+        "Originais danificados (o conteúdo já não corresponde ao importado; importe a origem novamente para repará-los):",
+        "Пошкоджені оригінали (вміст більше не збігається з імпортованим; імпортуйте джерело ще раз, щоб відновити їх):",
+        "Поврежденные оригиналы (содержимое больше не совпадает с импортированным; импортируйте источник снова, чтобы восстановить их):",
+    ],
+    VerifyLogUnreadable => [
+        "Unreadable originals (disk error, missing file or disconnected disk: not necessarily damaged):",
+        "Originali illeggibili (errore del disco, file mancante o disco scollegato: non per forza rovinati):",
+        "Originaux illisibles (erreur de disque, fichier manquant ou disque déconnecté : pas forcément endommagés) :",
+        "Nicht lesbare Originale (Laufwerksfehler, fehlende Datei oder getrenntes Laufwerk: nicht unbedingt beschädigt):",
+        "Originales ilegibles (error de disco, archivo ausente o disco desconectado: no necesariamente dañados):",
+        "Originais ilegíveis (erro de disco, arquivo ausente ou disco desconectado: não necessariamente danificados):",
+        "Нечитабельні оригінали (помилка диска, відсутній файл або відключений диск: не обов’язково пошкоджені):",
+        "Нечитаемые оригиналы (ошибка диска, отсутствующий файл или отключенный диск: не обязательно повреждены):",
+    ],
+    LockOwnerUnknown => ["another computer or app", "un altro computer o un'altra app", "un autre ordinateur ou une autre app", "einem anderen Computer oder einer anderen App", "otro ordenador u otra app", "outro computador ou outro app", "іншому комп’ютері чи програмі", "другом компьютере или приложении"],
+    LibraryLocked => [
+        "this library is already open in PhotoApp on {who}. Close it there, then try again.",
+        "questa libreria è già aperta in PhotoApp su {who}. Chiudila lì, poi riprova.",
+        "cette photothèque est déjà ouverte dans PhotoApp sur {who}. Fermez-la là-bas, puis réessayez.",
+        "diese Mediathek ist bereits in PhotoApp auf {who} geöffnet. Schließe sie dort und versuche es erneut.",
+        "esta fototeca ya está abierta en PhotoApp en {who}. Ciérrala allí y vuelve a intentarlo.",
+        "esta fototeca já está aberta no PhotoApp em {who}. Feche-a lá e tente novamente.",
+        "цю медіатеку вже відкрито в PhotoApp на {who}. Закрийте її там і спробуйте ще раз.",
+        "эта медиатека уже открыта в PhotoApp на {who}. Закройте ее там и повторите попытку.",
+    ],
+    UnitMB => ["MB", "MB", "Mo", "MB", "MB", "MB", "МБ", "МБ"],
+    UnitGB => ["GB", "GB", "Go", "GB", "GB", "GB", "ГБ", "ГБ"],
+    // Versione modificata esportata: "<nome> (modificata).jpg".
+    EditedSuffix => ["edited", "modificata", "modifiée", "bearbeitet", "editada", "editada", "змінено", "изменено"],
+    // Nome di un file esportato il cui nome è vuoto o non valido.
+    PhotoFallbackName => ["photo", "foto", "photo", "Foto", "foto", "foto", "фото", "фото"],
+    AppleUnmatched => [
+        "{path}: not imported — this file in the Photos library doesn’t belong to any photo or video",
+        "{path}: non importato — questo file della libreria di Foto non appartiene a nessuna foto o video",
+        "{path} : non importé — ce fichier de la photothèque Photos n’appartient à aucune photo ni vidéo",
+        "{path}: nicht importiert — diese Datei der Fotos-Mediathek gehört zu keinem Foto oder Video",
+        "{path}: no importado — este archivo de la fototeca de Fotos no pertenece a ninguna foto o vídeo",
+        "{path}: não importado — este arquivo da fototeca do Fotos não pertence a nenhuma foto ou vídeo",
+        "{path}: не імпортовано — цей файл медіатеки «Фото» не належить жодному фото чи відео",
+        "{path}: не импортирован — этот файл медиатеки «Фото» не относится ни к одному фото или видео",
+    ],
+    // ---- Indirizzi web, controllo di fine import, backup del catalogo,
+    // dischi senza blocchi, aggiornamenti ----
+    AddressNotAllowed => ["only web addresses (http or https) can be opened", "si possono aprire solo indirizzi web (http o https)", "seules les adresses web (http ou https) peuvent être ouvertes", "nur Webadressen (http oder https) können geöffnet werden", "solo se pueden abrir direcciones web (http o https)", "só é possível abrir endereços web (http ou https)", "можна відкривати лише вебадреси (http або https)", "можно открывать только веб-адреса (http или https)"],
+    ImportVerifyFailedNoBackup => [
+        "{name}: the copy in the library doesn’t match the imported file (no catalog backup was made before this small import; the recent automatic backup is still available)",
+        "{name}: la copia nella libreria non corrisponde al file importato (prima di questo import piccolo non è stato fatto un backup del catalogo; resta disponibile il backup automatico recente)",
+        "{name} : la copie dans la photothèque ne correspond pas au fichier importé (aucune sauvegarde du catalogue n’a été faite avant cette petite importation ; la sauvegarde automatique récente reste disponible)",
+        "{name}: Die Kopie in der Mediathek stimmt nicht mit der importierten Datei überein (vor diesem kleinen Import wurde kein Katalog-Backup erstellt; das aktuelle automatische Backup ist weiterhin vorhanden)",
+        "{name}: la copia de la fototeca no coincide con el archivo importado (no se hizo copia de seguridad del catálogo antes de esta importación pequeña; sigue disponible la copia automática reciente)",
+        "{name}: a cópia na fototeca não corresponde ao arquivo importado (não foi feito backup do catálogo antes desta importação pequena; o backup automático recente continua disponível)",
+        "{name}: копія в медіатеці не збігається з імпортованим файлом (перед цим невеликим імпортом резервну копію каталогу не створювали; нещодавня автоматична копія доступна)",
+        "{name}: копия в медиатеке не совпадает с импортированным файлом (перед этим небольшим импортом резервная копия каталога не создавалась; недавняя автоматическая копия доступна)",
+    ],
+    ImportVerifyUnreadable => [
+        "{name}: the copy in the library could not be read back to check it (disk error or disconnected disk). It was kept: run “Verify library” when the disk is working again.",
+        "{name}: la copia nella libreria non si è potuta rileggere per controllarla (errore del disco o disco scollegato). È stata tenuta: esegui “Verifica libreria” quando il disco funziona di nuovo.",
+        "{name} : la copie dans la photothèque n’a pas pu être relue pour la contrôler (erreur de disque ou disque déconnecté). Elle a été conservée : lancez « Vérifier la photothèque » quand le disque fonctionne à nouveau.",
+        "{name}: Die Kopie in der Mediathek konnte zur Prüfung nicht erneut gelesen werden (Laufwerksfehler oder getrenntes Laufwerk). Sie wurde behalten: Führe „Mediathek prüfen“ aus, wenn das Laufwerk wieder funktioniert.",
+        "{name}: no se ha podido volver a leer la copia de la fototeca para comprobarla (error de disco o disco desconectado). Se ha conservado: ejecuta «Verificar fototeca» cuando el disco vuelva a funcionar.",
+        "{name}: não foi possível reler a cópia na fototeca para verificá-la (erro de disco ou disco desconectado). Ela foi mantida: execute “Verificar fototeca” quando o disco voltar a funcionar.",
+        "{name}: копію в медіатеці не вдалося перечитати для перевірки (помилка диска або диск відключено). Її збережено: запустіть «Перевірити медіатеку», коли диск знову працюватиме.",
+        "{name}: копию в медиатеке не удалось перечитать для проверки (ошибка диска или диск отключен). Она сохранена: запустите «Проверить медиатеку», когда диск снова заработает.",
+    ],
+    CatalogNotDurable => [
+        "the catalog could not be fully written to disk at the end of the import ({error}). The imported items are there, but a power cut now could lose the latest changes: don’t disconnect the disk and check the library.",
+        "alla fine dell'import il catalogo non si è potuto scrivere del tutto sul disco ({error}). Gli elementi importati ci sono, ma un'interruzione di corrente adesso potrebbe far perdere le ultime modifiche: non scollegare il disco e controlla la libreria.",
+        "le catalogue n’a pas pu être entièrement écrit sur le disque à la fin de l’importation ({error}). Les éléments importés sont là, mais une coupure de courant maintenant pourrait faire perdre les dernières modifications : ne déconnectez pas le disque et vérifiez la photothèque.",
+        "der Katalog konnte am Ende des Imports nicht vollständig auf das Laufwerk geschrieben werden ({error}). Die importierten Objekte sind vorhanden, aber ein Stromausfall jetzt könnte die letzten Änderungen kosten: Trenne das Laufwerk nicht und prüfe die Mediathek.",
+        "al final de la importación no se ha podido escribir el catálogo por completo en el disco ({error}). Los elementos importados están, pero un corte de luz ahora podría hacer perder los últimos cambios: no desconectes el disco y comprueba la fototeca.",
+        "no fim da importação não foi possível gravar o catálogo por completo no disco ({error}). Os itens importados estão lá, mas uma queda de energia agora pode fazer perder as últimas alterações: não desconecte o disco e verifique a fototeca.",
+        "наприкінці імпорту каталог не вдалося повністю записати на диск ({error}). Імпортовані елементи є, але вимкнення живлення зараз може призвести до втрати останніх змін: не відключайте диск і перевірте медіатеку.",
+        "в конце импорта каталог не удалось полностью записать на диск ({error}). Импортированные объекты есть, но отключение питания сейчас может привести к потере последних изменений: не отключайте диск и проверьте медиатеку.",
+    ],
+    BackupNoSpace => [
+        "not enough free space for a catalog backup: about {needed} are needed, but only {free} are free",
+        "spazio libero insufficiente per un backup del catalogo: servono circa {needed}, ma ne restano solo {free}",
+        "espace libre insuffisant pour une sauvegarde du catalogue : il faut environ {needed}, mais il ne reste que {free}",
+        "nicht genug freier Speicher für ein Katalog-Backup: etwa {needed} werden benötigt, frei sind nur {free}",
+        "no hay suficiente espacio libre para una copia de seguridad del catálogo: se necesitan unos {needed}, pero solo quedan {free}",
+        "espaço livre insuficiente para um backup do catálogo: são necessários cerca de {needed}, mas só restam {free}",
+        "недостатньо вільного місця для резервної копії каталогу: потрібно близько {needed}, а вільно лише {free}",
+        "недостаточно свободного места для резервной копии каталога: нужно около {needed}, а свободно только {free}",
+    ],
+    MigrationNoSpace => [
+        "This library must be updated to work with this version of the app, and a copy of its catalog is made first. There isn’t enough free space for it: about {needed} are needed, but only {free} are free. Free up some space on the library’s disk and open it again. Nothing has been changed.",
+        "Questa libreria va aggiornata per funzionare con questa versione dell'app, e prima si fa una copia del suo catalogo. Non c'è abbastanza spazio libero: servono circa {needed}, ma ne restano solo {free}. Libera un po' di spazio sul disco della libreria e aprila di nuovo. Non è stato cambiato nulla.",
+        "Cette photothèque doit être mise à jour pour fonctionner avec cette version de l’app, et une copie de son catalogue est faite d’abord. L’espace libre est insuffisant : il faut environ {needed}, mais il ne reste que {free}. Libérez de l’espace sur le disque de la photothèque et ouvrez-la à nouveau. Rien n’a été modifié.",
+        "Diese Mediathek muss für diese Version der App aktualisiert werden, und vorher wird eine Kopie ihres Katalogs angelegt. Dafür ist nicht genug Speicher frei: etwa {needed} werden benötigt, frei sind nur {free}. Gib auf dem Laufwerk der Mediathek etwas Speicher frei und öffne sie erneut. Es wurde nichts verändert.",
+        "Esta fototeca debe actualizarse para funcionar con esta versión de la app, y antes se hace una copia de su catálogo. No hay suficiente espacio libre: se necesitan unos {needed}, pero solo quedan {free}. Libera algo de espacio en el disco de la fototeca y ábrela de nuevo. No se ha cambiado nada.",
+        "Esta fototeca precisa ser atualizada para funcionar com esta versão do app, e antes é feita uma cópia do seu catálogo. Não há espaço livre suficiente: são necessários cerca de {needed}, mas só restam {free}. Libere algum espaço no disco da fototeca e abra-a novamente. Nada foi alterado.",
+        "Цю медіатеку потрібно оновити для роботи з цією версією застосунку, а перед цим створюється копія її каталогу. Для цього недостатньо вільного місця: потрібно близько {needed}, а вільно лише {free}. Звільніть трохи місця на диску медіатеки й відкрийте її знову. Нічого не змінено.",
+        "Эту медиатеку нужно обновить для работы с этой версией приложения, а перед этим создаётся копия её каталога. Для этого недостаточно свободного места: нужно около {needed}, а свободно только {free}. Освободите немного места на диске медиатеки и откройте её снова. Ничего не изменено.",
+    ],
+    AutoBackupFailing => [
+        "Automatic catalog backups have been failing ({count} times in a row) and there has been no successful one for more than 3 days. Last error: {error}",
+        "I backup automatici del catalogo non riescono ({count} volte di fila) e non ce n'è uno riuscito da più di 3 giorni. Ultimo errore: {error}",
+        "Les sauvegardes automatiques du catalogue échouent ({count} fois de suite) et aucune n’a réussi depuis plus de 3 jours. Dernière erreur : {error}",
+        "Die automatischen Katalog-Backups schlagen fehl ({count}-mal in Folge) und seit mehr als 3 Tagen ist keines gelungen. Letzter Fehler: {error}",
+        "Las copias de seguridad automáticas del catálogo están fallando ({count} veces seguidas) y no hay ninguna correcta desde hace más de 3 días. Último error: {error}",
+        "Os backups automáticos do catálogo estão falhando ({count} vezes seguidas) e não há nenhum bem-sucedido há mais de 3 dias. Último erro: {error}",
+        "Автоматичні резервні копії каталогу не вдаються ({count} разів поспіль), і вдалої немає вже понад 3 дні. Остання помилка: {error}",
+        "Автоматические резервные копии каталога не удаются ({count} раз подряд), и удачной нет уже больше 3 дней. Последняя ошибка: {error}",
+    ],
+    LockUnsupported => [
+        "The disk of this library doesn’t support file locking (some network drives): PhotoApp can’t stop another computer from opening it at the same time. Open it from one computer at a time.",
+        "Il disco di questa libreria non supporta il blocco dei file (alcuni dischi di rete): PhotoApp non può impedire che un altro computer la apra contemporaneamente. Aprila da un computer alla volta.",
+        "Le disque de cette photothèque ne prend pas en charge le verrouillage des fichiers (certains disques réseau) : PhotoApp ne peut pas empêcher un autre ordinateur de l’ouvrir en même temps. Ouvrez-la depuis un seul ordinateur à la fois.",
+        "Das Laufwerk dieser Mediathek unterstützt keine Dateisperren (manche Netzlaufwerke): PhotoApp kann nicht verhindern, dass ein anderer Computer sie gleichzeitig öffnet. Öffne sie immer nur auf einem Computer.",
+        "El disco de esta fototeca no admite el bloqueo de archivos (algunas unidades de red): PhotoApp no puede impedir que otro ordenador la abra a la vez. Ábrela desde un solo ordenador cada vez.",
+        "O disco desta fototeca não suporta o bloqueio de arquivos (alguns discos de rede): o PhotoApp não pode impedir que outro computador a abra ao mesmo tempo. Abra-a em um computador de cada vez.",
+        "Диск цієї медіатеки не підтримує блокування файлів (деякі мережеві диски): PhotoApp не може завадити іншому комп’ютеру відкрити її одночасно. Відкривайте її лише на одному комп’ютері.",
+        "Диск этой медиатеки не поддерживает блокировку файлов (некоторые сетевые диски): PhotoApp не может помешать другому компьютеру открыть ее одновременно. Открывайте ее только на одном компьютере.",
+    ],
+    LockUnsupportedOther => [
+        "The disk of this library doesn’t support file locking (some network drives), and it was last opened by PhotoApp on {who}. If it is still open there, close it before making changes here.",
+        "Il disco di questa libreria non supporta il blocco dei file (alcuni dischi di rete) e l'ultima ad aprirla è stata PhotoApp su {who}. Se è ancora aperta lì, chiudila prima di fare modifiche qui.",
+        "Le disque de cette photothèque ne prend pas en charge le verrouillage des fichiers (certains disques réseau) et elle a été ouverte en dernier par PhotoApp sur {who}. Si elle y est encore ouverte, fermez-la avant de faire des modifications ici.",
+        "Das Laufwerk dieser Mediathek unterstützt keine Dateisperren (manche Netzlaufwerke), und zuletzt wurde sie von PhotoApp auf {who} geöffnet. Wenn sie dort noch geöffnet ist, schließe sie, bevor du hier etwas änderst.",
+        "El disco de esta fototeca no admite el bloqueo de archivos (algunas unidades de red) y la última en abrirla fue PhotoApp en {who}. Si sigue abierta allí, ciérrala antes de hacer cambios aquí.",
+        "O disco desta fototeca não suporta o bloqueio de arquivos (alguns discos de rede) e ela foi aberta por último pelo PhotoApp em {who}. Se ainda estiver aberta lá, feche-a antes de fazer alterações aqui.",
+        "Диск цієї медіатеки не підтримує блокування файлів (деякі мережеві диски), а востаннє її відкривав PhotoApp на {who}. Якщо вона там ще відкрита, закрийте її, перш ніж щось змінювати тут.",
+        "Диск этой медиатеки не поддерживает блокировку файлов (некоторые сетевые диски), а последним ее открывал PhotoApp на {who}. Если она там еще открыта, закройте ее, прежде чем что-то менять здесь.",
+    ],
+    PhasePreparing => ["Preparing", "Preparazione", "Préparation", "Vorbereitung", "Preparando", "Preparando", "Підготовка", "Подготовка"],
+    UpdateChanged => [
+        "A newer update ({version}) is now available. Check for updates again",
+        "Ora è disponibile un aggiornamento più recente ({version}). Controlla di nuovo gli aggiornamenti",
+        "Une mise à jour plus récente ({version}) est maintenant disponible. Recherchez à nouveau les mises à jour",
+        "Inzwischen ist ein neueres Update ({version}) verfügbar. Suche erneut nach Updates",
+        "Ahora hay una actualización más reciente ({version}). Vuelve a buscar actualizaciones",
+        "Agora há uma atualização mais recente ({version}). Verifique as atualizações novamente",
+        "Тепер доступне новіше оновлення ({version}). Перевірте оновлення ще раз",
+        "Теперь доступно более новое обновление ({version}). Проверьте обновления еще раз",
+    ],
+    UpdateBusy => [
+        "wait for the import, export or verification in progress to finish before updating",
+        "aspetta che finisca l'import, l'export o la verifica in corso prima di aggiornare",
+        "attendez la fin de l’importation, de l’exportation ou de la vérification en cours avant de mettre à jour",
+        "warte, bis der laufende Import, Export oder die Prüfung beendet ist, bevor du aktualisierst",
+        "espera a que termine la importación, exportación o verificación en curso antes de actualizar",
+        "aguarde o fim da importação, exportação ou verificação em andamento antes de atualizar",
+        "дочекайтеся завершення імпорту, експорту чи перевірки перед оновленням",
+        "дождитесь завершения импорта, экспорта или проверки перед обновлением",
+    ],
+    // ---- Backup prima dell'import, esito del controllo finale, catalogo
+    // rovinato ----
+    PhaseBackup => ["Backing up the catalog", "Backup del catalogo", "Sauvegarde du catalogue", "Katalog wird gesichert", "Copia de seguridad del catálogo", "Backup do catálogo", "Резервне копіювання каталогу", "Резервное копирование каталога"],
+    ImportWithoutBackup => [
+        "No catalog backup was made before this import: {error}. The import went ahead because you chose “Import anyway”.",
+        "Prima di questo import non è stato fatto un backup del catalogo: {error}. L'import è andato avanti perché hai scelto “Importa comunque”.",
+        "Aucune sauvegarde du catalogue n’a été faite avant cette importation : {error}. L’importation a continué car vous avez choisi « Importer quand même ».",
+        "Vor diesem Import wurde kein Katalog-Backup erstellt: {error}. Der Import wurde fortgesetzt, weil du „Trotzdem importieren“ gewählt hast.",
+        "No se hizo copia de seguridad del catálogo antes de esta importación: {error}. La importación continuó porque elegiste «Importar de todos modos».",
+        "Não foi feito backup do catálogo antes desta importação: {error}. A importação continuou porque você escolheu “Importar mesmo assim”.",
+        "Перед цим імпортом резервну копію каталогу не створено: {error}. Імпорт продовжено, бо ви вибрали «Імпортувати попри це».",
+        "Перед этим импортом резервная копия каталога не создана: {error}. Импорт продолжен, потому что вы выбрали «Импортировать все равно».",
+    ],
+    ImportVerifyFailedEmptyCatalog => [
+        "{name}: the copy in the library doesn’t match the imported file (the library was empty before this import, so there was no catalog to back up)",
+        "{name}: la copia nella libreria non corrisponde al file importato (prima di questo import la libreria era vuota, quindi non c'era un catalogo di cui fare il backup)",
+        "{name} : la copie dans la photothèque ne correspond pas au fichier importé (la photothèque était vide avant cette importation, il n’y avait donc pas de catalogue à sauvegarder)",
+        "{name}: Die Kopie in der Mediathek stimmt nicht mit der importierten Datei überein (die Mediathek war vor diesem Import leer, es gab also keinen Katalog zu sichern)",
+        "{name}: la copia de la fototeca no coincide con el archivo importado (la fototeca estaba vacía antes de esta importación, así que no había catálogo que copiar)",
+        "{name}: a cópia na fototeca não corresponde ao arquivo importado (a fototeca estava vazia antes desta importação, então não havia catálogo para fazer backup)",
+        "{name}: копія в медіатеці не збігається з імпортованим файлом (перед цим імпортом медіатека була порожня, тож резервувати каталог не було потреби)",
+        "{name}: копия в медиатеке не совпадает с импортированным файлом (перед этим импортом медиатека была пуста, поэтому резервировать каталог не требовалось)",
+    ],
+    ImportVerifyFailedNoSpace => [
+        "{name}: the copy in the library doesn’t match the imported file (no catalog backup could be made before this import for lack of space)",
+        "{name}: la copia nella libreria non corrisponde al file importato (prima di questo import non si è potuto fare un backup del catalogo per mancanza di spazio)",
+        "{name} : la copie dans la photothèque ne correspond pas au fichier importé (aucune sauvegarde du catalogue n’a pu être faite avant cette importation, faute d’espace)",
+        "{name}: Die Kopie in der Mediathek stimmt nicht mit der importierten Datei überein (vor diesem Import konnte mangels Speicherplatz kein Katalog-Backup erstellt werden)",
+        "{name}: la copia de la fototeca no coincide con el archivo importado (no se pudo hacer copia de seguridad del catálogo antes de esta importación por falta de espacio)",
+        "{name}: a cópia na fototeca não corresponde ao arquivo importado (não foi possível fazer backup do catálogo antes desta importação por falta de espaço)",
+        "{name}: копія в медіатеці не збігається з імпортованим файлом (перед цим імпортом не вдалося створити резервну копію каталогу через брак місця)",
+        "{name}: копия в медиатеке не совпадает с импортированным файлом (перед этим импортом не удалось создать резервную копию каталога из-за нехватки места)",
+    ],
+    ImportMarkFailed => [
+        "{name}: the result of the check could not be saved in the catalog ({error}). Run “Verify library” to record it.",
+        "{name}: l'esito del controllo non si è potuto salvare nel catalogo ({error}). Esegui “Verifica libreria” per registrarlo.",
+        "{name} : le résultat du contrôle n’a pas pu être enregistré dans le catalogue ({error}). Lancez « Vérifier la photothèque » pour l’enregistrer.",
+        "{name}: Das Ergebnis der Prüfung konnte nicht im Katalog gespeichert werden ({error}). Führe „Mediathek prüfen“ aus, um es zu erfassen.",
+        "{name}: no se ha podido guardar el resultado de la comprobación en el catálogo ({error}). Ejecuta «Verificar fototeca» para registrarlo.",
+        "{name}: não foi possível salvar o resultado da verificação no catálogo ({error}). Execute “Verificar fototeca” para registrá-lo.",
+        "{name}: результат перевірки не вдалося зберегти в каталозі ({error}). Запустіть «Перевірити медіатеку», щоб його записати.",
+        "{name}: результат проверки не удалось сохранить в каталоге ({error}). Запустите «Проверить медиатеку», чтобы его записать.",
+    ],
+    ImportLogNotWritten => [
+        "The import log could not be written to the library’s “logs” folder ({error}).",
+        "Il registro dell'import non si è potuto scrivere nella cartella “logs” della libreria ({error}).",
+        "Le journal de l’importation n’a pas pu être écrit dans le dossier « logs » de la photothèque ({error}).",
+        "Das Importprotokoll konnte nicht in den Ordner „logs“ der Mediathek geschrieben werden ({error}).",
+        "No se ha podido escribir el registro de la importación en la carpeta «logs» de la fototeca ({error}).",
+        "Não foi possível gravar o registro da importação na pasta “logs” da fototeca ({error}).",
+        "Журнал імпорту не вдалося записати в папку «logs» медіатеки ({error}).",
+        "Журнал импорта не удалось записать в папку «logs» медиатеки ({error}).",
+    ],
+    SourceChanged => ["the original file has changed or is gone", "il file di origine è cambiato o non c'è più", "le fichier d’origine a changé ou a disparu", "die Originaldatei wurde geändert oder ist nicht mehr da", "el archivo de origen ha cambiado o ya no está", "o arquivo de origem mudou ou não existe mais", "вихідний файл змінився або зник", "исходный файл изменился или исчез"],
+    RewriteStillDamaged => ["the copy written again was damaged too", "anche la copia riscritta era danneggiata", "la copie réécrite était aussi endommagée", "auch die neu geschriebene Kopie war beschädigt", "la copia reescrita también estaba dañada", "a cópia regravada também estava danificada", "повторно записана копія теж пошкоджена", "повторно записанная копия тоже повреждена"],
+    ConcurrentCopyDamaged => ["the copy of the same content saved in the meantime is damaged", "la copia dello stesso contenuto salvata nel frattempo è danneggiata", "la copie du même contenu enregistrée entre-temps est endommagée", "die in der Zwischenzeit gespeicherte Kopie desselben Inhalts ist beschädigt", "la copia del mismo contenido guardada mientras tanto está dañada", "a cópia do mesmo conteúdo guardada entretanto está danificada", "копія того самого вмісту, збережена тим часом, пошкоджена", "копия того же содержимого, сохранённая тем временем, повреждена"],
+    CatalogDamaged => [
+        "the library catalog is damaged (its format version is not valid). Restore a catalog backup.",
+        "il catalogo della libreria è danneggiato (la versione del formato non è valida). Ripristina un backup del catalogo.",
+        "le catalogue de la photothèque est endommagé (sa version de format n’est pas valide). Restaurez une sauvegarde du catalogue.",
+        "der Katalog der Mediathek ist beschädigt (seine Formatversion ist ungültig). Stelle ein Katalog-Backup wieder her.",
+        "el catálogo de la fototeca está dañado (su versión de formato no es válida). Restaura una copia de seguridad del catálogo.",
+        "o catálogo da fototeca está danificado (a versão do formato não é válida). Restaure um backup do catálogo.",
+        "каталог медіатеки пошкоджено (версія формату недійсна). Відновіть резервну копію каталогу.",
+        "каталог медиатеки поврежден (версия формата недействительна). Восстановите резервную копию каталога.",
+    ],
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// `{name}` placeholders of a text, sorted.
+    /// Segnaposto `{name}` di un testo, in ordine.
     fn placeholders(t: &str) -> Vec<&str> {
-        let mut v: Vec<&str> = t.split('{').skip(1).filter_map(|s| s.split_once('}').map(|(n, _)| n)).collect();
+        let mut v: Vec<&str> = t
+            .split('{')
+            .skip(1)
+            .filter_map(|s| s.split_once('}').map(|(n, _)| n))
+            .collect();
         v.sort_unstable();
         v
     }
 
     #[test]
     fn every_language_has_every_key() {
-        // Same number of rows as keys (the columns are checked by the compiler).
+        // Tante righe quante chiavi (le colonne le controlla il compilatore).
         assert_eq!(TABLE.len(), Key::ALL.len());
         for &key in Key::ALL {
             let reference = placeholders(tr_in(key, Lang::En));
             for lang in Lang::ALL {
                 let t = tr_in(key, lang);
                 assert!(!t.trim().is_empty(), "{key:?} is empty in {}", lang.code());
-                assert_eq!(placeholders(t), reference, "{key:?}: placeholders differ in {}", lang.code());
+                assert_eq!(
+                    placeholders(t),
+                    reference,
+                    "{key:?}: placeholders differ in {}",
+                    lang.code()
+                );
             }
         }
     }
@@ -367,7 +694,16 @@ mod tests {
     fn placeholders_are_filled() {
         let s = fill_template("{a} e {b} {c} {", &[("a", &1), ("b", &"due")]);
         assert_eq!(s, "1 e due {c} {");
-        assert_eq!(tr_in(Key::NoLibraryOpen, Lang::It), "Nessuna libreria aperta");
-        assert_eq!(fill_template(tr_in(Key::EditorNotInstalled, Lang::En), &[("editor", &"darktable")]), "darktable is not installed");
+        assert_eq!(
+            tr_in(Key::NoLibraryOpen, Lang::It),
+            "Nessuna libreria aperta"
+        );
+        assert_eq!(
+            fill_template(
+                tr_in(Key::EditorNotInstalled, Lang::En),
+                &[("editor", &"darktable")]
+            ),
+            "darktable is not installed"
+        );
     }
 }

@@ -99,21 +99,56 @@ export interface Progress {
   bytes_in: number; bytes_stored: number; current: string; errors: string[]; skipped: number;
   log_file: string | null;
   /** File importati la cui copia nella libreria non corrisponde all'originale. */
-  unverified?: string[];
+  unverified: string[];
   /** Import interrotto con Stop. */
-  cancelled?: boolean;
+  cancelled: boolean;
   /** Foto già nel cestino tornate nella libreria perché importate di nuovo. */
-  restored?: number;
+  restored: number;
   /** Recupero degli originali orfani: file non riconosciuti. */
-  unrecognized?: number;
+  unrecognized: number;
+  /** Originali rovinati o mancanti nella libreria riscritti dalla sorgente. */
+  repaired: number;
+  /** Cartelle della sorgente che non si sono potute leggere. */
+  unreadable: number;
+  /** I loro messaggi (i primi). */
+  unreadable_dirs: string[];
+  /** Avvisi sull'import nel suo insieme (backup non fatto, registro non scritto…). */
+  warnings: string[];
 }
 export interface RebuildProgress { phase: "verify" | "caches"; done: number; total: number }
-export interface AppleReport { progress: Progress; missing_originals: number; albums: number; live_photos: number; edited: number; missing_examples: string[] }
+export interface AppleReport { progress: Progress; missing_originals: number; albums: number; live_photos: number; edited: number; missing_examples: string[];
+  /** File della libreria di Foto che non appartengono a nessun elemento (non importati). */
+  unmatched: string[] }
 export interface ExportOptions {
   format: "original" | "jpeg" | "png"; apply_edits: boolean; quality: number; max_side: number | null;
   folders: "flat" | "date" | "album"; xmp: boolean; set_mtime: boolean; live_video: boolean;
+  /** Accanto all'originale anche la versione modificata ("<nome> (modificata).<ext>"). */
+  edited_copy: boolean;
 }
-export interface ExportProgress { total: number; done: number; current: string; errors: string[]; cancelled: boolean }
+export interface OfflineLibrary { path: string; error: string | null;
+  /** Motivo noto: catalogo bloccato da un'altra app o creato da una versione più nuova (il ripristino non serve). */
+  kind: "locked" | "too_new" | null }
+export interface RebuildReport {
+  checked: number;
+  /** I primi (al massimo 500); il totale è in `bad_count`. */
+  bad: string[]; bad_count: number;
+  /** I primi (al massimo 500); il totale è in `unreadable_count`. */
+  unreadable: string[]; unreadable_count: number;
+  log_file: string | null;
+  /** Risultati non salvati nel catalogo: il motivo. */
+  mark_error: string | null;
+  /** Il registro non si è potuto scrivere: il motivo (`log_file` è null). */
+  log_error: string | null;
+  cancelled: boolean;
+}
+export interface ExportProgress { total: number; done: number; current: string;
+  /** I primi errori: solo nel resoconto finale (vuoto negli aggiornamenti). */
+  errors: string[];
+  /** Elementi non riusciti in tutto. */
+  failed: number;
+  cancelled: boolean;
+  /** Fase di preparazione (scelta dei nomi): `done` conta gli elementi preparati. */
+  preparing: boolean }
 export interface Editor { id: string; name: string; path: string }
 export interface Person { id: number; name: string | null; count: number; face: number }
 export interface FaceInfo { id: number; rect: [number, number, number, number]; person_id: number | null; name: string | null }
@@ -128,8 +163,12 @@ export const api = {
   gridIds: (ids: number[]) => invoke<unknown>("grid_ids", { ids }).then(GridData.from),
   libraryInfo: () => invoke<LibraryInfo | null>("library_info").then(withLib),
   defaultLibraryPath: () => invoke<string>("default_library_path"),
-  /** Ultima libreria usata che ora non è raggiungibile (disco scollegato). */
-  offlineLibrary: () => invoke<string | null>("offline_library"),
+  /** Ultima libreria usata che ora non è aperta: non raggiungibile (disco
+   * scollegato, `error` nullo) o non apribile (con il motivo). */
+  offlineLibrary: () => invoke<OfflineLibrary | null>("offline_library"),
+  /** Backup del catalogo di una libreria che non si apre. */
+  libraryBackups: (path: string) => invoke<BackupInfo[]>("library_backups", { path }),
+  restoreLibraryBackup: (path: string, name: string) => invoke<LibraryInfo>("restore_library_backup", { path, name }).then(withLib),
   appleLibraryPath: () => invoke<string | null>("apple_library_path"),
   /** `create=false`: errore se il percorso non è già una libreria. */
   openLibrary: (path: string, create = true) => invoke<LibraryInfo>("open_library", { path, create }).then(withLib),
@@ -161,32 +200,40 @@ export const api = {
   trash: (ids: number[], restore = false) => invoke<void>("trash", { ids, restore }),
   setAdjustments: (id: number, json: string | null) => invoke<void>("set_adjustments", { id, json }),
   setLocation: (ids: number[], lat: number | null, lon: number | null) => invoke<void>("set_location", { ids, lat, lon }),
-  importFolder: (path: string) => invoke<Progress>("import_folder", { path }),
-  importApple: (path?: string | null) => invoke<AppleReport>("import_apple", { path: path ?? null }),
+  /** `force`: importa anche se la stima dice che lo spazio libero non basta. */
+  importFolder: (path: string, force = false) => invoke<Progress>("import_folder", { path, force }),
+  importApple: (path?: string | null, force = false) => invoke<AppleReport>("import_apple", { path: path ?? null, force }),
   cancelImport: () => invoke<void>("cancel_import"),
   reveal: (path: string) => invoke<void>("reveal", { path }),
   checkUpdate: () => invoke<{ version: string; notes: string | null } | null>("check_update"),
-  installUpdate: () => invoke<void>("install_update"),
+  installUpdate: (version: string) => invoke<void>("install_update", { version }),
   onUpdateProgress: (cb: (got: number, total: number | null) => void): Promise<UnlistenFn> =>
     listen<[number, number | null]>("update-progress", (e) => cb(e.payload[0], e.payload[1])),
   export: (ids: number[], dest: string, options: ExportOptions) => invoke<ExportProgress>("export", { ids, dest, options }),
   cancelExport: () => invoke<void>("cancel_export"),
   onExportProgress: (cb: (p: ExportProgress) => void): Promise<UnlistenFn> => listen<ExportProgress>("export-progress", (e) => cb(e.payload)),
-  /** Verifica tutti gli originali e rigenera anteprime e miniature. */
-  rebuildLibrary: () => invoke<{ bad: string[] }>("rebuild_library"),
+  /** Verifica tutti gli originali e, con `regenerate`, rigenera anteprime e miniature. */
+  rebuildLibrary: (regenerate: boolean) => invoke<RebuildReport>("rebuild_library", { regenerate }),
   cancelRebuild: () => invoke<void>("cancel_rebuild"),
   onRebuildProgress: (cb: (p: RebuildProgress) => void): Promise<UnlistenFn> => listen<RebuildProgress>("rebuild-progress", (e) => cb(e.payload)),
-  /** Esporta tutta la libreria (originali, cartelle per data, .xmp, video Live). */
-  exportLibrary: (dest: string) => invoke<ExportProgress>("export_library", { dest }),
+  /** Esporta tutta la libreria (originali, cartelle per data, .xmp, video
+   * Live; con `edited` anche le versioni modificate). */
+  exportLibrary: (dest: string, edited: boolean) => invoke<ExportProgress>("export_library", { dest, edited }),
   onMenuExportLibrary: (cb: () => void): Promise<UnlistenFn> => listen("menu-export-library", () => cb()),
   orphans: () => invoke<[number, number]>("orphans"),
   recoverOrphans: () => invoke<Progress>("recover_orphans"),
   deleteOrphans: () => invoke<[number, number]>("delete_orphans"),
-  onIntegrityWarning: (cb: (bad: number) => void): Promise<UnlistenFn> => listen<number>("integrity-warning", (e) => cb(e.payload)),
+  /** Apre un indirizzo web nel browser di sistema. */
+  openExternal: (url: string) => invoke<void>("open_external", { url }),
+  /** Uscita richiesta con un lavoro in corso: si chiede conferma. */
+  onQuitRequested: (cb: () => void): Promise<UnlistenFn> => listen("quit-requested", () => cb()),
+  quitApp: () => invoke<void>("quit_app"),
   externalEditors: () => invoke<Editor[]>("external_editors"),
   openInEditor: (id: number, editor: string) => invoke<void>("open_in_editor", { id, editor }),
   facesStatus: () => invoke<FacesStatus>("faces_status"),
   facesEnable: (enabled: boolean) => invoke<void>("faces_enable", { enabled }),
+  /** La libreria non si è potuta riaprire: si passa alla schermata "non apribile". */
+  onLibraryOffline: (cb: () => void): Promise<UnlistenFn> => listen("library-offline", () => cb()),
   onFacesProgress: (cb: (p: FacesProgress) => void): Promise<UnlistenFn> => listen<FacesProgress>("faces-progress", (e) => cb(e.payload)),
   persons: () => invoke<Person[]>("persons"),
   personGrid: (id: number) => invoke<unknown>("person_grid", { id }).then(GridData.from),
@@ -198,6 +245,9 @@ export const api = {
   hidePerson: (id: number, hidden: boolean) => invoke<void>("hide_person", { id, hidden }),
   assetFaces: (id: number) => invoke<FaceInfo[]>("asset_faces", { id }),
   setFacePerson: (face: number, person: number | null, name: string | null = null) => invoke<void>("set_face_person", { face, person, name }),
+  /** Avvisi sulla libreria aperta (già tradotti): file system senza lock, backup automatici che falliscono. */
+  libraryWarnings: () => invoke<string[]>("library_warnings"),
+  onLibraryWarning: (cb: (msg: string) => void): Promise<UnlistenFn> => listen<string>("library-warning", (e) => cb(e.payload)),
   onImportProgress: (cb: (p: Progress) => void): Promise<UnlistenFn> =>
     listen<Progress>("import-progress", (e) => cb(e.payload)),
 };
@@ -324,6 +374,12 @@ export function h<K extends keyof HTMLElementTagNameMap>(
     else el.setAttribute(k, v === true ? "" : String(v));
   }
   for (const c of children) if (c != null && c !== false) el.append(c);
+  // Accessibilità: i pulsanti con la sola icona e i campi senza etichetta
+  // hanno un nome per i lettori di schermo (il suggerimento o il segnaposto).
+  if (!el.hasAttribute("aria-label")) {
+    const name = el.getAttribute("title") || ((tag === "input" || tag === "textarea") ? el.getAttribute("placeholder") : null);
+    if (name && (tag !== "button" || !el.textContent?.trim())) el.setAttribute("aria-label", name);
+  }
   return el;
 }
 

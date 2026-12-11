@@ -3,12 +3,20 @@
 //! Le azioni restano quelle native di AppKit (voci predefinite).
 
 use photocore::tr;
-use tauri::menu::{AboutMetadata, Menu, MenuItem, PredefinedMenuItem, Submenu, HELP_SUBMENU_ID, WINDOW_SUBMENU_ID};
+use tauri::menu::{
+    AboutMetadata, Menu, MenuItem, PredefinedMenuItem, Submenu, HELP_SUBMENU_ID, WINDOW_SUBMENU_ID,
+};
 use tauri::{AppHandle, Runtime};
 
 /// Id della voce "Esporta libreria…": il clic diventa l'evento
 /// "menu-export-library" per l'interfaccia (vedi `run`).
 pub const EXPORT_LIBRARY: &str = "export-library";
+
+/// Id della voce "Esci da PhotoApp". Non è la voce predefinita di AppKit:
+/// quella manda `terminate:`, che chiude l'app senza passare dagli eventi di
+/// chiusura di Tauri, quindi senza la conferma con un lavoro in corso. Questa
+/// passa dallo stesso controllo (vedi `request_quit`).
+pub const QUIT: &str = "quit";
 
 pub fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
     let pkg = app.package_info();
@@ -35,7 +43,7 @@ pub fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
             &PredefinedMenuItem::hide_others(app, Some(tr!(MenuHideOthers)))?,
             &PredefinedMenuItem::show_all(app, Some(tr!(MenuShowAll)))?,
             &sep()?,
-            &PredefinedMenuItem::quit(app, Some(tr!(MenuQuit)))?,
+            &MenuItem::with_id(app, QUIT, tr!(MenuQuit), true, Some("CmdOrCtrl+Q"))?,
         ],
     )?;
     let file_menu = Submenu::with_items(
@@ -43,7 +51,13 @@ pub fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
         tr!(MenuFile),
         true,
         &[
-            &MenuItem::with_id(app, EXPORT_LIBRARY, tr!(MenuExportLibrary), true, None::<&str>)?,
+            &MenuItem::with_id(
+                app,
+                EXPORT_LIBRARY,
+                tr!(MenuExportLibrary),
+                true,
+                None::<&str>,
+            )?,
             &sep()?,
             &PredefinedMenuItem::close_window(app, Some(tr!(MenuCloseWindow)))?,
         ],
@@ -67,7 +81,10 @@ pub fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
         app,
         tr!(MenuView),
         true,
-        &[&PredefinedMenuItem::fullscreen(app, Some(tr!(MenuEnterFullScreen)))?],
+        &[&PredefinedMenuItem::fullscreen(
+            app,
+            Some(tr!(MenuEnterFullScreen)),
+        )?],
     )?;
     // Con questi id Tauri li registra come menu Finestra e Aiuto di NSApp:
     // elenco delle finestre e campo di ricerca gestiti da macOS.
@@ -85,5 +102,15 @@ pub fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
     )?;
     let help_menu = Submenu::with_id_and_items(app, HELP_SUBMENU_ID, tr!(MenuHelp), true, &[])?;
 
-    Menu::with_items(app, &[&app_menu, &file_menu, &edit_menu, &view_menu, &window_menu, &help_menu])
+    Menu::with_items(
+        app,
+        &[
+            &app_menu,
+            &file_menu,
+            &edit_menu,
+            &view_menu,
+            &window_menu,
+            &help_menu,
+        ],
+    )
 }

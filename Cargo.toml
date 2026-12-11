@@ -5,7 +5,7 @@ members = ["crates/photocore", "src-tauri"]
 # Unica fonte del numero di versione: Tauri lo legge dal Cargo.toml dell'app
 # (tauri.conf.json non ne ha uno), la CI controlla che package.json combaci.
 [workspace.package]
-version = "0.1.4"
+version = "0.1.5"
 
 [profile.dev]
 # dipendenze ottimizzate anche in debug: decodifica immagini lenta altrimenti

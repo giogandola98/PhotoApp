@@ -2,6 +2,7 @@
 pub mod applephotos;
 pub mod db;
 pub mod edits;
+pub mod error;
 pub mod export;
 pub mod faces;
 pub mod i18n;

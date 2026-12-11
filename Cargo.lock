@@ -3541,7 +3541,7 @@ dependencies = [
 
 [[package]]
 name = "photoapp"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "futures-util",
@@ -3562,7 +3562,7 @@ dependencies = [
 
 [[package]]
 name = "photocore"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "blake3",
@@ -3582,6 +3582,7 @@ dependencies = [
  "tempfile",
  "tract-onnx",
  "walkdir",
+ "windows-sys 0.61.2",
  "zstd",
  "zune-heic",
 ]

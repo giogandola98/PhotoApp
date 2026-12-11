@@ -51,7 +51,14 @@ pub async fn faces_status(app: AppHandle, state: State<'_, AppState>) -> R<Faces
     let running = state.faces_running.load(Ordering::SeqCst);
     blocking(move || {
         let (done, total) = lib.reader().faces_progress(faces::ANALYSIS_VERSION)?;
-        Ok(FacesStatus { enabled: enabled(&lib), ready: faces::models_ready(&dir), running, done, total, models_mb: faces::MODELS_MB })
+        Ok(FacesStatus {
+            enabled: enabled(&lib),
+            ready: faces::models_ready(&dir),
+            running,
+            done,
+            total,
+            models_mb: faces::MODELS_MB,
+        })
     })
     .await
 }
@@ -87,7 +94,10 @@ const MODEL_MAX_BYTES: u64 = 64 * 1024 * 1024;
 async fn download_models(app: &AppHandle, dir: &std::path::Path) -> R<()> {
     use futures_util::StreamExt;
     std::fs::create_dir_all(dir).map_err(e)?;
-    let client = reqwest::Client::builder().user_agent("PhotoApp").build().map_err(e)?;
+    let client = reqwest::Client::builder()
+        .user_agent("PhotoApp")
+        .build()
+        .map_err(e)?;
     let mut got_total = 0u64;
     let total_hint = faces::MODELS_MB as u64 * 1_000_000;
     for (name, urls, _) in faces::MODELS {
@@ -98,7 +108,12 @@ async fn download_models(app: &AppHandle, dir: &std::path::Path) -> R<()> {
         let mut last_err = String::new();
         let mut ok = false;
         for url in urls {
-            let resp = match client.get(*url).send().await.and_then(|r| r.error_for_status()) {
+            let resp = match client
+                .get(*url)
+                .send()
+                .await
+                .and_then(|r| r.error_for_status())
+            {
                 Ok(r) => r,
                 Err(err) => {
                     last_err = format!("{err}");
@@ -124,7 +139,12 @@ async fn download_models(app: &AppHandle, dir: &std::path::Path) -> R<()> {
                         bytes.extend_from_slice(&c);
                         let _ = app.emit(
                             "faces-progress",
-                            FacesProgress { phase: "download", done: base + bytes.len() as u64, total: total_hint, message: None },
+                            FacesProgress {
+                                phase: "download",
+                                done: base + bytes.len() as u64,
+                                total: total_hint,
+                                message: None,
+                            },
                         );
                     }
                     Err(err) => {
@@ -156,9 +176,11 @@ async fn download_models(app: &AppHandle, dir: &std::path::Path) -> R<()> {
 }
 
 /// Avvia l'analisi in background se il riconoscimento è attivo e non è già in corso.
+/// Mai su una libreria in chiusura (ripristino, cambio di libreria): la
+/// terrebbe occupata e la chiusura aspetterebbe la fine dell'analisi.
 pub fn start_scan(app: &AppHandle, lib: Arc<Library>) {
     let state = app.state::<AppState>();
-    if !enabled(&lib) || state.faces_running.swap(true, Ordering::SeqCst) {
+    if lib.is_closed() || !enabled(&lib) || state.faces_running.swap(true, Ordering::SeqCst) {
         return;
     }
     state.faces_cancel.store(false, Ordering::SeqCst);
@@ -183,19 +205,37 @@ pub fn start_scan(app: &AppHandle, lib: Arc<Library>) {
             lib.scan_faces(&models, &state.faces_cancel, &mut |done, total| {
                 if last.elapsed().as_millis() >= 500 {
                     last = std::time::Instant::now();
-                    let _ = app.emit("faces-progress", FacesProgress { phase: "scan", done: done as u64, total: total as u64, message: None });
+                    let _ = app.emit(
+                        "faces-progress",
+                        FacesProgress {
+                            phase: "scan",
+                            done: done as u64,
+                            total: total as u64,
+                            message: None,
+                        },
+                    );
                 }
             })
         })();
         state.faces_running.store(false, Ordering::SeqCst);
         let msg = r.err().map(|err| format!("{err:#}"));
         let phase = if msg.is_some() { "error" } else { "done" };
-        let _ = app.emit("faces-progress", FacesProgress { phase, done: 0, total: 0, message: msg });
+        let _ = app.emit(
+            "faces-progress",
+            FacesProgress {
+                phase,
+                done: 0,
+                total: 0,
+                message: msg,
+            },
+        );
         // Nel frattempo è stata aperta un'altra libreria (l'analisi di questa
         // non si era fermata in tempo, e la nuova non è potuta partire):
         // si riparte su quella.
+        // Non durante un cambio di libreria o un ripristino: ci pensa chi
+        // apre la libreria nuova, e ripartire qui terrebbe occupata la chiusura.
         if let Some(cur) = state.lib_opt() {
-            if !Arc::ptr_eq(&cur, &lib) {
+            if !Arc::ptr_eq(&cur, &lib) && !state.switching.load(Ordering::SeqCst) {
                 start_scan(&app, cur);
             }
         }
@@ -210,7 +250,10 @@ pub async fn persons(state: State<'_, AppState>) -> R<Vec<Person>> {
 /// Foto di una persona, nella stessa forma binaria della griglia.
 #[tauri::command]
 pub async fn person_grid(state: State<'_, AppState>, id: i64) -> R<tauri::ipc::Response> {
-    with_reader(&state, move |db| grid_response(db.grid(photocore::db::Filter::Person(id)))).await
+    with_reader(&state, move |db| {
+        grid_response(db.grid(photocore::db::Filter::Person(id)))
+    })
+    .await
 }
 
 /// Dà un nome; se esiste già una persona con quel nome le unisce.
@@ -232,8 +275,15 @@ pub async fn hide_person(state: State<'_, AppState>, id: i64, hidden: bool) -> R
 
 /// "Non è questa persona" per più foto insieme.
 #[tauri::command]
-pub async fn remove_from_person(state: State<'_, AppState>, person: i64, assets: Vec<i64>) -> R<()> {
-    with_db(&state, move |db| db.remove_from_person(person, &assets).map(|_| ())).await
+pub async fn remove_from_person(
+    state: State<'_, AppState>,
+    person: i64,
+    assets: Vec<i64>,
+) -> R<()> {
+    with_db(&state, move |db| {
+        db.remove_from_person(person, &assets).map(|_| ())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -244,9 +294,17 @@ pub async fn asset_faces(state: State<'_, AppState>, id: i64) -> R<Vec<FaceInfo>
 /// Corregge un volto: lo assegna a una persona (per id o per nome, creandola)
 /// oppure lo toglie dalla sua persona (entrambi assenti).
 #[tauri::command]
-pub async fn set_face_person(state: State<'_, AppState>, face: i64, person: Option<i64>, name: Option<String>) -> R<()> {
+pub async fn set_face_person(
+    state: State<'_, AppState>,
+    face: i64,
+    person: Option<i64>,
+    name: Option<String>,
+) -> R<()> {
     with_db(&state, move |db| {
-        let person = match (person, name.as_deref().map(str::trim).filter(|n| !n.is_empty())) {
+        let person = match (
+            person,
+            name.as_deref().map(str::trim).filter(|n| !n.is_empty()),
+        ) {
             (Some(p), _) => Some(p),
             (None, Some(n)) => Some(db.person_by_name(n, now())?),
             (None, None) => None,

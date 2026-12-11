@@ -28,3 +28,7 @@ jpeg-encoder = { version = "0.6", features = ["simd"] }
 
 [target."cfg(unix)".dependencies]
 libc = "0.2"
+
+[target."cfg(windows)".dependencies]
+# Spazio libero sul disco prima di un import (GetDiskFreeSpaceExW).
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }

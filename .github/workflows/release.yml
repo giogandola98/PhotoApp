@@ -1,13 +1,59 @@
 # Compila PhotoApp per macOS (Apple Silicon + Intel), Windows e Linux e crea
-# una release in bozza su GitHub. Si avvia con un tag `v*`.
+# una release in bozza su GitHub. Si avvia con un tag `v*`; prima i controlli
+# (versione = tag, traduzioni, tipi, clippy, tutti i test come in ci.yml): se
+# falliscono non si compila. `npm ci --ignore-scripts`: nessuno script di
+# installazione delle dipendenze gira (l'unico, di fsevents, non serve).
+# Le azioni di terzi sono fissate a un commit (il commento dice la versione).
 name: release
 
 on:
   push:
     tags: ["v*"]
 
+# Per difetto solo lettura; la scrittura (creare la release) solo nel job
+# che la crea.
+permissions:
+  contents: read
+
 jobs:
+  checks:
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Versione = tag (Cargo, package.json)
+        run: |
+          cargo_v=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+          npm_v=$(node -p "require('./package.json').version")
+          echo "Cargo $cargo_v, package.json $npm_v, tag ${GITHUB_REF_NAME}"
+          test "$cargo_v" = "$npm_v"
+          test "v$cargo_v" = "${GITHUB_REF_NAME}"
+      - name: Dipendenze Linux
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          components: clippy
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: npm ci --ignore-scripts
+      - run: npm run check:i18n
+      - run: npx tsc --noEmit
+      - run: npm run build
+      # Come in ci.yml: photocore in release per la velocità, poi il resto
+      # del workspace e clippy.
+      - run: cargo test -p photocore --release
+      - run: cargo test --workspace --exclude photocore
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+
   build:
+    needs: checks
     permissions:
       contents: write
     strategy:
@@ -24,7 +70,7 @@ jobs:
             args: ""
     runs-on: ${{ matrix.platform }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Dipendenze Linux
         if: matrix.platform == 'ubuntu-22.04'
@@ -32,20 +78,21 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
           cache: npm
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
+          toolchain: stable
           targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
 
-      - uses: swatinem/rust-cache@v2
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
-      - run: npm ci
+      - run: npm ci --ignore-scripts
 
-      - uses: tauri-apps/tauri-action@v0
+      - uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0.6.2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # Firma degli aggiornamenti automatici (chiave senza password).
