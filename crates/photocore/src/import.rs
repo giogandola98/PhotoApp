@@ -431,6 +431,17 @@ impl ImportGuard {
     }
 }
 
+/// Originale già importato come lo descrive il catalogo. Una riga che non si
+/// legge (codec sconosciuto, scritto da una versione più nuova o rovinato)
+/// non deve fermare l'intero import: l'elemento si tratta come da
+/// riscrivere, cosa sempre sicura (la riscrittura è verificata).
+fn known_or_reprocess(db: &crate::db::Db, hash: &str) -> Option<crate::store::KnownBlob> {
+    db.blob_known(hash).unwrap_or_else(|e| {
+        log::warn!("originale {hash}: riga del catalogo non leggibile, si riscrive: {e:#}");
+        None
+    })
+}
+
 /// Rilegge un originale con il codec registrato nel catalogo per il suo
 /// hash. `None` se il catalogo non lo conosce più (eliminato) o non si
 /// legge: niente da controllare né da segnare.
@@ -802,7 +813,7 @@ fn import_items_dated(
                     Ok(match db.source_asset(s, id)? {
                         Some(a) => match db.asset_hash(a)? {
                             Some(h) => {
-                                let known = db.blob_known(&h)?;
+                                let known = known_or_reprocess(&db, &h);
                                 Seen::Imported(a, h, known)
                             }
                             None => Seen::New,
@@ -1128,7 +1139,7 @@ fn bytes_to_write(lib: &Library, chunk: &[ImportItem]) -> Result<u64> {
                 Some((s, id)) => match db.source_asset(s, id)? {
                     Some(a) => match db.asset_hash(a)? {
                         Some(h) => {
-                            let k = db.blob_known(&h)?;
+                            let k = known_or_reprocess(&db, &h);
                             Some((h, k))
                         }
                         None => None,

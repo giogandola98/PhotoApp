@@ -1509,7 +1509,9 @@ impl Library {
                 cl
             }
         };
-        while !cancel.load(Ordering::Relaxed) {
+        // Si ferma anche quando la libreria viene chiusa (ripristino, cambio
+        // di libreria): l'analisi non deve tenerla occupata.
+        while !cancel.load(Ordering::Relaxed) && !self.is_closed() {
             let ids = self.reader().faces_pending(version, FACES_BATCH)?;
             if ids.is_empty() {
                 break;
@@ -1518,7 +1520,7 @@ impl Library {
                 ids.par_iter()
                     .map(|&id| {
                         // Annullando, le foto non ancora iniziate si saltano.
-                        if cancel.load(Ordering::Relaxed) {
+                        if cancel.load(Ordering::Relaxed) || self.is_closed() {
                             return (id, None);
                         }
                         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -3403,6 +3405,9 @@ mod tests {
     /// Un'apertura non riuscita dopo il blocco non lascia la cartella
     /// contata come aperta: il ripristino non resta rifiutato.
     #[test]
+    // Solo Unix: per far fallire l'apertura il test rinomina il catalogo
+    // mentre un'istanza lo tiene aperto, cosa che Windows non permette.
+    #[cfg(unix)]
     fn a_failed_open_does_not_keep_the_library_busy() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("L.photoapp");

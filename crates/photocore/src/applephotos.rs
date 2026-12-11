@@ -506,7 +506,8 @@ pub fn import_apple_photos_with(
                 if progress.unreadable_dirs.len() < 200 {
                     progress.unreadable_dirs.push(msg.clone());
                 }
-                progress.error(msg);
+                // Già tra le cartelle illeggibili: non è un file non importato.
+                progress.log_only(msg);
             }
         }
     }

@@ -51,8 +51,12 @@ pub fn create_private_dir(dir: &Path) -> std::io::Result<()> {
                 dir.display()
             )));
         }
+        // Su FAT/exFAT e su alcune condivisioni di rete i permessi non si
+        // cambiano: il registro si scrive lo stesso, è più utile di niente.
         if md.permissions().mode() & 0o777 != 0o700 {
-            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+            if let Err(e) = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)) {
+                eprintln!("{}: permessi non cambiati: {e}", dir.display());
+            }
         }
     }
     Ok(())
@@ -94,7 +98,10 @@ pub fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
         .write(true)
         .truncate(true)
         .open(path)?;
-    make_private(&f)?;
+    // Permessi non modificabili (FAT/exFAT, alcune condivisioni): si scrive lo stesso.
+    if let Err(e) = make_private(&f) {
+        eprintln!("{}: permessi non cambiati: {e}", path.display());
+    }
     f.write_all(data)?;
     f.flush()
 }

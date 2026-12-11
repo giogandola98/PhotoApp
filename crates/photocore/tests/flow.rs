@@ -1197,6 +1197,22 @@ fn reimport_restores_missing_original() {
 }
 
 #[test]
+fn an_unreadable_catalog_row_never_stops_a_reimport() {
+    let src = tempfile::tempdir().unwrap();
+    let (_d, lib) = open_with(src.path(), &["a.jpg"]);
+    let a = first(&lib);
+    // Codec che questa versione non conosce (scritto da una più nuova o rovinato).
+    let c = rusqlite::Connection::open(lib.root.join("library.db")).unwrap();
+    c.execute("UPDATE blobs SET codec='futuro' WHERE hash=?1", [&a.hash])
+        .unwrap();
+    drop(c);
+    let p = import::import_folder(&lib, src.path(), &AtomicBool::new(false), &mut |_| {}).unwrap();
+    assert_eq!(p.failed, 0, "{:?}", p.errors);
+    assert_eq!(lib.asset(a.id).unwrap().hash, a.hash);
+    assert!(lib.store.path_for(&a.hash).exists());
+}
+
+#[test]
 fn caches_purge_and_adjustments_keep_disk_tidy() {
     let src = tempfile::tempdir().unwrap();
     let (_d, lib) = open_with(src.path(), &["a.jpg"]);

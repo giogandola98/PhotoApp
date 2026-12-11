@@ -232,8 +232,10 @@ pub fn start_scan(app: &AppHandle, lib: Arc<Library>) {
         // Nel frattempo è stata aperta un'altra libreria (l'analisi di questa
         // non si era fermata in tempo, e la nuova non è potuta partire):
         // si riparte su quella.
+        // Non durante un cambio di libreria o un ripristino: ci pensa chi
+        // apre la libreria nuova, e ripartire qui terrebbe occupata la chiusura.
         if let Some(cur) = state.lib_opt() {
-            if !Arc::ptr_eq(&cur, &lib) {
+            if !Arc::ptr_eq(&cur, &lib) && !state.switching.load(Ordering::SeqCst) {
                 start_scan(&app, cur);
             }
         }
