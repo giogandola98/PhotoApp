@@ -765,13 +765,17 @@ fn temps_and_old_edit_copies_are_swept() {
         std::fs::write(t, b"x").unwrap();
         age(t);
     }
-    std::fs::create_dir_all(root.join("cache/.tmpDIR")).unwrap();
-    std::fs::write(root.join("cache/.tmpDIR/recuperato.jpg"), b"x").unwrap();
-    std::fs::File::open(root.join("cache/.tmpDIR")).unwrap().set_modified(old).unwrap();
+    // Una cartella si può aprire per cambiarne la data solo su Unix.
+    #[cfg(unix)]
+    {
+        std::fs::create_dir_all(root.join("cache/.tmpDIR")).unwrap();
+        std::fs::write(root.join("cache/.tmpDIR/recuperato.jpg"), b"x").unwrap();
+        std::fs::File::open(root.join("cache/.tmpDIR")).unwrap().set_modified(old).unwrap();
+    }
     let fresh = root.join("originals/.tmpNUOVO");
     std::fs::write(&fresh, b"x").unwrap();
     let (n, _) = lib.sweep_temps();
-    assert_eq!(n, temps.len() + 1);
+    assert_eq!(n, temps.len() + usize::from(cfg!(unix)));
     assert!(temps.iter().all(|t| !t.exists()) && !root.join("cache/.tmpDIR").exists());
     assert!(fresh.exists());
 
