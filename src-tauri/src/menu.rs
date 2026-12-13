@@ -1,16 +1,34 @@
-//! Barra dei menu macOS: la stessa struttura del menu predefinito di Tauri,
-//! ma con le voci nella lingua dell'interfaccia (con le parole che usa macOS).
-//! Le azioni restano quelle native di AppKit (voci predefinite).
+//! Barra dei menu nativa, con le voci nella lingua dell'interfaccia.
+//! - macOS: la stessa struttura del menu predefinito di Tauri (con le parole
+//!   che usa macOS) più il menu Opzioni; le azioni di sistema restano quelle
+//!   native di AppKit (voci predefinite).
+//! - Windows e Linux: File, Opzioni, Aiuto.
+//!
+//! Le voci dell'app non fanno nulla qui: ognuna manda all'interfaccia
+//! l'evento "menu-action" con il proprio id (vedi [`ACTIONS`]).
 
 use photocore::tr;
-use tauri::menu::{
-    AboutMetadata, Menu, MenuItem, PredefinedMenuItem, Submenu, HELP_SUBMENU_ID, WINDOW_SUBMENU_ID,
-};
+use tauri::menu::{AboutMetadata, Menu, MenuItem, PredefinedMenuItem, Submenu};
+#[cfg(target_os = "macos")]
+use tauri::menu::{HELP_SUBMENU_ID, WINDOW_SUBMENU_ID};
 use tauri::{AppHandle, Runtime};
 
-/// Id della voce "Esporta libreria…": il clic diventa l'evento
-/// "menu-export-library" per l'interfaccia (vedi `run`).
+/// Id delle voci che l'interfaccia gestisce (evento "menu-action"). Ogni id
+/// deve avere il suo gestore in `src/main.ts` (vedi il test in fondo).
+pub const VERIFY: &str = "verify";
+pub const CATALOG_BACKUPS: &str = "catalog-backups";
 pub const EXPORT_LIBRARY: &str = "export-library";
+pub const FIND_ORPHANS: &str = "find-orphans";
+pub const CHECK_UPDATES: &str = "check-updates";
+
+/// Tutte le voci che diventano "menu-action".
+pub const ACTIONS: &[&str] = &[
+    VERIFY,
+    CATALOG_BACKUPS,
+    EXPORT_LIBRARY,
+    FIND_ORPHANS,
+    CHECK_UPDATES,
+];
 
 /// Id della voce "Esci da PhotoApp". Non è la voce predefinita di AppKit:
 /// quella manda `terminate:`, che chiude l'app senza passare dagli eventi di
@@ -18,16 +36,37 @@ pub const EXPORT_LIBRARY: &str = "export-library";
 /// passa dallo stesso controllo (vedi `request_quit`).
 pub const QUIT: &str = "quit";
 
-pub fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
+/// Menu Opzioni, uguale su tutte le piattaforme.
+fn options_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Submenu<R>> {
+    let item = |id: &str, text: &str| MenuItem::with_id(app, id, text, true, None::<&str>);
+    Submenu::with_items(
+        app,
+        tr!(MenuOptions),
+        true,
+        &[
+            &item(VERIFY, tr!(MenuVerify))?,
+            &item(CATALOG_BACKUPS, tr!(MenuCatalogBackups))?,
+            &item(EXPORT_LIBRARY, tr!(MenuExportLibrary))?,
+            &item(FIND_ORPHANS, tr!(MenuFindOrphans))?,
+        ],
+    )
+}
+
+fn about<R: Runtime>(app: &AppHandle<R>) -> AboutMetadata<'_> {
     let pkg = app.package_info();
     let config = app.config();
-    let about = AboutMetadata {
+    AboutMetadata {
         name: Some(pkg.name.clone()),
         version: Some(pkg.version.to_string()),
         copyright: config.bundle.copyright.clone(),
         authors: config.bundle.publisher.clone().map(|p| vec![p]),
         ..Default::default()
-    };
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
+    let pkg = app.package_info();
     let sep = || PredefinedMenuItem::separator(app);
 
     let app_menu = Submenu::with_items(
@@ -35,7 +74,14 @@ pub fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
         pkg.name.clone(),
         true,
         &[
-            &PredefinedMenuItem::about(app, Some(tr!(MenuAbout)), Some(about))?,
+            &PredefinedMenuItem::about(app, Some(tr!(MenuAbout)), Some(about(app)))?,
+            &MenuItem::with_id(
+                app,
+                CHECK_UPDATES,
+                tr!(MenuCheckUpdates),
+                true,
+                None::<&str>,
+            )?,
             &sep()?,
             &PredefinedMenuItem::services(app, Some(tr!(MenuServices)))?,
             &sep()?,
@@ -50,17 +96,10 @@ pub fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
         app,
         tr!(MenuFile),
         true,
-        &[
-            &MenuItem::with_id(
-                app,
-                EXPORT_LIBRARY,
-                tr!(MenuExportLibrary),
-                true,
-                None::<&str>,
-            )?,
-            &sep()?,
-            &PredefinedMenuItem::close_window(app, Some(tr!(MenuCloseWindow)))?,
-        ],
+        &[&PredefinedMenuItem::close_window(
+            app,
+            Some(tr!(MenuCloseWindow)),
+        )?],
     )?;
     let edit_menu = Submenu::with_items(
         app,
@@ -109,8 +148,67 @@ pub fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
             &file_menu,
             &edit_menu,
             &view_menu,
+            &options_menu(app)?,
             &window_menu,
             &help_menu,
         ],
     )
+}
+
+/// Windows e Linux: la barra dei menu sta dentro la finestra. Niente menu
+/// Modifica: copia e incolla nei campi di testo funzionano già da tastiera.
+#[cfg(not(target_os = "macos"))]
+pub fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
+    let file_menu = Submenu::with_items(
+        app,
+        tr!(MenuFile),
+        true,
+        &[&MenuItem::with_id(
+            app,
+            QUIT,
+            tr!(MenuQuit),
+            true,
+            Some("CmdOrCtrl+Q"),
+        )?],
+    )?;
+    let help_menu = Submenu::with_items(
+        app,
+        tr!(MenuHelp),
+        true,
+        &[
+            &MenuItem::with_id(
+                app,
+                CHECK_UPDATES,
+                tr!(MenuCheckUpdates),
+                true,
+                None::<&str>,
+            )?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::about(app, Some(tr!(MenuAbout)), Some(about(app)))?,
+        ],
+    )?;
+    Menu::with_items(app, &[&file_menu, &options_menu(app)?, &help_menu])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ACTIONS;
+
+    /// Ogni voce del menu ha il suo gestore nell'interfaccia: una voce senza
+    /// gestore non farebbe nulla, in silenzio.
+    #[test]
+    fn every_menu_action_has_a_handler() {
+        let main = include_str!("../../src/main.ts");
+        let start = main
+            .find("MENU_ACTIONS")
+            .expect("tabella MENU_ACTIONS in src/main.ts");
+        let table = &main[start..];
+        let table = &table[..table.find("};").expect("fine della tabella")];
+        for id in ACTIONS {
+            assert!(
+                table.contains(&format!("\"{id}\":")),
+                "manca il gestore di {id}"
+            );
+        }
+    }
 }

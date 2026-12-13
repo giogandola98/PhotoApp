@@ -154,10 +154,6 @@ export const en = {
   "imp.appleNamed": "Apple Photos: {name}",
   "imp.appleOther": "Another Apple Photos Library…",
   "imp.apple": "Apple Photos Library…",
-  "menu.verify": "Verify Library Integrity…",
-  "menu.exportLibrary": "Export Library…",
-  "menu.backups": "Catalog Backups…",
-  "menu.updates": "Check for Updates…",
 
   // Date
   "date.title": "Date and time taken",
@@ -213,6 +209,9 @@ export const en = {
     other: "The library contains {count} files ({size}) that the catalog no longer lists: this happens after restoring a backup or an interrupted import. You can bring them back into the library (dates and locations are read again from the files; albums and favorites are not) or delete them to free up space.",
   },
   "orphans.leave": "Leave As Is",
+  "orphans.none": "No Unlinked Originals",
+  "orphans.noneMsg": "Every original in the library is in the catalog.",
+  "orphans.searchFailed": "Could not search for originals",
   "orphans.recover": "Recover into Library",
   "orphans.recovered": "Recovery complete",
   "orphans.recoveredMsg": { one: "{count} item brought back into the library.", other: "{count} items brought back into the library." },

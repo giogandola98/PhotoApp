@@ -2,8 +2,8 @@
 
 mod editors;
 mod faces;
+mod jobs;
 mod media;
-#[cfg(target_os = "macos")]
 mod menu;
 
 use photocore::applephotos::{self, AppleImportReport};
@@ -40,6 +40,8 @@ pub struct AppState {
     open_error: std::sync::Mutex<Option<(String, Option<&'static str>)>>,
     /// L'utente ha confermato l'uscita con un lavoro in corso.
     quit_confirmed: AtomicBool,
+    /// Lavori in sottofondo senza flag proprio (vedi `jobs`).
+    jobs: jobs::JobRegistry,
 }
 
 pub(crate) type R<T> = Result<T, String>;
@@ -178,6 +180,7 @@ impl AppState {
             || self.rebuilding.load(Ordering::SeqCst)
             || self.switching.load(Ordering::SeqCst)
             || self.exporting()
+            || self.jobs.needs_quit_confirm()
     }
 
     fn lib_opt(&self) -> Option<Arc<Library>> {
@@ -547,7 +550,7 @@ async fn open_library(
         let app = app.clone();
         move || {
             let lib = Library::open(&p)?;
-            stop_faces(&app);
+            stop_background(&app);
             anyhow::Ok(lib)
         }
     })
@@ -693,7 +696,7 @@ async fn restore_backup(
     let closed = blocking({
         let app = app.clone();
         move || {
-            stop_faces(&app);
+            stop_background(&app);
             Ok(app.state::<AppState>().close_lib(&app, CLOSE_TIMEOUT))
         }
     })
@@ -850,18 +853,25 @@ async fn empty_trash(state: State<'_, AppState>) -> R<(usize, u64)> {
 /// Come Apple Foto: ciò che è nel cestino da più di 30 giorni se ne va.
 const TRASH_DAYS: i64 = 30;
 
-/// Ferma l'analisi dei volti e aspetta che finisca (cambio di libreria).
+/// Ferma l'analisi dei volti e gli altri lavori in sottofondo e aspetta che
+/// finiscano (cambio di libreria).
 /// Bloccante: va chiamata fuori dal runtime async. Se l'analisi non si
 /// ferma in tempo, sarà lei a ripartire sulla nuova libreria quando finisce
 /// (vedi `faces::start_scan`).
-fn stop_faces(app: &AppHandle) {
+fn stop_background(app: &AppHandle) {
     let state = app.state::<AppState>();
     state.faces_cancel.store(true, Ordering::SeqCst);
+    // Anche gli altri lavori in sottofondo (copia di sicurezza, analisi):
+    // nessuno deve continuare sulla libreria che si sta lasciando.
+    state.jobs.cancel_all();
     for _ in 0..300 {
         if !state.faces_running.load(Ordering::SeqCst) {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    if !state.jobs.wait_idle(std::time::Duration::from_secs(6)) {
+        log::warn!("lavori in sottofondo non ancora fermi al cambio di libreria");
     }
 }
 
@@ -1157,7 +1167,6 @@ fn quit_app(app: AppHandle, state: State<'_, AppState>) {
 
 /// Richiesta di uscita (voce di menu "Esci" o Cmd+Q): con un lavoro in
 /// corso si chiede prima conferma all'interfaccia, altrimenti si esce.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn request_quit(app: &AppHandle) {
     let state = app.state::<AppState>();
     if state.job_running() && !state.quit_confirmed.load(Ordering::SeqCst) {
@@ -1262,6 +1271,7 @@ async fn install_update(app: AppHandle, state: State<'_, AppState>, version: Str
     // analisi dei volti fermata, libreria tolta dallo stato e chiusa con la
     // sessione dopo che tutti l'hanno lasciata.
     state.faces_cancel.store(true, Ordering::SeqCst);
+    state.jobs.cancel_all();
     let root = state.lib_opt().map(|l| l.root.clone());
     let a = app.clone();
     let closed = tauri::async_runtime::spawn_blocking(move || {
@@ -1510,14 +1520,15 @@ pub fn run() {
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let builder = tauri::Builder::default();
-    // Barra dei menu macOS con le voci nella lingua dell'interfaccia (quella
-    // predefinita di Tauri è solo in inglese). Altrove non c'è barra dei menu.
-    #[cfg(target_os = "macos")]
+    // Barra dei menu nativa con le voci nella lingua dell'interfaccia (quella
+    // predefinita di Tauri è solo in inglese). Le voci dell'app arrivano
+    // all'interfaccia come "menu-action" con il loro id.
     let builder = builder.menu(menu::build).on_menu_event(|app, event| {
-        if event.id() == menu::EXPORT_LIBRARY {
-            let _ = app.emit("menu-export-library", ());
-        } else if event.id() == menu::QUIT {
+        let id = event.id().as_ref();
+        if id == menu::QUIT {
             request_quit(app);
+        } else if let Some(action) = menu::ACTIONS.iter().find(|a| **a == id) {
+            let _ = app.emit("menu-action", *action);
         }
     });
     builder
@@ -1545,6 +1556,7 @@ pub fn run() {
             rebuild_cancel: Arc::new(AtomicBool::new(false)),
             open_error: std::sync::Mutex::new(None),
             quit_confirmed: AtomicBool::new(false),
+            jobs: jobs::JobRegistry::default(),
         })
         .register_asynchronous_uri_scheme_protocol("media", |ctx, req, responder| {
             let app = ctx.app_handle().clone();
@@ -1684,6 +1696,7 @@ pub fn run() {
                 // Prima si ferma l'analisi dei volti: non deve scrivere dopo
                 // la chiusura della sessione.
                 state.faces_cancel.store(true, Ordering::SeqCst);
+                state.jobs.cancel_all();
                 if let Some(l) = state.lib_opt() {
                     l.close();
                     l.close_session();

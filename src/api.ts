@@ -219,7 +219,8 @@ export const api = {
   /** Esporta tutta la libreria (originali, cartelle per data, .xmp, video
    * Live; con `edited` anche le versioni modificate). */
   exportLibrary: (dest: string, edited: boolean) => invoke<ExportProgress>("export_library", { dest, edited }),
-  onMenuExportLibrary: (cb: () => void): Promise<UnlistenFn> => listen("menu-export-library", () => cb()),
+  /** Voce della barra dei menu nativa, con il suo id (vedi src-tauri/src/menu.rs). */
+  onMenuAction: (cb: (id: string) => void): Promise<UnlistenFn> => listen<string>("menu-action", (e) => cb(e.payload)),
   orphans: () => invoke<[number, number]>("orphans"),
   recoverOrphans: () => invoke<Progress>("recover_orphans"),
   deleteOrphans: () => invoke<[number, number]>("delete_orphans"),
