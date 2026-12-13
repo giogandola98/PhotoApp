@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/photocore", "src-tauri"]
+members = ["crates/photocore", "crates/photobackup", "src-tauri"]
 
 # Unica fonte del numero di versione: Tauri lo legge dal Cargo.toml dell'app
 # (tauri.conf.json non ne ha uno), la CI controlla che package.json combaci.

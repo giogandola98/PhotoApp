@@ -182,6 +182,7 @@ impl Library {
         let generation = catalog_generation(&root);
         let path = root.join("library.db");
         let db = Db::open(&path).context(tr!(OpeningCatalog))?;
+        detach_backup_mirror(&root, &db)?;
         // Prima di ogni altra attività (nessun lettore ancora aperto): un
         // catalogo con molto spazio libero dopo grandi eliminazioni si compatta.
         match db.vacuum_if_fragmented() {
@@ -291,6 +292,33 @@ impl Library {
         let _gate = self.backup_gate.lock().unwrap_or_else(|e| e.into_inner());
         let path = self.db_path();
         Db::open_reader(&path)?.backup(&path, label)
+    }
+
+    /// Copia coerente del catalogo in `dest` (che non deve esistere), per la
+    /// copia di sicurezza: `VACUUM INTO` da una connessione propria di sola
+    /// lettura, poi controllo di integrità della copia. Una copia che non lo
+    /// supera viene tolta e il giro si ferma: mai mandare altrove un catalogo
+    /// rovinato. Uno alla volta con gli altri backup (vedi `backup_gate`).
+    pub fn snapshot_catalog(&self, dest: &Path) -> Result<()> {
+        anyhow::ensure!(!dest.exists(), "{} esiste già", dest.display());
+        let _gate = self.backup_gate.lock().unwrap_or_else(|e| e.into_inner());
+        let src = Db::open_reader(&self.db_path())?;
+        if let Err(e) = src.vacuum_into(dest) {
+            let _ = std::fs::remove_file(dest);
+            return Err(e);
+        }
+        drop(src);
+        if let Err(e) = crate::db::check_integrity(dest) {
+            let _ = std::fs::remove_file(dest);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Da tenere mentre si leggono originali fuori da un import (copia di
+    /// sicurezza): nessuna eliminazione definitiva li cancella nel mentre.
+    pub fn store_read_guard(&self) -> RwLockReadGuard<'_, ()> {
+        self.store_gate.read().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Backup automatico del **solo catalogo** (`library.db`, copiato con
@@ -3065,6 +3093,27 @@ const FACE_CROP: u32 = 192;
 const FACE_QUALITY: u8 = 85;
 
 /// Estensione dai primi byte del contenuto (per recuperare file senza nome).
+/// Marcatore che la copia di sicurezza (specchio) lascia nella sua cartella.
+pub const BACKUP_MARKER: &str = "photoapp-backup.json";
+/// Lo stesso marcatore dopo che la copia è stata aperta come libreria.
+pub const BACKUP_MARKER_DETACHED: &str = "photoapp-backup.staccato.json";
+
+/// Una copia di sicurezza aperta come libreria diventa una libreria a sé:
+/// nuovo identificativo e marcatore messo da parte, così la copia di
+/// sicurezza della libreria originale non ci scrive più sopra (troverebbe
+/// una cartella senza il suo marcatore e si fermerebbe).
+fn detach_backup_mirror(root: &Path, db: &Db) -> Result<()> {
+    let marker = root.join(BACKUP_MARKER);
+    if !marker.exists() {
+        return Ok(());
+    }
+    let id = db.reset_library_id()?;
+    std::fs::rename(&marker, root.join(BACKUP_MARKER_DETACHED))?;
+    crate::store::sync_dir(root);
+    log::warn!("copia di sicurezza aperta come libreria: staccata (nuovo id {id})");
+    Ok(())
+}
+
 pub fn sniff_ext(b: &[u8]) -> Option<&'static str> {
     let at = |i: usize, sig: &[u8]| b.get(i..i + sig.len()) == Some(sig);
     if at(0, &[0xFF, 0xD8, 0xFF]) {
