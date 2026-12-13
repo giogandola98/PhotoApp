@@ -422,6 +422,12 @@ export const fr: Dict = {
   "map.place": "Lieu",
   "map.title": "Lieu",
   "map.clickToPick": "Cliquez sur la carte pour choisir l’emplacement",
+  "map.searchPlaceholder": "Adresse ou lieu",
+  "map.search": "Rechercher",
+  "map.searching": "Recherche…",
+  "map.noResults": "Aucun résultat. Essayez d’ajouter la ville ou le pays.",
+  "map.searchFailed": "Échec de la recherche (une connexion Internet est nécessaire) : {error}",
+  "map.results": "Lieux trouvés",
 
   "bk.title": "Sauvegarde",
   "bk.intro": "PhotoApp copie vos originaux et le catalogue vers ces destinations dès que l’app est ouverte et qu’elles sont accessibles. Chaque fichier est vérifié avant et après la copie. Un dossier de sauvegarde peut s’ouvrir comme photothèque.",

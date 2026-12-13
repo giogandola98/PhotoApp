@@ -3,6 +3,7 @@
 mod backup;
 mod editors;
 mod faces;
+mod geocode;
 mod jobs;
 mod media;
 mod menu;
@@ -1690,7 +1691,8 @@ pub fn run() {
             backup::backup_set_cloud,
             backup::backup_run_now,
             backup::backup_cancel,
-            share::share_asset
+            share::share_asset,
+            geocode::geocode
         ])
         .build(tauri::generate_context!())
         .expect("errore all'avvio di PhotoApp")

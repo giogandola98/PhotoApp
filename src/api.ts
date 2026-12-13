@@ -64,6 +64,7 @@ export class GridData {
     return out;
   }
 }
+export interface GeoPlace { name: string; lat: number; lon: number }
 export type MapPoint = [number, number, number]; // id, lat, lon
 
 export interface Stats {
@@ -258,6 +259,8 @@ export const api = {
    * Condivide un elemento (RAW e foto modificate come JPEG con le modifiche).
    * `rect`: il pulsante, in pixel CSS, per ancorare la finestra di condivisione.
    */
+  /** Indirizzi o luoghi trovati (OpenStreetMap), al massimo 5. */
+  geocode: (query: string) => invoke<GeoPlace[]>("geocode", { query }),
   shareAsset: (id: number, rect: { x: number; y: number; w: number; h: number }) => invoke<void>("share_asset", { id, ...rect }),
   backupDestinations: () => invoke<BackupDest[]>("backup_destinations"),
   backupAddFolder: (path: string) => invoke<BackupDest[]>("backup_add_folder", { path }),

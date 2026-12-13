@@ -448,6 +448,12 @@ export const en = {
   "map.place": "Place",
   "map.title": "Location",
   "map.clickToPick": "Click on the map to choose the spot",
+  "map.searchPlaceholder": "Address or place",
+  "map.search": "Search",
+  "map.searching": "Searching…",
+  "map.noResults": "Nothing found. Try adding the city or the country.",
+  "map.searchFailed": "Search failed (an internet connection is needed): {error}",
+  "map.results": "Places found",
 
   "bk.title": "Backup",
   "bk.intro": "PhotoApp copies your originals and catalog to these destinations whenever the app is open and they are reachable. Every file is checked before and after copying. A backup folder can be opened as a library.",
