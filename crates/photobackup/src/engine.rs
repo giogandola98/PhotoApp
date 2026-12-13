@@ -241,19 +241,17 @@ fn snapshots_to_prune(names: &[String], now: i64) -> Vec<String> {
     let mut buckets = HashSet::new();
     for (i, (t, n)) in dated.iter().enumerate() {
         let age = (now - t).max(0);
-        let bucket = if i == 0 {
-            Some(("newest", 0))
-        } else if age < 7 * 86_400 {
+        let bucket = if age < 7 * 86_400 {
             Some(("day", t.div_euclid(86_400)))
         } else if age < 7 * 7 * 86_400 {
             Some(("week", t.div_euclid(7 * 86_400)))
         } else {
             None
         };
-        if let Some(b) = bucket {
-            if buckets.insert(b) {
-                keep.insert(*n);
-            }
+        // Il più recente si tiene sempre (e occupa il posto del suo giorno).
+        let fresh = bucket.is_some_and(|b| buckets.insert(b));
+        if i == 0 || fresh {
+            keep.insert(*n);
         }
     }
     dated
@@ -1006,5 +1004,8 @@ mod tests {
         assert!(kept.len() >= 7 && kept.len() <= 7 + 7 + 1, "{}", kept.len());
         assert!(!pruned.contains(&"altro.txt".to_string()));
         assert!(pruned.contains(&mk(now - 59 * day)));
+        // Due nello stesso giorno: resta solo il più recente.
+        let same = vec![mk(now - 3600), mk(now - 3660)];
+        assert_eq!(snapshots_to_prune(&same, now), vec![mk(now - 3660)]);
     }
 }

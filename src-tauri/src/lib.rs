@@ -1,5 +1,6 @@
 //! Shell Tauri: espone il motore `photocore` all'interfaccia.
 
+mod backup;
 mod editors;
 mod faces;
 mod jobs;
@@ -42,6 +43,8 @@ pub struct AppState {
     quit_confirmed: AtomicBool,
     /// Lavori in sottofondo senza flag proprio (vedi `jobs`).
     jobs: jobs::JobRegistry,
+    /// Pianificazione della copia di sicurezza (vedi `backup`).
+    backup: backup::Scheduler,
 }
 
 pub(crate) type R<T> = Result<T, String>;
@@ -936,6 +939,7 @@ fn maintenance(app: &AppHandle, lib: Arc<Library>) {
         if lib.is_closed() {
             return;
         }
+        app.state::<AppState>().backup.soon();
         faces::start_scan(&app, lib);
     });
 }
@@ -987,6 +991,8 @@ async fn run_import<T: Send + 'static>(
     .await
     .map_err(e)
     .and_then(|r| r.map_err(coded_err));
+    // Le foto nuove vanno subito nella copia di sicurezza.
+    state.backup.soon();
     faces::start_scan(&app, lib);
     res
 }
@@ -1557,6 +1563,7 @@ pub fn run() {
             open_error: std::sync::Mutex::new(None),
             quit_confirmed: AtomicBool::new(false),
             jobs: jobs::JobRegistry::default(),
+            backup: backup::Scheduler::default(),
         })
         .register_asynchronous_uri_scheme_protocol("media", |ctx, req, responder| {
             let app = ctx.app_handle().clone();
@@ -1572,6 +1579,7 @@ pub fn run() {
                 }
             }
             migrate_config(app.handle());
+            backup::start(app.handle());
             // Riapre l'ultima libreria usata, se raggiungibile (es. disco esterno collegato).
             if let Some(path) = load_config(app.handle()).library {
                 if path.join("library.db").exists() {
@@ -1673,7 +1681,14 @@ pub fn run() {
             faces::merge_persons,
             faces::hide_person,
             faces::asset_faces,
-            faces::set_face_person
+            faces::set_face_person,
+            backup::backup_destinations,
+            backup::backup_add_folder,
+            backup::backup_remove,
+            backup::backup_set_enabled,
+            backup::backup_set_cloud,
+            backup::backup_run_now,
+            backup::backup_cancel
         ])
         .build(tauri::generate_context!())
         .expect("errore all'avvio di PhotoApp")

@@ -1,0 +1,66 @@
+//! CLI di servizio: `photobackup <libreria.photoapp> <cartella> [--take-over] [--confirm-deletes]`
+//! Esegue un giro di copia di sicurezza verso `<cartella>/<Nome>.photoapp`
+//! (aggiunge la destinazione se manca), come fa l'app.
+use photobackup::{engine::Outcome, FsRemote, Options, State};
+use photocore::Library;
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+
+fn main() -> anyhow::Result<()> {
+    photocore::logging::init();
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() < 3 {
+        eprintln!(
+            "uso: photobackup <libreria.photoapp> <cartella> [--take-over] [--confirm-deletes]"
+        );
+        std::process::exit(2);
+    }
+    let opts = Options {
+        take_over: args.iter().any(|a| a == "--take-over"),
+        confirm_deletes: args.iter().any(|a| a == "--confirm-deletes"),
+    };
+    let lib = Library::open(PathBuf::from(&args[1]))?;
+    let parent = std::fs::canonicalize(&args[2])?;
+    let stem = lib
+        .root
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "PhotoApp".into());
+    let dir = parent.join(format!("{stem}.photoapp"));
+    let state = State::open(&lib.root)?;
+    let cfg = serde_json::json!({ "path": dir });
+    let dest = match state.destinations()?.into_iter().find(|d| d.config == cfg) {
+        Some(d) => d,
+        None => state.add_destination(
+            "folder",
+            &parent.display().to_string(),
+            &cfg,
+            photobackup::cloud::looks_cloud_synced(&parent),
+        )?,
+    };
+    let remote = FsRemote::new(&dir);
+    let cancel = AtomicBool::new(false);
+    let out = photobackup::run(&lib, &state, &dest, &remote, opts, &cancel, &mut |p| {
+        eprint!(
+            "\r{:?} {}/{}  {} byte   ",
+            p.phase, p.done, p.total, p.bytes
+        )
+    })?;
+    eprintln!();
+    match out {
+        Outcome::Complete(r) => println!(
+            "copiati {}  byte {}  rovinati {}  da copiare {}  eliminati {}  eliminazioni sospese {}",
+            r.uploaded,
+            r.bytes,
+            r.damaged.len(),
+            r.remaining,
+            r.deleted,
+            r.held_deletes
+        ),
+        Outcome::Cancelled(_) => println!("interrotta"),
+        Outcome::NeedsTakeOver { updated_at } => {
+            println!("un'altra installazione scrive qui (ultimo giro {updated_at}): usa --take-over")
+        }
+    }
+    Ok(())
+}

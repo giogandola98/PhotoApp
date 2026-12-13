@@ -155,6 +155,29 @@ export interface FaceInfo { id: number; rect: [number, number, number, number]; 
 export interface FacesStatus { enabled: boolean; ready: boolean; running: boolean; done: number; total: number; models_mb: number }
 export interface FacesProgress { phase: "download" | "scan" | "done" | "error"; done: number; total: number; message: string | null }
 
+/** Destinazione della copia di sicurezza, con il suo stato (vedi src-tauri/src/backup.rs). */
+export interface BackupDest {
+  id: string;
+  kind: string;
+  name: string;
+  config: { path?: string };
+  cloud: boolean;
+  enabled: boolean;
+  created_at: number;
+  last_ok: number | null;
+  last_error: string | null;
+  last_error_at: number | null;
+  failures: number;
+  remaining: number | null;
+  pending_deletes: number;
+  reachable: boolean | null;
+  running: boolean;
+  /** Un'altra installazione scrive qui: data del suo ultimo giro. */
+  take_over: number | null;
+  age: "ok" | "warn" | "alarm";
+}
+export interface BackupProgress { dest: string; phase: "snapshot" | "originals" | "edits" | "finish" | "cleanup"; done: number; total: number; bytes: number }
+
 export type FilterName = "all" | "favorites" | "videos" | "raw" | "screenshots" | "hidden" | "trash";
 
 export const api = {
@@ -231,6 +254,18 @@ export const api = {
   quitApp: () => invoke<void>("quit_app"),
   externalEditors: () => invoke<Editor[]>("external_editors"),
   openInEditor: (id: number, editor: string) => invoke<void>("open_in_editor", { id, editor }),
+  backupDestinations: () => invoke<BackupDest[]>("backup_destinations"),
+  backupAddFolder: (path: string) => invoke<BackupDest[]>("backup_add_folder", { path }),
+  backupRemove: (id: string) => invoke<BackupDest[]>("backup_remove", { id }),
+  backupSetEnabled: (id: string, enabled: boolean) => invoke<BackupDest[]>("backup_set_enabled", { id, enabled }),
+  backupSetCloud: (id: string, cloud: boolean) => invoke<BackupDest[]>("backup_set_cloud", { id, cloud }),
+  /** Un giro subito (tutte le destinazioni se `id` è null), con le conferme dell'utente. */
+  backupRunNow: (id: string | null, takeOver = false, confirmDeletes = false) =>
+    invoke<void>("backup_run_now", { id, takeOver, confirmDeletes }),
+  backupCancel: () => invoke<void>("backup_cancel"),
+  onBackupProgress: (cb: (p: BackupProgress) => void): Promise<UnlistenFn> => listen<BackupProgress>("backup-progress", (e) => cb(e.payload)),
+  /** Stato delle destinazioni cambiato (giro iniziato o finito, disco collegato…). */
+  onBackupStatus: (cb: () => void): Promise<UnlistenFn> => listen("backup-status", () => cb()),
   facesStatus: () => invoke<FacesStatus>("faces_status"),
   facesEnable: (enabled: boolean) => invoke<void>("faces_enable", { enabled }),
   /** La libreria non si è potuta riaprire: si passa alla schermata "non apribile". */
