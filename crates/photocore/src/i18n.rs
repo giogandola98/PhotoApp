@@ -197,6 +197,7 @@ table! {
     MenuMinimize => ["Minimize", "Contrai", "Minimiser", "Minimieren", "Minimizar", "Minimizar", "Згорнути", "Убрать в\u{a0}Dock"],
     MenuZoom => ["Zoom", "Ridimensiona", "Réduire/agrandir", "Zoomen", "Zoom", "Zoom", "Масштаб", "Изменить масштаб"],
     MenuHelp => ["Help", "Aiuto", "Aide", "Hilfe", "Ayuda", "Ajuda", "Довідка", "Справка"],
+    BackupVerifyFailed => ["The copy on the backup destination doesn’t match the original", "La copia sulla destinazione non corrisponde all’originale", "La copie sur la destination ne correspond pas à l’original", "Die Kopie am Sicherungsziel stimmt nicht mit dem Original überein", "La copia en el destino no coincide con el original", "A cópia no destino não corresponde ao original", "Копія в місці призначення не збігається з оригіналом", "Копия в месте назначения не совпадает с оригиналом"],
     MenuOptions => ["Options", "Opzioni", "Options", "Optionen", "Opciones", "Opções", "Параметри", "Параметры"],
     MenuVerify => ["Verify Library Integrity…", "Verifica integrità della libreria…", "Vérifier l’intégrité de la photothèque…", "Integrität der Mediathek prüfen …", "Verificar la integridad de la fototeca…", "Verificar Integridade da Fototeca…", "Перевірити цілісність медіатеки…", "Проверить целостность медиатеки…"],
     MenuCatalogBackups => ["Catalog Backups…", "Backup del catalogo…", "Sauvegardes du catalogue…", "Katalog-Backups …", "Copias de seguridad del catálogo…", "Backups do Catálogo…", "Резервні копії каталогу…", "Резервные копии каталога…"],

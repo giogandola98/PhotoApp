@@ -3561,6 +3561,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "photobackup"
+version = "0.1.5"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "chrono",
+ "image",
+ "libc",
+ "log",
+ "photocore",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "photocore"
 version = "0.1.5"
 dependencies = [

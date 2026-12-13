@@ -792,7 +792,7 @@ fn sync_file(f: &fs::File) -> std::io::Result<()> {
 /// [`BlobStore::durability_barrier`] e [`full_sync`]). Un errore non si
 /// segnala: la rinomina è già avvenuta. Su Windows le cartelle non si
 /// possono aprire così: lì non serve.
-pub(crate) fn sync_dir(dir: &Path) {
+pub fn sync_dir(dir: &Path) {
     #[cfg(unix)]
     if let Ok(d) = fs::File::open(dir) {
         let _ = sync_file(&d);

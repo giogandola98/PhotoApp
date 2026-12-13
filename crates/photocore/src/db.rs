@@ -807,6 +807,16 @@ impl Db {
         Ok(())
     }
 
+    /// Nuovo identificativo della libreria: per una copia di sicurezza
+    /// aperta come libreria, che da quel momento è una libreria a sé e la
+    /// copia di sicurezza dell'originale non ci scrive più.
+    pub fn reset_library_id(&self) -> Result<String> {
+        self.conn
+            .execute("DELETE FROM meta WHERE key='library_id'", [])?;
+        self.ensure_library_id()?;
+        self.library_id()
+    }
+
     /// Identificativo della libreria (vedi [`Db::ensure_library_id`]).
     pub fn library_id(&self) -> Result<String> {
         self.meta_get("library_id")?
@@ -931,6 +941,15 @@ impl Db {
     #[doc(hidden)]
     pub fn execute_raw(&self, sql: &str) -> Result<usize> {
         Ok(self.conn.execute(sql, [])?)
+    }
+
+    /// Copia compatta e coerente del catalogo in `dest` (che non deve
+    /// esistere). Funziona anche da una connessione di sola lettura.
+    pub fn vacuum_into(&self, dest: &Path) -> Result<()> {
+        self.conn
+            .execute("VACUUM INTO ?1", [dest.to_string_lossy()])?;
+        crate::store::full_sync_path(dest)?;
+        Ok(())
     }
 
     /// Copia coerente del catalogo nella cartella dei backup (funziona anche
@@ -2739,6 +2758,15 @@ fn valid_only<T>(rows: Vec<T>, table: &str, hash: impl Fn(&T) -> &String) -> Vec
 }
 
 /// Cartella dei backup del catalogo, accanto a `library.db`.
+/// Controllo di integrità completo di un catalogo su disco (aperto in sola
+/// lettura, senza toccarlo). Errore se SQLite trova problemi.
+pub fn check_integrity(path: &Path) -> Result<()> {
+    let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let res: String = conn.query_row("PRAGMA integrity_check(1)", [], |r| r.get(0))?;
+    anyhow::ensure!(res == "ok", "{}: {res}", tr!(CatalogDamaged));
+    Ok(())
+}
+
 pub fn backup_dir(db_path: &Path) -> std::path::PathBuf {
     db_path.parent().unwrap_or(Path::new(".")).join("backups")
 }
