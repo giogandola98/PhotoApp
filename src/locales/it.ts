@@ -422,6 +422,12 @@ export const it: Dict = {
   "map.place": "Luogo",
   "map.title": "Posizione",
   "map.clickToPick": "Fai clic sulla mappa per scegliere il punto",
+  "map.searchPlaceholder": "Indirizzo o luogo",
+  "map.search": "Cerca",
+  "map.searching": "Ricerca in corso…",
+  "map.noResults": "Nessun risultato. Prova ad aggiungere la città o il paese.",
+  "map.searchFailed": "Ricerca non riuscita (serve la connessione a Internet): {error}",
+  "map.results": "Luoghi trovati",
 
   "bk.title": "Copia di sicurezza",
   "bk.intro": "PhotoApp copia originali e catalogo su queste destinazioni ogni volta che l’app è aperta e sono raggiungibili. Ogni file viene controllato prima e dopo la copia. Una cartella di copia si può aprire come libreria.",

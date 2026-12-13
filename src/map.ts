@@ -6,7 +6,8 @@ import type { FeatureCollection, Point } from "geojson";
 // MapLibre 6 carica il worker da un file separato: va indicato al bundler.
 import workerUrl from "maplibre-gl/dist/maplibre-gl-worker.mjs?url";
 import "maplibre-gl/dist/maplibre-gl.css";
-import { api, media, h, fmtCoords, type MapPoint } from "./api";
+import { api, media, h, fmtCoords, type GeoPlace, type MapPoint } from "./api";
+import { errorText } from "./errors";
 import { dialog } from "./dialog";
 import { t } from "./i18n";
 
@@ -214,12 +215,50 @@ export function pickLocation(lat: number | null, lon: number | null): Promise<[n
   const box = h("div", { class: "pick-map" });
   const save = h("button", { class: "btn primary", disabled: !picked }, t("common.save"));
   let map: maplibregl.Map | undefined;
+  // Ricerca di un indirizzo (OpenStreetMap), solo su Invio o "Cerca".
+  const query = h("input", { type: "search", class: "pick-query", placeholder: t("map.searchPlaceholder"), "aria-label": t("map.searchPlaceholder"), autocomplete: "off" });
+  const status = h("div", { class: "muted pick-status", role: "status", "aria-live": "polite" });
+  const results = h("ul", { class: "pick-results", "aria-label": t("map.results") });
+  const go = h("button", { class: "btn" }, t("map.search"));
+  let searchSeq = 0;
+  const choose = (p: GeoPlace) => {
+    place([p.lat, p.lon]);
+    map?.flyTo({ center: [p.lon, p.lat], zoom: Math.max(map.getZoom(), 15) });
+    results.replaceChildren();
+    status.textContent = p.name;
+    save.focus();
+  };
+  const search = async () => {
+    const q = query.value.trim();
+    if (!q) return;
+    const n = ++searchSeq;
+    go.disabled = true;
+    status.textContent = t("map.searching");
+    results.replaceChildren();
+    try {
+      const found = await api.geocode(q);
+      if (n !== searchSeq) return;
+      status.textContent = found.length ? "" : t("map.noResults");
+      results.replaceChildren(...found.map((p) => h("li", {}, h("button", { class: "link pick-result", onclick: () => choose(p) }, p.name))));
+      if (found.length === 1) choose(found[0]);
+      else results.querySelector<HTMLElement>("button")?.focus();
+    } catch (e) {
+      if (n === searchSeq) status.textContent = t("map.searchFailed", { error: errorText(e) });
+    } finally {
+      if (n === searchSeq) go.disabled = false;
+    }
+  };
+  go.addEventListener("click", () => void search());
+  query.addEventListener("keydown", (e) => {
+    // Invio cerca, non salva la finestra.
+    if (e.key === "Enter") { e.preventDefault(); e.stopPropagation(); void search(); }
+  });
   const result = dialog.custom<[number, number] | "remove" | null>((close) => {
     save.addEventListener("click", () => close(picked));
     return {
       title: t("map.title"),
       cls: "pick",
-      body: [box],
+      body: [h("div", { class: "row pick-search" }, query, go), status, results, box],
       buttons: [
         coords,
         lat != null ? { label: t("common.remove"), value: "remove", danger: true } : null,
@@ -228,7 +267,7 @@ export function pickLocation(lat: number | null, lon: number | null): Promise<[n
       ],
       cancel: null,
       enter: () => picked ?? undefined,
-      focus: save.disabled ? undefined : save,
+      focus: save.disabled ? query : save,
       onClose: () => map?.remove(),
     };
   });
