@@ -84,6 +84,8 @@ pub struct Progress {
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Report {
     pub uploaded: u64,
+    /// Originali trovati già identici sulla destinazione (non ricaricati).
+    pub adopted: u64,
     pub bytes: u64,
     /// Originali rovinati o illeggibili nella libreria: non copiati.
     pub damaged: Vec<String>,
@@ -458,7 +460,14 @@ fn run_inner(
             total,
             bytes: rep.bytes,
         });
-        match copy_original(lib, remote, b)? {
+        match copy_original(lib, remote, b, dest.cloud)? {
+            Copied::Adopted(n, hash) => {
+                let name = original_name(&b.hash);
+                let stamp = original_stamp(&b.codec, b.stored_size);
+                state.mark_done(&dest.id, &name, n, &hash, Some(&stamp))?;
+                rep.adopted += 1;
+                rep.remaining -= 1;
+            }
             Copied::Done(n, hash) => {
                 let name = original_name(&b.hash);
                 let stamp = original_stamp(&b.codec, b.stored_size);
@@ -549,13 +558,15 @@ fn run_inner(
 
 enum Copied {
     Done(u64, String),
+    /// Era già sulla destinazione, identico.
+    Adopted(u64, String),
     /// Non più nella libreria, o cambiato dopo la copia del catalogo: si
     /// riprende al prossimo giro.
     Skipped,
     Damaged(Damage),
 }
 
-fn copy_original(lib: &Library, remote: &dyn Remote, b: &Blob) -> Result<Copied> {
+fn copy_original(lib: &Library, remote: &dyn Remote, b: &Blob, cloud: bool) -> Result<Copied> {
     // Nessuna eliminazione definitiva cancella l'originale mentre lo si legge.
     let _gate = lib.store_read_guard();
     let path = lib.store.path_for(&b.hash);
@@ -585,7 +596,22 @@ fn copy_original(lib: &Library, remote: &dyn Remote, b: &Blob) -> Result<Copied>
             return Ok(Copied::Damaged(Damage::Unreadable));
         }
     }
-    let (n, h) = put_verified(remote, &original_name(&b.hash), &path)?;
+    let name = original_name(&b.hash);
+    // Già sulla destinazione (copia adottata dopo un subentro o dopo aver
+    // perso lo stato locale): si tiene se è identica, senza ricaricarla.
+    if remote.stat(&name)? == Some(b.stored_size) {
+        let f = std::fs::File::open(&path)?;
+        let (n, local) = crate::remote::pump(
+            &mut std::io::BufReader::with_capacity(1 << 20, f),
+            &mut std::io::sink(),
+        )?;
+        // In una cartella sincronizzata dal cloud rileggere riscaricherebbe
+        // il file: basta la dimensione (il contenuto è indirizzato per hash).
+        if n == b.stored_size && (cloud || remote.read_back(&name)? == (n, local.clone())) {
+            return Ok(Copied::Adopted(n, local));
+        }
+    }
+    let (n, h) = put_verified(remote, &name, &path)?;
     if n != b.stored_size {
         // Cambiato tra la verifica e la copia: si rifà al prossimo giro.
         return Ok(Copied::Skipped);
@@ -807,8 +833,26 @@ mod tests {
             )
             .unwrap(),
         );
-        // Dopo il subentro si ricontrolla tutto.
-        assert_eq!(rep.uploaded, 2);
+        // Dopo il subentro si ricontrolla tutto, senza ricaricare ciò che è già lì.
+        assert_eq!((rep.uploaded, rep.adopted), (0, 2));
+    }
+
+    #[test]
+    fn lost_state_adopts_identical_copies_and_replaces_bad_ones() {
+        let f = fixture(3);
+        let r = FakeRemote::default();
+        complete(go(&f, &r, Options::default()).unwrap());
+        // Stato locale perso; una copia sulla destinazione rovinata (stessa
+        // dimensione, contenuto diverso).
+        f.state.forget_all(&f.dest.id).unwrap();
+        let bad = r.names("originals/")[0].clone();
+        r.files.lock().unwrap().get_mut(&bad).unwrap()[0] ^= 0xff;
+        let rep = complete(go(&f, &r, Options::default()).unwrap());
+        assert_eq!((rep.uploaded, rep.adopted), (1, 2));
+        let mut fixed = Vec::new();
+        r.get(&bad, &mut fixed).unwrap();
+        let hash = bad.rsplit('/').next().unwrap();
+        assert_eq!(fixed, std::fs::read(f.lib.store.path_for(hash)).unwrap());
     }
 
     #[test]
