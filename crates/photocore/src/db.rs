@@ -317,7 +317,7 @@ pub struct FaceInfo {
 pub type FaceVec = (i64, Option<i64>, bool, Vec<f32>);
 
 pub struct Db {
-    conn: Connection,
+    pub(crate) conn: Connection,
     /// Modifiche fatte dall'utente a persone e volti da questa connessione
     /// (nomi, unioni, correzioni): l'analisi dei volti rifà il raggruppamento
     /// completo solo se nel frattempo ne è avvenuta qualcuna.
@@ -404,7 +404,7 @@ const CACHE_KIB_OTHER: i64 = 131_072;
 const CACHE_KIB_READER: i64 = 32_768;
 
 /// Versione del formato del catalogo che questa build sa gestire.
-pub const SCHEMA_VERSION: i64 = 4;
+pub const SCHEMA_VERSION: i64 = 5;
 
 /// Nomi di file tipici degli screenshot (macOS, iOS, Windows, Android, in
 /// varie lingue). Confronto senza maiuscole.
@@ -548,6 +548,137 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE source_map_new RENAME TO source_map;
     CREATE INDEX source_map_asset ON source_map(asset_id);
     "#,
+    // v5: struttura unica per tutte le funzioni della 0.1.6 (stelline e
+    // parole chiave, doppioni, album smart, annulla, ricordi e luoghi).
+    // Congelata: le correzioni vanno in una v6, mai qui.
+    r#"
+    -- Stelline (0 = nessuna, 1..5).
+    ALTER TABLE assets ADD COLUMN rating INTEGER NOT NULL DEFAULT 0;
+    -- Impronte percettive a 64 bit (pHash e dHash) per i doppioni.
+    ALTER TABLE assets ADD COLUMN phash INTEGER;
+    ALTER TABLE assets ADD COLUMN dhash INTEGER;
+    -- Versione dell'analisi comune (pHash, luogo, ...) già fatta sulla foto.
+    ALTER TABLE assets ADD COLUMN analysis_ver INTEGER NOT NULL DEFAULT 0;
+    -- Luogo dal gazetteer offline (id GeoNames) e paese (ISO 3166-1 alfa-2).
+    ALTER TABLE assets ADD COLUMN place_id INTEGER;
+    ALTER TABLE assets ADD COLUMN country TEXT;
+    -- Album smart: regole in JSON; NULL = album normale.
+    ALTER TABLE albums ADD COLUMN rules TEXT;
+
+    -- Parole chiave ad albero (come in Lightroom: "Luoghi|Italia|Roma").
+    CREATE TABLE keywords (
+        id         INTEGER PRIMARY KEY,
+        name       TEXT NOT NULL,
+        parent_id  INTEGER REFERENCES keywords(id) ON DELETE CASCADE,
+        created_at INTEGER NOT NULL
+    );
+    CREATE UNIQUE INDEX keywords_name ON keywords(COALESCE(parent_id, 0), name COLLATE NOCASE);
+    CREATE INDEX keywords_parent ON keywords(parent_id) WHERE parent_id IS NOT NULL;
+    CREATE TABLE asset_keywords (
+        asset_id   INTEGER NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+        keyword_id INTEGER NOT NULL REFERENCES keywords(id) ON DELETE CASCADE,
+        PRIMARY KEY (asset_id, keyword_id)
+    ) WITHOUT ROWID;
+    CREATE INDEX asset_keywords_kw ON asset_keywords(keyword_id, asset_id);
+
+    -- Coppie che l'utente ha detto non essere doppioni (a < b).
+    CREATE TABLE dup_ignored (
+        a INTEGER NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+        b INTEGER NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+        PRIMARY KEY (a, b),
+        CHECK (a < b)
+    ) WITHOUT ROWID;
+    CREATE INDEX dup_ignored_b ON dup_ignored(b);
+
+    -- Operazioni annullabili sul catalogo (modifiche di più foto insieme):
+    -- payload JSON compresso con zstd; `undone` = 1 se annullata (si può
+    -- ripetere). Se ne tengono poche, le più recenti.
+    CREATE TABLE undo_log (
+        id         INTEGER PRIMARY KEY AUTOINCREMENT,
+        created_at INTEGER NOT NULL,
+        label      TEXT NOT NULL,
+        payload    BLOB NOT NULL,
+        undone     INTEGER NOT NULL DEFAULT 0
+    );
+
+    -- Ricordi e viaggi. `key` (tipo, giorno di inizio, luogo) resta uguale
+    -- quando si ricalcolano, così le scelte dell'utente (titolo, copertina,
+    -- nascosto) sopravvivono.
+    CREATE TABLE memories (
+        id         INTEGER PRIMARY KEY,
+        kind       TEXT NOT NULL,
+        key        TEXT NOT NULL UNIQUE,
+        title      TEXT,
+        user_title INTEGER NOT NULL DEFAULT 0,
+        start_at   INTEGER NOT NULL,
+        end_at     INTEGER NOT NULL,
+        place_id   INTEGER,
+        country    TEXT,
+        cover_id   INTEGER REFERENCES assets(id) ON DELETE SET NULL,
+        user_cover INTEGER NOT NULL DEFAULT 0,
+        hidden     INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL
+    );
+    CREATE INDEX memories_start ON memories(start_at DESC);
+    CREATE TABLE memory_assets (
+        memory_id INTEGER NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
+        asset_id  INTEGER NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+        PRIMARY KEY (memory_id, asset_id)
+    ) WITHOUT ROWID;
+    CREATE INDEX memory_assets_asset ON memory_assets(asset_id);
+
+    CREATE INDEX assets_rating ON assets(rating, taken_at DESC) WHERE rating > 0;
+    CREATE INDEX assets_place ON assets(place_id) WHERE place_id IS NOT NULL;
+
+    -- Ricerca a testo libero con le parole chiave (tutti i livelli del
+    -- percorso, separati da spazi).
+    DROP TRIGGER IF EXISTS assets_fts_ins;
+    DROP TRIGGER IF EXISTS assets_fts_del;
+    DROP TRIGGER IF EXISTS assets_fts_upd;
+    DROP TABLE IF EXISTS assets_fts;
+    CREATE VIRTUAL TABLE assets_fts USING fts5(
+        filename, title, caption, camera, keywords,
+        tokenize = 'unicode61 remove_diacritics 2'
+    );
+    INSERT INTO assets_fts(rowid, filename, title, caption, camera, keywords)
+        SELECT id, filename, COALESCE(title,''), COALESCE(caption,''),
+               trim(COALESCE(make,'') || ' ' || COALESCE(model,'') || ' ' || COALESCE(lens,'')), ''
+        FROM assets;
+    CREATE TRIGGER assets_fts_ins AFTER INSERT ON assets BEGIN
+        INSERT INTO assets_fts(rowid, filename, title, caption, camera, keywords) VALUES (new.id, new.filename,
+            COALESCE(new.title,''), COALESCE(new.caption,''),
+            trim(COALESCE(new.make,'') || ' ' || COALESCE(new.model,'') || ' ' || COALESCE(new.lens,'')), '');
+    END;
+    CREATE TRIGGER assets_fts_del AFTER DELETE ON assets BEGIN
+        DELETE FROM assets_fts WHERE rowid = old.id;
+    END;
+    CREATE TRIGGER assets_fts_upd AFTER UPDATE OF filename, title, caption, make, model, lens ON assets BEGIN
+        UPDATE assets_fts SET filename = new.filename, title = COALESCE(new.title,''),
+            caption = COALESCE(new.caption,''),
+            camera = trim(COALESCE(new.make,'') || ' ' || COALESCE(new.model,'') || ' ' || COALESCE(new.lens,''))
+        WHERE rowid = new.id;
+    END;
+    -- Testo delle parole chiave di una foto, ricalcolato quando cambiano i
+    -- collegamenti o il nome di una parola chiave.
+    CREATE TRIGGER asset_keywords_fts_ins AFTER INSERT ON asset_keywords BEGIN
+        UPDATE assets_fts SET keywords = COALESCE((SELECT group_concat(k.name, ' ')
+            FROM asset_keywords ak JOIN keywords k ON k.id = ak.keyword_id
+            WHERE ak.asset_id = new.asset_id), '')
+        WHERE rowid = new.asset_id;
+    END;
+    CREATE TRIGGER asset_keywords_fts_del AFTER DELETE ON asset_keywords BEGIN
+        UPDATE assets_fts SET keywords = COALESCE((SELECT group_concat(k.name, ' ')
+            FROM asset_keywords ak JOIN keywords k ON k.id = ak.keyword_id
+            WHERE ak.asset_id = old.asset_id), '')
+        WHERE rowid = old.asset_id;
+    END;
+    CREATE TRIGGER keywords_fts_upd AFTER UPDATE OF name ON keywords BEGIN
+        UPDATE assets_fts SET keywords = COALESCE((SELECT group_concat(k.name, ' ')
+            FROM asset_keywords ak JOIN keywords k ON k.id = ak.keyword_id
+            WHERE ak.asset_id = assets_fts.rowid), '')
+        WHERE rowid IN (SELECT asset_id FROM asset_keywords WHERE keyword_id = new.id);
+    END;
+    "#,
 ];
 
 /// Indice della migrazione (in [`MIGRATIONS`]) dopo la quale i vettori dei
@@ -654,9 +785,32 @@ impl Db {
                     }
                 }
             }
+            db.ensure_library_id()?;
             return Ok(db);
         }
-        Ok(Self::wrap(conn))
+        let db = Self::wrap(conn);
+        db.ensure_library_id()?;
+        Ok(db)
+    }
+
+    /// Identificativo stabile della libreria (UUID v4 casuale), creato alla
+    /// prima apertura: la copia di sicurezza lo usa per non scrivere mai
+    /// nella destinazione di un'altra libreria.
+    fn ensure_library_id(&self) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO meta(key, value) SELECT 'library_id',
+                lower(substr(h,1,8) || '-' || substr(h,9,4) || '-4' || substr(h,14,3) || '-'
+                      || substr('89ab', 1 + (abs(random()) % 4), 1) || substr(h,18,3) || '-' || substr(h,21,12))
+             FROM (SELECT hex(randomblob(16)) AS h)",
+            [],
+        )?;
+        Ok(())
+    }
+
+    /// Identificativo della libreria (vedi [`Db::ensure_library_id`]).
+    pub fn library_id(&self) -> Result<String> {
+        self.meta_get("library_id")?
+            .ok_or_else(|| anyhow::anyhow!("library_id mancante"))
     }
 
     fn wrap(conn: Connection) -> Self {
@@ -3035,6 +3189,74 @@ mod tests {
     }
 
     #[test]
+    fn migration_v5_keeps_data_and_indexes_keywords() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("library.db");
+        v3_catalog(&path, 20);
+        {
+            // Catalogo v4 come lo lascia la v0.1.5.
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(MIGRATIONS[2]).unwrap();
+            c.execute_batch(
+                "UPDATE meta SET value='4' WHERE key='schema_version';
+                 UPDATE assets SET title='Tramonto' WHERE id=3;",
+            )
+            .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        assert_eq!(db.schema_version().unwrap(), Some(5));
+        // Dati e ricerca di prima restano.
+        assert_eq!(db.grid(Filter::All).unwrap().len(), 20);
+        let ids = |q: &str| -> Vec<i64> { db.search(q).unwrap().iter().map(|g| g.0).collect() };
+        assert_eq!(ids("tramonto"), vec![3]);
+        let rating: i64 = db
+            .conn
+            .query_row("SELECT rating FROM assets WHERE id=3", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rating, 0);
+        // Le parole chiave entrano nella ricerca e la seguono nei cambi.
+        db.conn
+            .execute_batch(
+                "INSERT INTO keywords(id, name, parent_id, created_at) VALUES (1, 'Montagna', NULL, 0);
+                 INSERT INTO keywords(id, name, parent_id, created_at) VALUES (2, 'Dolomiti', 1, 0);
+                 INSERT INTO asset_keywords VALUES (5, 2);
+                 INSERT INTO asset_keywords VALUES (6, 1);",
+            )
+            .unwrap();
+        assert_eq!(ids("dolomiti"), vec![5]);
+        db.conn
+            .execute("UPDATE keywords SET name='Alpi' WHERE id=2", [])
+            .unwrap();
+        assert!(ids("dolomiti").is_empty());
+        assert_eq!(ids("alpi"), vec![5]);
+        db.conn
+            .execute("DELETE FROM asset_keywords WHERE asset_id=6", [])
+            .unwrap();
+        assert!(ids("montagna").is_empty());
+        // Eliminare la parola chiave padre toglie anche le figlie e i
+        // collegamenti, e la ricerca non le trova più.
+        db.conn.execute("DELETE FROM keywords WHERE id=1", []).unwrap();
+        assert!(ids("alpi").is_empty());
+        let links: i64 = db
+            .conn
+            .query_row("SELECT COUNT(*) FROM asset_keywords", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(links, 0);
+        // Coppie di doppioni ignorate: sempre con a < b.
+        assert!(db.conn.execute("INSERT INTO dup_ignored VALUES (4, 2)", []).is_err());
+        // Identificativo della libreria: creato una volta e poi stabile.
+        let id = db.library_id().unwrap();
+        assert_eq!(id.len(), 36);
+        assert_eq!(&id[14..15], "4");
+        drop(db);
+        assert_eq!(Db::open(&path).unwrap().library_id().unwrap(), id);
+        let other = tempfile::tempdir().unwrap();
+        let fresh = Db::open(&other.path().join("library.db")).unwrap();
+        assert_ne!(fresh.library_id().unwrap(), id);
+        assert_eq!(fresh.schema_version().unwrap(), Some(SCHEMA_VERSION));
+    }
+
+    #[test]
     fn migration_from_v3_keeps_data_and_halves_face_vectors() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("library.db");
@@ -3061,7 +3283,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(v, "4");
+        assert_eq!(v, SCHEMA_VERSION.to_string());
         // Backup della v3 prima della migrazione.
         let backups: Vec<String> = std::fs::read_dir(backup_dir(&path))
             .unwrap()
@@ -3069,7 +3291,9 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
         assert!(
-            backups.iter().any(|b| b.ends_with("-prima-della-v4.db")),
+            backups
+                .iter()
+                .any(|b| b.ends_with(&format!("-prima-della-v{SCHEMA_VERSION}.db"))),
             "{backups:?}"
         );
         // Vettori dei volti: metà dei byte, stessi valori (entro l'errore di f16).
