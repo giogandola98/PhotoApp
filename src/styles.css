@@ -56,6 +56,10 @@ input { font: inherit; }
 .icon-btn { border: 0; background: transparent; padding: 5px 9px; border-radius: 6px; cursor: pointer; font-size: 15px; }
 .icon-btn:hover { background: var(--hover); }
 .icon-btn.on { color: #ff375f; }
+/* Lavoro in corso sul pulsante (es. Condividi mentre si sviluppa un RAW). */
+.icon-btn[aria-busy="true"] { cursor: progress; animation: busy-pulse 1s ease-in-out infinite alternate; }
+@keyframes busy-pulse { to { opacity: 0.35; } }
+@media (prefers-reduced-motion: reduce) { .icon-btn[aria-busy="true"] { animation: none; opacity: 0.5; } }
 .link { border: 0; background: none; color: var(--accent-text); padding: 0; cursor: pointer; font-size: 12px; }
 
 /* ---------- Layout ---------- */
@@ -226,6 +230,7 @@ input { font: inherit; }
 .bk-list { gap: 8px; max-height: 360px; margin-bottom: 10px; }
 .bk-dest { display: grid; gap: 3px; padding: 8px 10px; border-radius: 6px; background: var(--bg); font-size: 12.5px; }
 .bk-name { font-weight: 600; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bk-path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11.5px; }
 .bk-actions { gap: 6px; flex-wrap: wrap; margin-top: 4px; }
 
 /* Scelta della posizione sulla mappa */

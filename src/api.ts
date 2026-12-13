@@ -254,6 +254,11 @@ export const api = {
   quitApp: () => invoke<void>("quit_app"),
   externalEditors: () => invoke<Editor[]>("external_editors"),
   openInEditor: (id: number, editor: string) => invoke<void>("open_in_editor", { id, editor }),
+  /**
+   * Condivide un elemento (RAW e foto modificate come JPEG con le modifiche).
+   * `rect`: il pulsante, in pixel CSS, per ancorare la finestra di condivisione.
+   */
+  shareAsset: (id: number, rect: { x: number; y: number; w: number; h: number }) => invoke<void>("share_asset", { id, ...rect }),
   backupDestinations: () => invoke<BackupDest[]>("backup_destinations"),
   backupAddFolder: (path: string) => invoke<BackupDest[]>("backup_add_folder", { path }),
   backupRemove: (id: string) => invoke<BackupDest[]>("backup_remove", { id }),

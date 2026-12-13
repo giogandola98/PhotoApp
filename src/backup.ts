@@ -12,12 +12,23 @@ let whenFmt: Intl.DateTimeFormat | undefined;
 const fmtWhen = (ts: number) =>
   (whenFmt ??= new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" })).format(new Date(ts * 1000));
 
-/** Errori del motore con un codice proprio (vedi photobackup::BackupError). */
+/** Errori del motore con un codice proprio (vedi photobackup::BackupError
+ * e RunEnd): testo tradotto. Gli altri sono messaggi di sistema. */
+const ERROR_KEYS = {
+  not_empty: "bk.errNotEmpty",
+  other_library: "bk.errOtherLibrary",
+  too_new: "bk.errTooNew",
+  bad_marker: "bk.errBadMarker",
+  missing: "bk.errMissing",
+  detached: "bk.errDetached",
+  unreachable: "bk.unreachable",
+  library_changed: "bk.errLibraryChanged",
+  damaged: "bk.errDamaged",
+  incomplete: "bk.errIncomplete",
+} as const;
+
 function errorLine(e: string): string {
-  if (e === "not_empty") return t("bk.errNotEmpty");
-  if (e === "other_library") return t("bk.errOtherLibrary");
-  if (e === "too_new") return t("bk.errTooNew");
-  return t("bk.lastError", { error: e });
+  return Object.hasOwn(ERROR_KEYS, e) ? t(ERROR_KEYS[e as keyof typeof ERROR_KEYS]) : t("bk.lastError", { error: e });
 }
 
 /** Testo dell'avanzamento di un giro (barra laterale). */
@@ -39,17 +50,21 @@ export function staleLine(list: readonly BackupDest[]): string {
   return "";
 }
 
-function destRow(d: BackupDest, refresh: (p: Promise<BackupDest[]>) => void): HTMLElement {
+function destRow(d: BackupDest, refresh: (p: Promise<BackupDest[]>, reload?: boolean) => void): HTMLElement {
   const lines: (string | HTMLElement)[] = [];
   if (!d.enabled) lines.push(t("bk.paused"));
-  else if (d.reachable === false) lines.push(t("bk.unreachable"));
+  else if (d.reachable === false && d.last_error !== "unreachable") lines.push(t("bk.unreachable"));
   lines.push(d.last_ok ? t("bk.lastOk", { when: fmtWhen(d.last_ok) }) : t("bk.never"));
   if (d.remaining) lines.push(t("bk.remaining", { count: d.remaining }));
   if (d.last_error && d.last_error !== "take_over") lines.push(h("span", { class: "danger-text" }, errorLine(d.last_error)));
   if (d.age !== "ok" && d.enabled) lines.push(h("span", { class: "danger-text" }, t(d.age === "alarm" ? "bk.alarm" : "bk.warn")));
 
   const cloud = h("input", { type: "checkbox", checked: d.cloud });
-  cloud.addEventListener("change", () => refresh(api.backupSetCloud(d.id, cloud.checked)));
+  // Se il cambio non riesce, l'elenco riletto rimette la casella com'era.
+  cloud.addEventListener("change", () => refresh(api.backupSetCloud(d.id, cloud.checked), true));
+  /** Pulsante con il nome della destinazione per i lettori di schermo (le righe si ripetono). */
+  const btn = (key: string, label: string, onclick: () => unknown, extra: Record<string, unknown> = {}) =>
+    h("button", { class: "btn", "data-action": key, "aria-label": `${label} – ${d.name}`, onclick, ...extra }, label);
 
   const actions: HTMLElement[] = [];
   if (d.take_over !== null) {
@@ -59,6 +74,13 @@ function destRow(d: BackupDest, refresh: (p: Promise<BackupDest[]>) => void): HT
       }
     } }, t("bk.takeOver")));
   }
+  if (d.last_error === "missing") {
+    actions.push(h("button", { class: "btn", onclick: async () => {
+      if (await dialog.confirm(t("bk.startOverQ"), t("bk.startOverMsg", { name: d.name }), t("bk.startOver"), true)) {
+        refresh(api.backupRunNow(d.id, true, false).then(() => api.backupDestinations()));
+      }
+    } }, t("bk.startOver")));
+  }
   if (d.pending_deletes > 0) {
     actions.push(h("button", { class: "btn", onclick: async () => {
       if (await dialog.confirm(t("bk.deletesQ", { count: d.pending_deletes }), t("bk.deletesMsg"), t("bk.deletesOk"), true)) {
@@ -67,14 +89,17 @@ function destRow(d: BackupDest, refresh: (p: Promise<BackupDest[]>) => void): HT
     } }, t("bk.deletesOk")));
   }
   actions.push(
-    h("button", { class: "btn", disabled: d.running || !d.enabled, onclick: () => refresh(api.backupRunNow(d.id).then(() => api.backupDestinations())) }, t("bk.now")),
-    h("button", { class: "btn", onclick: () => refresh(api.backupSetEnabled(d.id, !d.enabled)) }, d.enabled ? t("bk.pause") : t("bk.resume")),
-    h("button", { class: "btn", onclick: async () => {
+    d.running
+      ? btn("stop", t("common.stop"), () => refresh(api.backupCancel().then(() => api.backupDestinations())))
+      : btn("now", t("bk.now"), () => refresh(api.backupRunNow(d.id).then(() => api.backupDestinations())), { disabled: !d.enabled }),
+    btn("pause", d.enabled ? t("bk.pause") : t("bk.resume"), () => refresh(api.backupSetEnabled(d.id, !d.enabled))),
+    btn("remove", t("common.remove"), async () => {
       if (await dialog.confirm(t("bk.removeQ"), t("bk.removeMsg", { name: d.name }), t("common.remove"), true)) refresh(api.backupRemove(d.id));
-    } }, t("common.remove")),
+    }),
   );
-  return h("li", { class: "bk-dest" },
-    h("div", { class: "bk-name", title: d.config.path ?? "" }, d.name),
+  return h("li", { class: "bk-dest", "data-dest": d.id },
+    h("div", { class: "bk-name" }, d.name),
+    d.config.path ? h("div", { class: "muted bk-path" }, d.config.path) : "",
     ...lines.map((l) => h("div", { class: "muted" }, l)),
     h("label", { class: "check" }, cloud, t("bk.cloud")),
     h("div", { class: "row bk-actions" }, ...actions),
@@ -83,22 +108,39 @@ function destRow(d: BackupDest, refresh: (p: Promise<BackupDest[]>) => void): HT
 
 /** Opzioni → Copia di sicurezza… */
 export async function backupDialog(): Promise<void> {
-  const list = h("ul", { class: "backup-list bk-list" });
+  const list = h("ul", { class: "backup-list bk-list", "aria-label": t("bk.title") });
   const render = (dests: BackupDest[]) => {
+    // Il fuoco resta sullo stesso pulsante della stessa destinazione anche
+    // quando l'elenco si ridisegna (lo stato cambia spesso durante un giro).
+    const active = document.activeElement as HTMLElement | null;
+    const dest = active?.closest<HTMLElement>("[data-dest]")?.dataset.dest;
+    const action = active?.dataset.action;
     list.replaceChildren(...(dests.length
       ? dests.map((d) => destRow(d, refresh))
       : [h("li", { class: "muted" }, t("bk.none"))]));
+    if (dest && action) {
+      list.querySelector<HTMLElement>(`[data-dest="${CSS.escape(dest)}"] [data-action="${CSS.escape(action)}"]`)?.focus();
+    }
   };
-  const refresh = (p: Promise<BackupDest[]>) => {
-    p.then(render).catch((e) => dialog.alert(t("common.opFailed"), errorText(e)));
+  // Solo la risposta più recente conta: richieste concluse fuori ordine non
+  // rimettono un elenco vecchio. `reload`: dopo un errore si rilegge lo stato.
+  let seq = 0;
+  const refresh = (p: Promise<BackupDest[]>, reload = false) => {
+    const n = ++seq;
+    p.then((d) => { if (n === seq) render(d); }).catch((e) => {
+      void dialog.alert(t("common.opFailed"), errorText(e));
+      if (reload) refresh(api.backupDestinations());
+    });
   };
   refresh(api.backupDestinations());
   // Lo stato cambia da solo (giro iniziato o finito, disco collegato).
   const un = api.onBackupStatus(() => refresh(api.backupDestinations()));
   const add = async () => {
-    const sel = await open({ directory: true, title: t("bk.pickFolder") });
+    let sel: string | string[] | null;
+    try { sel = await open({ directory: true, title: t("bk.pickFolder") }); } catch (e) { return dialog.alert(t("bk.addFailed"), errorText(e)); }
     if (typeof sel !== "string") return;
-    try { render(await api.backupAddFolder(sel)); } catch (e) { void dialog.alert(t("bk.addFailed"), errorText(e)); }
+    const n = ++seq;
+    try { const d = await api.backupAddFolder(sel); if (n === seq) render(d); } catch (e) { void dialog.alert(t("bk.addFailed"), errorText(e)); }
   };
   await dialog.custom<null>({
     title: t("bk.title"),
@@ -107,6 +149,6 @@ export async function backupDialog(): Promise<void> {
     body: [list, h("button", { class: "btn", onclick: () => void add() }, t("bk.addFolder"))],
     buttons: [{ label: t("common.close"), value: null, primary: true }],
     cancel: null,
-    onClose: () => { void un.then((f) => f()); },
+    onClose: () => { un.then((f) => f()).catch(() => {}); },
   });
 }

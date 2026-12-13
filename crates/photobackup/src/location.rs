@@ -1,0 +1,94 @@
+//! Dove va la copia di una libreria dentro una cartella scelta dall'utente:
+//! controlli comuni all'app e al comando `photobackup`.
+
+use anyhow::{Context, Result};
+use photocore::tr;
+use std::path::{Path, PathBuf};
+
+/// Toglie il prefisso `\\?\` che `canonicalize` aggiunge su Windows: il
+/// percorso si salva e si mostra come lo conosce l'utente.
+pub fn plain_path(p: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let s = p.to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    p
+}
+
+/// Cartella della copia per la libreria `lib_root` dentro `parent`:
+/// `<Nome della libreria>.photoapp`, oppure la copia di questa libreria già
+/// presente lì, oppure un nome libero. Mai dentro la libreria, né una
+/// cartella che contiene la libreria stessa.
+pub fn mirror_dir(parent: &Path, lib_root: &Path, library_id: &str) -> Result<PathBuf> {
+    let parent = std::fs::canonicalize(parent)?;
+    anyhow::ensure!(parent.is_dir(), tr!(BackupNotAFolder));
+    let root = std::fs::canonicalize(lib_root)?;
+    // Dentro la libreria la copia finirebbe nella copia.
+    anyhow::ensure!(!parent.starts_with(&root), tr!(BackupInsideLibrary));
+    let stem = root
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "PhotoApp".into());
+    for i in 1..=20 {
+        let name = if i == 1 {
+            format!("{stem}.photoapp")
+        } else {
+            format!("{stem} ({i}).photoapp")
+        };
+        let dir = parent.join(name);
+        // Mai la libreria stessa (cartella scelta = quella che la contiene).
+        if dir == root || root.starts_with(&dir) {
+            continue;
+        }
+        if !dir.exists() {
+            return Ok(plain_path(dir));
+        }
+        if marker_library_id(&dir).as_deref() == Some(library_id) {
+            return Ok(plain_path(dir));
+        }
+    }
+    anyhow::bail!(tr!(BackupNoName))
+}
+
+/// Identificativo della libreria nel marcatore di una copia, se c'è.
+fn marker_library_id(dir: &Path) -> Option<String> {
+    let p = dir.join(crate::engine::MARKER);
+    // Da una cartella non fidata si legge poco.
+    if std::fs::metadata(&p).ok()?.len() > 64 * 1024 {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(p).ok()?).ok()?;
+    v.get("library_id")?.as_str().map(str::to_string)
+}
+
+/// Configurazione di una destinazione `folder` (vedi `Destination::folder`).
+pub fn folder_config(dir: &Path) -> Result<serde_json::Value> {
+    let s = dir
+        .to_str()
+        .with_context(|| format!("percorso non valido: {}", dir.display()))?;
+    Ok(serde_json::json!({ "path": s }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_copy_never_goes_inside_or_onto_the_library() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("Foto.photoapp");
+        std::fs::create_dir_all(lib.join("originals")).unwrap();
+        // Dentro la libreria: no.
+        assert!(mirror_dir(&lib.join("originals"), &lib, "x").is_err());
+        // Nella cartella che contiene la libreria: un altro nome, mai la
+        // libreria stessa.
+        let d = mirror_dir(dir.path(), &lib, "x").unwrap();
+        assert_eq!(d.file_name().unwrap(), "Foto (2).photoapp");
+    }
+}

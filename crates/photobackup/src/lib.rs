@@ -3,9 +3,10 @@
 
 pub mod cloud;
 pub mod engine;
+pub mod location;
 pub mod remote;
 pub mod state;
 
-pub use engine::{run, BackupError, Options, Outcome, Progress, Report};
+pub use engine::{error_code, run, BackupError, Options, Outcome, Progress, Report};
 pub use remote::{FsRemote, Remote};
-pub use state::{Destination, State};
+pub use state::{Destination, RunEnd, State};

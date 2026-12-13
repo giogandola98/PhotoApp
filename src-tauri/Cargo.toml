@@ -32,3 +32,9 @@ reqwest = { version = "0.13", default-features = false, features = ["stream", "r
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 futures-util = "0.3"
 sys-locale = "0.3"
+
+# Condivisione nativa (NSSharingServicePicker): le stesse versioni già usate da Tauri.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSGeometry", "NSString", "NSURL"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSResponder", "NSSharingService", "NSView", "NSWindow"] }

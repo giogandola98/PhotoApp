@@ -20,15 +20,12 @@ fn main() -> anyhow::Result<()> {
         confirm_deletes: args.iter().any(|a| a == "--confirm-deletes"),
     };
     let lib = Library::open(PathBuf::from(&args[1]))?;
-    let parent = std::fs::canonicalize(&args[2])?;
-    let stem = lib
-        .root
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "PhotoApp".into());
-    let dir = parent.join(format!("{stem}.photoapp"));
+    // Stessi controlli dell'app: mai dentro la libreria, mai sopra di essa.
+    let library_id = lib.reader().library_id()?;
+    let dir = photobackup::location::mirror_dir(&PathBuf::from(&args[2]), &lib.root, &library_id)?;
+    let parent = dir.parent().map(PathBuf::from).unwrap_or_default();
     let state = State::open(&lib.root)?;
-    let cfg = serde_json::json!({ "path": dir });
+    let cfg = photobackup::location::folder_config(&dir)?;
     let dest = match state.destinations()?.into_iter().find(|d| d.config == cfg) {
         Some(d) => d,
         None => state.add_destination(
@@ -49,11 +46,12 @@ fn main() -> anyhow::Result<()> {
     eprintln!();
     match out {
         Outcome::Complete(r) => println!(
-            "copiati {}  byte {}  rovinati {}  da copiare {}  eliminati {}  eliminazioni sospese {}",
+            "copiati {}  byte {}  rovinati {}  da copiare {}  non copiati {}  eliminati {}  eliminazioni sospese {}",
             r.uploaded,
             r.bytes,
             r.damaged.len(),
             r.remaining,
+            r.failed,
             r.deleted,
             r.held_deletes
         ),

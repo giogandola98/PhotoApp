@@ -6,6 +6,7 @@ mod faces;
 mod jobs;
 mod media;
 mod menu;
+mod share;
 
 use photocore::applephotos::{self, AppleImportReport};
 use photocore::db::{Album, AssetDetail, Db, Filter, MapPoint, Stats};
@@ -1688,7 +1689,8 @@ pub fn run() {
             backup::backup_set_enabled,
             backup::backup_set_cloud,
             backup::backup_run_now,
-            backup::backup_cancel
+            backup::backup_cancel,
+            share::share_asset
         ])
         .build(tauri::generate_context!())
         .expect("errore all'avvio di PhotoApp")

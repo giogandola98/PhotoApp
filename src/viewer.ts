@@ -33,6 +33,9 @@ export class Viewer {
   private side: HTMLDivElement;
   private favBtn: HTMLButtonElement;
   private trashBtn: HTMLButtonElement;
+  private shareBtn: HTMLButtonElement;
+  /** Condivisione in preparazione (un RAW da sviluppare può richiedere secondi). */
+  private sharing = false;
   /** Aperto dal cestino: niente "Elimina" (si ripristina o si elimina dalla griglia). */
   private inTrash = false;
   private trashing = false;
@@ -68,10 +71,12 @@ export class Viewer {
     this.title = h("div", { class: "v-title", id: "v-title" });
     this.favBtn = h("button", { class: "icon-btn", title: t("v.favorite"), "aria-pressed": "false", onclick: () => this.toggleFav() }, icon("heart"));
     this.trashBtn = h("button", { class: "icon-btn", title: t("common.delete"), onclick: () => this.trash() }, icon("trash"));
+    this.shareBtn = h("button", { class: "icon-btn", title: t("v.share"), "aria-label": t("v.share"), onclick: () => this.share() }, icon("share"));
     const top = h("div", { class: "v-top", "data-tauri-drag-region": "" },
       h("button", { class: "icon-btn back", title: t("v.back"), onclick: () => this.close() }, icon("back"), t("nav.library")),
       this.title,
       h("div", { class: "v-actions" },
+        this.shareBtn,
         this.favBtn,
         h("button", { class: "icon-btn", title: t("v.info"), onclick: () => this.setMode(this.mode === "info" ? "none" : "info") }, icon("info")),
         h("button", { class: "btn", title: t("v.editTip"), onclick: () => this.setMode(this.mode === "edit" ? "none" : "edit") }, t("v.edit")),
@@ -818,6 +823,28 @@ export class Viewer {
       a.favorite = !a.favorite;
       paint();
       dialog.alert(t("v.favFailed"), errorText(e));
+    }
+  }
+
+  /**
+   * Condivide la foto mostrata: RAW e foto modificate escono come JPEG con
+   * lo sviluppo e le modifiche, le altre come originale. Su macOS si apre la
+   * finestra di condivisione del sistema sotto il pulsante; altrove il file
+   * si mostra nel gestore dei file.
+   */
+  private async share() {
+    const a = this.cur;
+    if (!a || this.sharing) return;
+    this.sharing = true;
+    this.shareBtn.setAttribute("aria-busy", "true");
+    try {
+      const r = this.shareBtn.getBoundingClientRect();
+      await api.shareAsset(a.id, { x: r.left, y: r.top, w: r.width, h: r.height });
+    } catch (e) {
+      dialog.alert(t("common.opFailed"), errorText(e));
+    } finally {
+      this.sharing = false;
+      this.shareBtn.removeAttribute("aria-busy");
     }
   }
 
