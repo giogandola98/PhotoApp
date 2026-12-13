@@ -550,7 +550,8 @@ const MIGRATIONS: &[&str] = &[
     "#,
     // v5: struttura unica per tutte le funzioni della 0.1.6 (stelline e
     // parole chiave, doppioni, album smart, annulla, ricordi e luoghi).
-    // Congelata: le correzioni vanno in una v6, mai qui.
+    // Congelata dalla pubblicazione della 0.1.6: da lì le correzioni vanno
+    // in una v6, mai qui.
     r#"
     -- Stelline (0 = nessuna, 1..5).
     ALTER TABLE assets ADD COLUMN rating INTEGER NOT NULL DEFAULT 0 CHECK (rating BETWEEN 0 AND 5);
