@@ -1,4 +1,25 @@
-# PhotoApp v0.1.6 — piano di implementazione
+# PhotoApp v0.1.6–0.1.12 — piano di implementazione
+
+## Sottorelease (deciso dall'utente il 2026-12-13)
+
+Il piano non esce più tutto insieme: ogni gruppo di fasi è una release a sé,
+per pubblicare prima. Ogni sottorelease passa dalla full review obbligatoria
+(vedi `CLAUDE.md`) prima del tag.
+
+| Release | Contenuto | Fasi (sezione 12) |
+|---|---|---|
+| 0.1.6 | Catalogo v5, menu Opzioni nativo su tutte le piattaforme, `JobRegistry`; copia di sicurezza su cartella (disco esterno, NAS, cartella cloud) | 1, 2 |
+| 0.1.7 | Copia di sicurezza remota: S3, SFTP, FTP/FTPS, portachiavi, cifratura, ripristino guidato | 3 |
+| 0.1.8 | Modifica di più foto insieme con annulla; stelline e parole chiave (XMP) | 4, 5 |
+| 0.1.9 | Album smart; pipeline di analisi comune, doppioni e foto simili | 6, 7 |
+| 0.1.10 | Ricerca per contenuto (CLIP locale) | 8 |
+| 0.1.11 | Import diretto da iPhone e fotocamere | 9 |
+| 0.1.12 | Ricordi e viaggi; accessibilità (sezione 11) | 10 |
+
+La migrazione v5 esce con la 0.1.6 e contiene già le colonne e le tabelle di
+tutte le release successive: resta congelata, le correzioni vanno in una v6.
+L'import da dispositivo su Windows (WPD), prima previsto per la 0.1.7, va
+dopo la 0.1.11.
 
 Piano scritto con Fable il 2026-12-11 sul codice v0.1.4 + lavoro v0.1.5. Dimensioni di
 crate e modelli sono stime: vanno confermate negli spike indicati.
@@ -7,7 +28,7 @@ crate e modelli sono stime: vanno confermate negli spike indicati.
 
 | Domanda | Decisione |
 |---|---|
-| Forma del rilascio | Tutto nella 0.1.6, come chiesto dall'utente; release solo dopo la full review obbligatoria (vedi `CLAUDE.md`) |
+| Forma del rilascio | Sottorelease 0.1.6–0.1.12 (vedi sopra); ognuna solo dopo la full review obbligatoria (vedi `CLAUDE.md`) |
 | Backup solo con l'app aperta | Sì, con avvisi quando la copia è vecchia |
 | Rilettura di verifica per SFTP/FTPS | Attiva di default, con l'opzione "fidati del trasferimento (più veloce)"; FTP in chiaro sempre riletto |
 | Import da dispositivo su Windows (WPD) | Rinviato alla 0.1.7. Nella 0.1.6: volumi con DCIM ovunque, iPhone diretto su macOS, gvfs su Linux |
