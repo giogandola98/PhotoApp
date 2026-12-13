@@ -197,6 +197,11 @@ table! {
     MenuMinimize => ["Minimize", "Contrai", "Minimiser", "Minimieren", "Minimizar", "Minimizar", "Згорнути", "Убрать в\u{a0}Dock"],
     MenuZoom => ["Zoom", "Ridimensiona", "Réduire/agrandir", "Zoomen", "Zoom", "Zoom", "Масштаб", "Изменить масштаб"],
     MenuHelp => ["Help", "Aiuto", "Aide", "Hilfe", "Ayuda", "Ajuda", "Довідка", "Справка"],
+    MenuOptions => ["Options", "Opzioni", "Options", "Optionen", "Opciones", "Opções", "Параметри", "Параметры"],
+    MenuVerify => ["Verify Library Integrity…", "Verifica integrità della libreria…", "Vérifier l’intégrité de la photothèque…", "Integrität der Mediathek prüfen …", "Verificar la integridad de la fototeca…", "Verificar Integridade da Fototeca…", "Перевірити цілісність медіатеки…", "Проверить целостность медиатеки…"],
+    MenuCatalogBackups => ["Catalog Backups…", "Backup del catalogo…", "Sauvegardes du catalogue…", "Katalog-Backups …", "Copias de seguridad del catálogo…", "Backups do Catálogo…", "Резервні копії каталогу…", "Резервные копии каталога…"],
+    MenuFindOrphans => ["Find Originals Not in the Catalog…", "Cerca originali non collegati…", "Rechercher les originaux hors catalogue…", "Originale außerhalb des Katalogs suchen …", "Buscar originales fuera del catálogo…", "Buscar Originais Fora do Catálogo…", "Знайти оригінали поза каталогом…", "Найти оригиналы вне каталога…"],
+    MenuCheckUpdates => ["Check for Updates…", "Cerca aggiornamenti…", "Rechercher les mises à jour…", "Nach Updates suchen …", "Buscar actualizaciones…", "Buscar Atualizações…", "Перевірити оновлення…", "Проверить обновления…"],
 
     // ---- App (src-tauri) ----
     NoLibraryOpen => ["No library is open", "Nessuna libreria aperta", "Aucune photothèque ouverte", "Keine Mediathek geöffnet", "No hay ninguna fototeca abierta", "Nenhuma fototeca aberta", "Жодну медіатеку не відкрито", "Медиатека не открыта"],

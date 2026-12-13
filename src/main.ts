@@ -89,7 +89,16 @@ class App {
     this.bindToolbar();
     this.buildToolbar();
     this.setupDragDrop();
-    api.onMenuExportLibrary(() => this.exportLibrary()).catch(noop);
+    // Voci della barra dei menu nativa: id definiti in src-tauri/src/menu.rs
+    // (un test lì controlla che ognuno abbia il suo gestore qui).
+    const MENU_ACTIONS: Record<string, () => unknown> = {
+      "verify": () => this.verifyLibrary(),
+      "catalog-backups": () => this.backupsDialog(),
+      "export-library": () => this.exportLibrary(),
+      "find-orphans": () => this.findOrphans(),
+      "check-updates": () => this.checkUpdates(true),
+    };
+    api.onMenuAction((id) => { void MENU_ACTIONS[id]?.(); }).catch(noop);
     api.onLibraryWarning(showWarning).catch(noop);
     // Uscita con un import, un export o una verifica in corso: si conferma.
     // Una domanda alla volta: altre richieste di uscita (Cmd+Q ripetuto)
@@ -807,8 +816,6 @@ class App {
     const entries: MenuEntry[] = [[t("imp.folder"), () => this.importFolder()], "-"];
     if (def) entries.push([t("imp.appleNamed", { name: def.split(/[\\/]/).pop() ?? def }), () => this.importApple(def)]);
     entries.push([def ? t("imp.appleOther") : t("imp.apple"), () => this.importApple(undefined, true)]);
-    entries.push("-", [t("menu.verify"), () => this.verifyLibrary()], [t("menu.exportLibrary"), () => this.exportLibrary()],
-      [t("menu.backups"), () => this.backupsDialog()], [t("menu.updates"), () => this.checkUpdates(true)]);
     menu(e, entries);
   }
 
@@ -916,6 +923,16 @@ class App {
         if (orphans) await this.handleOrphans(orphans, orphanBytes);
       } catch (e) { void dialog.alert(t("verify.failed"), errorText(e)); }
     }
+  }
+
+  /** Opzioni → Cerca originali non collegati (senza rifare la verifica). */
+  private async findOrphans() {
+    // Durante un import i file appena copiati non sono ancora nel catalogo.
+    if (!this.jobs.canStart("any")) return;
+    let found: [number, number];
+    try { found = await api.orphans(); } catch (e) { return dialog.alert(t("orphans.searchFailed"), errorText(e)); }
+    if (found[0]) await this.handleOrphans(found[0], found[1]);
+    else await dialog.alert(t("orphans.none"), t("orphans.noneMsg"));
   }
 
   /** Originali presenti su disco ma non nel catalogo: recuperarli o eliminarli. */

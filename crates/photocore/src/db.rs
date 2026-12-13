@@ -3235,7 +3235,9 @@ mod tests {
         assert!(ids("montagna").is_empty());
         // Eliminare la parola chiave padre toglie anche le figlie e i
         // collegamenti, e la ricerca non le trova più.
-        db.conn.execute("DELETE FROM keywords WHERE id=1", []).unwrap();
+        db.conn
+            .execute("DELETE FROM keywords WHERE id=1", [])
+            .unwrap();
         assert!(ids("alpi").is_empty());
         let links: i64 = db
             .conn
@@ -3243,7 +3245,10 @@ mod tests {
             .unwrap();
         assert_eq!(links, 0);
         // Coppie di doppioni ignorate: sempre con a < b.
-        assert!(db.conn.execute("INSERT INTO dup_ignored VALUES (4, 2)", []).is_err());
+        assert!(db
+            .conn
+            .execute("INSERT INTO dup_ignored VALUES (4, 2)", [])
+            .is_err());
         // Identificativo della libreria: creato una volta e poi stabile.
         let id = db.library_id().unwrap();
         assert_eq!(id.len(), 36);
