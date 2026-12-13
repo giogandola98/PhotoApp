@@ -16,6 +16,8 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 photocore = { path = "../crates/photocore" }
+photobackup = { path = "../crates/photobackup" }
+chrono = "0.4"
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
 serde = { version = "1", features = ["derive"] }

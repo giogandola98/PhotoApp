@@ -20,6 +20,10 @@ pub const CATALOG_BACKUPS: &str = "catalog-backups";
 pub const EXPORT_LIBRARY: &str = "export-library";
 pub const FIND_ORPHANS: &str = "find-orphans";
 pub const CHECK_UPDATES: &str = "check-updates";
+pub const BACKUP_SETTINGS: &str = "backup-settings";
+pub const BACKUP_NOW: &str = "backup-now";
+/// Riga di stato della copia di sicurezza (disabilitata, solo testo).
+const BACKUP_STATUS: &str = "backup-status";
 
 /// Tutte le voci che diventano "menu-action".
 pub const ACTIONS: &[&str] = &[
@@ -28,6 +32,8 @@ pub const ACTIONS: &[&str] = &[
     EXPORT_LIBRARY,
     FIND_ORPHANS,
     CHECK_UPDATES,
+    BACKUP_SETTINGS,
+    BACKUP_NOW,
 ];
 
 /// Id della voce "Esci da PhotoApp". Non è la voce predefinita di AppKit:
@@ -48,8 +54,36 @@ fn options_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Submenu<R>> {
             &item(CATALOG_BACKUPS, tr!(MenuCatalogBackups))?,
             &item(EXPORT_LIBRARY, tr!(MenuExportLibrary))?,
             &item(FIND_ORPHANS, tr!(MenuFindOrphans))?,
+            &PredefinedMenuItem::separator(app)?,
+            &item(BACKUP_SETTINGS, tr!(MenuBackupSettings))?,
+            &item(BACKUP_NOW, tr!(MenuBackupNow))?,
+            &MenuItem::with_id(
+                app,
+                BACKUP_STATUS,
+                tr!(BackupStatusOff),
+                false,
+                None::<&str>,
+            )?,
         ],
     )
+}
+
+/// Aggiorna la riga di stato della copia di sicurezza nel menu Opzioni.
+pub fn set_backup_status<R: Runtime>(app: &AppHandle<R>, text: &str) {
+    let Some(menu) = app.menu() else {
+        return;
+    };
+    let Ok(items) = menu.items() else {
+        return;
+    };
+    for it in items {
+        if let Some(sub) = it.as_submenu() {
+            if let Some(tauri::menu::MenuItemKind::MenuItem(m)) = sub.get(BACKUP_STATUS) {
+                let _ = m.set_text(text);
+                return;
+            }
+        }
+    }
 }
 
 fn about<R: Runtime>(app: &AppHandle<R>) -> AboutMetadata<'_> {

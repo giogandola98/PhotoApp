@@ -15,6 +15,7 @@ import { beginDrag, dropTarget } from "./dnd";
 import { getPref, setPref } from "./prefs";
 import { errorCode, errorText, stripCode } from "./errors";
 import { sameView, navKey, type View } from "./view";
+import { backupDialog, progressLine, staleLine } from "./backup";
 // La mappa (MapLibre, ~1 MB) si carica solo quando serve.
 import type { PhotoMap } from "./map";
 
@@ -72,6 +73,10 @@ class App {
   private people = new People(this);
   /** Avanzamento dell'analisi dei volti, mostrato in fondo alla barra laterale. */
   private facesLine = "";
+  /** Avanzamento della copia di sicurezza in corso, per la barra laterale. */
+  private backupLine = "";
+  /** Copia di sicurezza troppo vecchia: avviso nella barra laterale. */
+  private backupWarn = "";
   private appleP?: Promise<string | null>;
 
   async start() {
@@ -97,9 +102,20 @@ class App {
       "export-library": () => this.exportLibrary(),
       "find-orphans": () => this.findOrphans(),
       "check-updates": () => this.checkUpdates(true),
+      "backup-settings": () => backupDialog(),
+      "backup-now": () => api.backupRunNow(null),
     };
     api.onMenuAction((id) => { void MENU_ACTIONS[id]?.(); }).catch(noop);
     api.onLibraryWarning(showWarning).catch(noop);
+    // Copia di sicurezza: avanzamento e avviso se è troppo vecchia.
+    api.onBackupProgress((p) => { this.backupLine = progressLine(p); this.renderSidebarFooter(); }).catch(noop);
+    const backupState = () => api.backupDestinations().then((list) => {
+      this.backupWarn = staleLine(list);
+      if (!list.some((d) => d.running)) this.backupLine = "";
+      this.renderSidebarFooter();
+    }).catch(noop);
+    api.onBackupStatus(() => void backupState()).catch(noop);
+    window.setTimeout(() => void backupState(), 3000);
     // Uscita con un import, un export o una verifica in corso: si conferma.
     // Una domanda alla volta: altre richieste di uscita (Cmd+Q ripetuto)
     // mentre la conferma è aperta non ne impilano altre.
@@ -593,6 +609,8 @@ class App {
       h("div", {}, t("footer.items", { count: s.assets, size: formatBytes(s.stored_bytes) })),
       saved > 0 ? h("div", { class: "muted" }, t("footer.saved", { size: formatBytes(saved), pct: Math.round((100 * saved) / s.orig_bytes) })) : "",
       this.facesLine ? h("div", { class: "muted" }, this.facesLine) : "",
+      this.backupLine ? h("div", { class: "muted" }, this.backupLine) : "",
+      this.backupWarn ? h("button", { class: "link danger-text", onclick: () => void backupDialog() }, this.backupWarn) : "",
       h("div", { class: "row footer-links" },
         h("button", { class: "link", title: this.info.path, onclick: () => this.switchLibrary() }, t("footer.switchLibrary")),
         h("button", { class: "link", onclick: (e: MouseEvent) => { e.stopPropagation(); this.themeMenu(e); } }, t("footer.appearance", { theme: themeLabel(loadTheme()) }))),
