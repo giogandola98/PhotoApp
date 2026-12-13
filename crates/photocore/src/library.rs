@@ -178,6 +178,13 @@ impl Library {
         // Da qui l'istanza conta tra quelle in vita (vedi `LibraryLock::live`);
         // se l'apertura non riesce smette di contare quando `lock` si chiude.
         let lock = LibraryLock::acquire(&root)?;
+        // File preparati per condividere (copie di foto dell'utente): non
+        // restano oltre la sessione in cui sono stati condivisi.
+        match std::fs::remove_dir_all(root.join("cache").join("share")) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => log::warn!("cartella delle condivisioni non svuotata: {e}"),
+        }
         // Generazione letta subito, prima di aprire il catalogo: un ripristino
         // che lo sostituisce da qui in poi la fa avanzare, e questa istanza
         // lo saprà (vedi `is_closed`).

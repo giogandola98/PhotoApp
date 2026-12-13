@@ -89,9 +89,11 @@ pub struct Marker {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Options {
     /// L'utente ha confermato di subentrare a un'altra installazione che
-    /// scriveva su questa destinazione, o di rifare da capo una copia che
-    /// non si trova più.
+    /// scriveva su questa destinazione.
     pub take_over: bool,
+    /// L'utente ha confermato di rifare da capo una copia che non si trova
+    /// più (vedi [`BackupError::Missing`]). Non vale come subentro.
+    pub restart: bool,
     /// L'utente ha confermato le eliminazioni sospese (troppe in un giro).
     pub confirm_deletes: bool,
 }
@@ -572,7 +574,11 @@ fn check_destination(
         for (n, size) in remote.list(&dir)? {
             let name = format!("{dir}/{n}");
             if n.starts_with(TEMP_PREFIX) && n.ends_with(".tmp") {
-                remote.delete(&name)?;
+                // Un nome che la destinazione accetta ma noi no (caratteri
+                // non validi) non deve fermare il controllo.
+                if let Err(e) = remote.delete(&name) {
+                    log::warn!("file temporaneo non eliminato ({name}): {e:#}");
+                }
                 continue;
             }
             present.insert(name, size);
@@ -615,7 +621,10 @@ pub fn run(
     // Un errore dovuto all'annullamento (anche a metà di un file) è un
     // annullamento.
     let res = match res {
-        Err(_) if cancel.load(Ordering::SeqCst) => Ok(Outcome::Cancelled(rep.clone())),
+        Err(e) if cancel.load(Ordering::SeqCst) => {
+            log::info!("copia di sicurezza {}: annullata ({e:#})", dest.name);
+            Ok(Outcome::Cancelled(rep.clone()))
+        }
         r => r,
     };
     let msg;
@@ -678,7 +687,7 @@ fn run_inner(
             // collegato, con al suo posto una cartella vuota (punto di
             // montaggio). Ricopiare tutto lì riempirebbe il disco sbagliato.
             let had_copy = dest.last_ok.is_some() || state.object_count(&dest.id)? > 0;
-            if had_copy && !opts.take_over {
+            if had_copy && !opts.restart {
                 return Err(BackupError::Missing.into());
             }
             state.forget_all(&dest.id)?;
@@ -700,16 +709,19 @@ fn run_inner(
         }
         Some(_) => {}
     }
-    let ours_and_complete = marker
+    let ours = marker
         .as_ref()
-        .is_some_and(|m| m.complete && m.writer == writer && m.destination_id == dest.id);
+        .is_some_and(|m| m.writer == writer && m.destination_id == dest.id);
+    let ours_and_complete = ours && marker.as_ref().is_some_and(|m| m.complete);
 
     let tmp_dir = lib.root.join("backup").join("tmp");
     clean_temp_snapshots(&tmp_dir, &dest.id);
 
-    // 2. Una volta al giorno: i file creduti copiati ci sono ancora?
+    // 2. Una volta al giorno: i file creduti copiati ci sono ancora? Anche
+    // per una copia non completa (un originale rovinato la lascia tale per
+    // sempre): i file persi altrove non devono restare inosservati.
     let mut drifted = 0;
-    if ours_and_complete && dest.checked_at.is_none_or(|t| now() - t >= CHECK_EVERY_SECS) {
+    if ours && dest.checked_at.is_none_or(|t| now() - t >= CHECK_EVERY_SECS) {
         drifted = check_destination(state, dest, remote, cancel)?;
         state.set_checked(&dest.id, now())?;
     }
@@ -718,10 +730,13 @@ fn run_inner(
     let quick = drifted == 0
         && ours_and_complete
         && !opts.take_over
+        && !opts.restart
         && !opts.confirm_deletes
         && dest.pending_deletes == 0
         && dest.remaining == Some(0)
-        && dest.catalog_mark.as_deref() == Some(mark.as_str());
+        && dest.catalog_mark.as_deref() == Some(mark.as_str())
+        // Senza catalogo la copia non si apre: se manca si rifà.
+        && remote.stat("library.db")?.is_some();
     rep.quick = quick;
 
     let mut marker = Marker {
@@ -811,7 +826,7 @@ fn run_inner(
                     // registra se la barriera riesce, il resto si adotta
                     // al prossimo giro.
                     if let Err(f) = batch.flush(state, dest, remote) {
-                        log::debug!("barriera dopo un errore non riuscita: {f:#}");
+                        log::warn!("barriera dopo un errore non riuscita: {f:#}");
                     }
                     return Err(e);
                 }
@@ -860,6 +875,10 @@ fn run_inner(
     // 7. Copie di lavoro degli editor esterni.
     let edits = edit_files(lib);
     rep.failed += edits.skipped;
+    // Copie di lavoro non tutte leggibili: la copia non è completa.
+    if edits.partial {
+        rep.failed += 1;
+    }
     let todo_edits: Vec<_> = edits
         .files
         .iter()
@@ -956,7 +975,11 @@ fn run_inner(
             .map(|(n, _)| n)
             .collect();
         for n in snapshots_to_prune(&names, now()) {
-            remote.delete(&format!("backups/{n}"))?;
+            // La copia è già completa: un catalogo vecchio rimasto non la
+            // rende fallita, ci si riprova al prossimo catalogo.
+            if let Err(e) = remote.delete(&format!("backups/{n}")) {
+                log::warn!("catalogo vecchio non eliminato ({n}): {e:#}");
+            }
         }
     }
     Ok(Outcome::Complete(rep.clone()))
@@ -1039,7 +1062,8 @@ fn copy_original(
     let name = original_name(&b.hash);
     // Già sulla destinazione (copia adottata dopo un subentro o dopo aver
     // perso lo stato locale): si tiene se è identica, senza ricaricarla.
-    if remote.stat(&name)? == Some(b.stored_size) {
+    let existing = remote.stat(&name)?;
+    if existing == Some(b.stored_size) {
         let local = if codec == Codec::Raw {
             b.hash.clone()
         } else {
@@ -1060,6 +1084,23 @@ fn copy_original(
     }
     if let Err(e) = file.rewind() {
         return fail(&e);
+    }
+    // Un file con questo nome c'è già ma non coincide. Per i file non
+    // compressi l'originale si controlla durante la copia, cioè dopo aver
+    // sostituito quello che c'era: qui invece prima, perché un originale
+    // rovinato non vada a coprire una copia forse buona.
+    if codec == Codec::Raw && existing.is_some() {
+        let mut s = Source::new(std::io::BufReader::with_capacity(CHUNK, &file), cancel);
+        match crate::remote::pump(&mut s, &mut std::io::sink()) {
+            Ok((_, h)) if h == b.hash => {}
+            Ok(_) => return Ok(Copied::Damaged(Damage::Corrupt)),
+            Err(_) if cancel.load(Ordering::SeqCst) => bail!("copia annullata"),
+            Err(_) if s.failed => return Ok(Copied::Damaged(Damage::Unreadable)),
+            Err(e) => return fail(&format!("{e:#}")),
+        }
+        if let Err(e) = file.rewind() {
+            return fail(&e);
+        }
     }
     let mut src = Source::new(std::io::BufReader::with_capacity(CHUNK, file), cancel);
     let (n, sent) = match remote.put_batched(&name, &mut src) {
@@ -1495,12 +1536,31 @@ mod tests {
         let err = go(&f, &r, Options::default()).unwrap_err();
         assert!(matches!(err.downcast_ref(), Some(BackupError::Missing)), "{err:#}");
         assert_eq!(r.puts.load(Ordering::SeqCst), puts, "niente scritto");
+        // Il subentro non vale come "rifai da capo".
         let opts = Options {
             take_over: true,
             ..Default::default()
         };
+        let err = go(&f, &r, opts).unwrap_err();
+        assert!(matches!(err.downcast_ref(), Some(BackupError::Missing)), "{err:#}");
+        let opts = Options {
+            restart: true,
+            ..Default::default()
+        };
         let rep = complete(go(&f, &r, opts).unwrap());
         assert_eq!(rep.uploaded, 2);
+    }
+
+    #[test]
+    fn a_quick_run_is_not_made_without_the_catalog_on_the_destination() {
+        let f = fixture(2);
+        let r = FakeRemote::default();
+        complete(go(&f, &r, Options::default()).unwrap());
+        assert!(complete(go(&f, &r, Options::default()).unwrap()).quick);
+        r.files.lock().unwrap().remove("library.db");
+        let rep = complete(go(&f, &r, Options::default()).unwrap());
+        assert!(!rep.quick);
+        assert!(r.has("library.db"));
     }
 
     #[test]

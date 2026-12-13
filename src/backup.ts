@@ -28,7 +28,8 @@ const ERROR_KEYS = {
 } as const;
 
 function errorLine(e: string): string {
-  return Object.hasOwn(ERROR_KEYS, e) ? t(ERROR_KEYS[e as keyof typeof ERROR_KEYS]) : t("bk.lastError", { error: e });
+  // hasOwnProperty e non Object.hasOwn: WebKit di macOS 11-12 non aggiornati.
+  return Object.prototype.hasOwnProperty.call(ERROR_KEYS, e) ? t(ERROR_KEYS[e as keyof typeof ERROR_KEYS]) : t("bk.lastError", { error: e });
 }
 
 /** Testo dell'avanzamento di un giro (barra laterale). */
@@ -59,7 +60,7 @@ function destRow(d: BackupDest, refresh: (p: Promise<BackupDest[]>, reload?: boo
   if (d.last_error && d.last_error !== "take_over") lines.push(h("span", { class: "danger-text" }, errorLine(d.last_error)));
   if (d.age !== "ok" && d.enabled) lines.push(h("span", { class: "danger-text" }, t(d.age === "alarm" ? "bk.alarm" : "bk.warn")));
 
-  const cloud = h("input", { type: "checkbox", checked: d.cloud });
+  const cloud = h("input", { type: "checkbox", checked: d.cloud, "data-action": "cloud" });
   // Se il cambio non riesce, l'elenco riletto rimette la casella com'era.
   cloud.addEventListener("change", () => refresh(api.backupSetCloud(d.id, cloud.checked), true));
   /** Pulsante con il nome della destinazione per i lettori di schermo (le righe si ripetono). */
@@ -68,30 +69,33 @@ function destRow(d: BackupDest, refresh: (p: Promise<BackupDest[]>, reload?: boo
 
   const actions: HTMLElement[] = [];
   if (d.take_over !== null) {
-    actions.push(h("button", { class: "btn primary", onclick: async () => {
+    actions.push(h("button", { class: "btn primary", "data-action": "takeover", onclick: async () => {
       if (await dialog.confirm(t("bk.takeOverQ"), t("bk.takeOverMsg", { name: d.name }), t("bk.takeOver"))) {
-        refresh(api.backupRunNow(d.id, true, false).then(() => api.backupDestinations()));
+        refresh(api.backupRunNow(d.id, { takeOver: true }).then(() => api.backupDestinations()));
       }
     } }, t("bk.takeOver")));
   }
   if (d.last_error === "missing") {
-    actions.push(h("button", { class: "btn", onclick: async () => {
+    actions.push(h("button", { class: "btn", "data-action": "startover", onclick: async () => {
       if (await dialog.confirm(t("bk.startOverQ"), t("bk.startOverMsg", { name: d.name }), t("bk.startOver"), true)) {
-        refresh(api.backupRunNow(d.id, true, false).then(() => api.backupDestinations()));
+        // Solo "rifai da capo": non vale come subentro a un'altra installazione.
+        refresh(api.backupRunNow(d.id, { restart: true }).then(() => api.backupDestinations()));
       }
     } }, t("bk.startOver")));
   }
   if (d.pending_deletes > 0) {
-    actions.push(h("button", { class: "btn", onclick: async () => {
+    actions.push(h("button", { class: "btn", "data-action": "deletes", onclick: async () => {
       if (await dialog.confirm(t("bk.deletesQ", { count: d.pending_deletes }), t("bk.deletesMsg"), t("bk.deletesOk"), true)) {
-        refresh(api.backupRunNow(d.id, false, true).then(() => api.backupDestinations()));
+        refresh(api.backupRunNow(d.id, { confirmDeletes: true }).then(() => api.backupDestinations()));
       }
     } }, t("bk.deletesOk")));
   }
   actions.push(
     d.running
-      ? btn("stop", t("common.stop"), () => refresh(api.backupCancel().then(() => api.backupDestinations())))
-      : btn("now", t("bk.now"), () => refresh(api.backupRunNow(d.id).then(() => api.backupDestinations())), { disabled: !d.enabled }),
+      // Stesso `data-action` per "Copia ora" e "Ferma": il fuoco resta sul
+      // pulsante quando l'uno diventa l'altro.
+      ? btn("run", t("common.stop"), () => refresh(api.backupCancel().then(() => api.backupDestinations())))
+      : btn("run", t("bk.now"), () => refresh(api.backupRunNow(d.id).then(() => api.backupDestinations())), { disabled: !d.enabled }),
     btn("pause", d.enabled ? t("bk.pause") : t("bk.resume"), () => refresh(api.backupSetEnabled(d.id, !d.enabled))),
     btn("remove", t("common.remove"), async () => {
       if (await dialog.confirm(t("bk.removeQ"), t("bk.removeMsg", { name: d.name }), t("common.remove"), true)) refresh(api.backupRemove(d.id));
@@ -118,8 +122,14 @@ export async function backupDialog(): Promise<void> {
     list.replaceChildren(...(dests.length
       ? dests.map((d) => destRow(d, refresh))
       : [h("li", { class: "muted" }, t("bk.none"))]));
-    if (dest && action) {
-      list.querySelector<HTMLElement>(`[data-dest="${CSS.escape(dest)}"] [data-action="${CSS.escape(action)}"]`)?.focus();
+    if (dest && action && !list.contains(document.activeElement)) {
+      // Lo stesso controllo; se non c'è più, il primo della stessa riga o
+      // dell'elenco (destinazione rimossa): il fuoco non torna all'inizio.
+      const row = list.querySelector<HTMLElement>(`[data-dest="${CSS.escape(dest)}"]`);
+      (row?.querySelector<HTMLElement>(`[data-action="${CSS.escape(action)}"]`)
+        ?? row?.querySelector<HTMLElement>("[data-action]")
+        ?? list.querySelector<HTMLElement>("[data-action]")
+        ?? addBtn).focus();
     }
   };
   // Solo la risposta più recente conta: richieste concluse fuori ordine non
@@ -139,14 +149,17 @@ export async function backupDialog(): Promise<void> {
     let sel: string | string[] | null;
     try { sel = await open({ directory: true, title: t("bk.pickFolder") }); } catch (e) { return dialog.alert(t("bk.addFailed"), errorText(e)); }
     if (typeof sel !== "string") return;
-    const n = ++seq;
-    try { const d = await api.backupAddFolder(sel); if (n === seq) render(d); } catch (e) { void dialog.alert(t("bk.addFailed"), errorText(e)); }
+    // Il risultato si mostra sempre: un aggiornamento partito nel frattempo
+    // può aver letto l'elenco prima dell'aggiunta.
+    ++seq;
+    try { render(await api.backupAddFolder(sel)); } catch (e) { void dialog.alert(t("bk.addFailed"), errorText(e)); }
   };
+  const addBtn = h("button", { class: "btn", onclick: () => void add() }, t("bk.addFolder"));
   await dialog.custom<null>({
     title: t("bk.title"),
     message: t("bk.intro"),
     cls: "wide",
-    body: [list, h("button", { class: "btn", onclick: () => void add() }, t("bk.addFolder"))],
+    body: [list, addBtn],
     buttons: [{ label: t("common.close"), value: null, primary: true }],
     cancel: null,
     onClose: () => { un.then((f) => f()).catch(() => {}); },

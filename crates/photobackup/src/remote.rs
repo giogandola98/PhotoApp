@@ -154,8 +154,9 @@ impl FsRemote {
             tolerate_unsupported(photocore::store::full_sync(tmp.as_file()))?;
         }
         persist(tmp, &dest)?;
-        photocore::store::sync_dir(dir);
-        if batched {
+        if !batched {
+            photocore::store::sync_dir(dir);
+        } else {
             self.dirty
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -238,9 +239,15 @@ impl Remote for FsRemote {
         if dirs.is_empty() {
             return Ok(());
         }
-        // Su macOS un solo F_FULLFSYNC svuota la cache del disco per tutti
-        // i file e le cartelle scritti prima (come `durability_barrier`
-        // dello store). Altrove ogni file è già durevole (`sync_all`).
+        // Le rinomine dei file del blocco: una sincronizzazione per cartella
+        // invece che una per file.
+        for d in &dirs {
+            photocore::store::sync_dir(d);
+        }
+        // Su macOS un solo F_FULLFSYNC svuota poi la cache del disco per
+        // tutti i file e le cartelle scritti prima (come
+        // `durability_barrier` dello store). Altrove il contenuto di ogni
+        // file è già durevole (`sync_all`).
         #[cfg(target_os = "macos")]
         {
             let res = File::open(&dirs[0]).and_then(|d| photocore::store::full_sync(&d));

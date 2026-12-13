@@ -255,12 +255,12 @@ export const api = {
   quitApp: () => invoke<void>("quit_app"),
   externalEditors: () => invoke<Editor[]>("external_editors"),
   openInEditor: (id: number, editor: string) => invoke<void>("open_in_editor", { id, editor }),
+  /** Indirizzi o luoghi trovati (OpenStreetMap), al massimo 5. */
+  geocode: (query: string) => invoke<GeoPlace[]>("geocode", { query }),
   /**
    * Condivide un elemento (RAW e foto modificate come JPEG con le modifiche).
    * `rect`: il pulsante, in pixel CSS, per ancorare la finestra di condivisione.
    */
-  /** Indirizzi o luoghi trovati (OpenStreetMap), al massimo 5. */
-  geocode: (query: string) => invoke<GeoPlace[]>("geocode", { query }),
   shareAsset: (id: number, rect: { x: number; y: number; w: number; h: number }) => invoke<void>("share_asset", { id, ...rect }),
   backupDestinations: () => invoke<BackupDest[]>("backup_destinations"),
   backupAddFolder: (path: string) => invoke<BackupDest[]>("backup_add_folder", { path }),
@@ -268,8 +268,8 @@ export const api = {
   backupSetEnabled: (id: string, enabled: boolean) => invoke<BackupDest[]>("backup_set_enabled", { id, enabled }),
   backupSetCloud: (id: string, cloud: boolean) => invoke<BackupDest[]>("backup_set_cloud", { id, cloud }),
   /** Un giro subito (tutte le destinazioni se `id` è null), con le conferme dell'utente. */
-  backupRunNow: (id: string | null, takeOver = false, confirmDeletes = false) =>
-    invoke<void>("backup_run_now", { id, takeOver, confirmDeletes }),
+  backupRunNow: (id: string | null, c: { takeOver?: boolean; restart?: boolean; confirmDeletes?: boolean } = {}) =>
+    invoke<void>("backup_run_now", { id, takeOver: !!c.takeOver, restart: !!c.restart, confirmDeletes: !!c.confirmDeletes }),
   backupCancel: () => invoke<void>("backup_cancel"),
   onBackupProgress: (cb: (p: BackupProgress) => void): Promise<UnlistenFn> => listen<BackupProgress>("backup-progress", (e) => cb(e.payload)),
   /** Stato delle destinazioni cambiato (giro iniziato o finito, disco collegato…). */

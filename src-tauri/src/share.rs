@@ -2,7 +2,8 @@
 //!
 //! Il file da condividere si prepara con l'export (`photocore::export`) in una
 //! cartella temporanea della cache della libreria (`<libreria>/cache/share/`),
-//! svuotata a ogni nuova condivisione: gli originali non vengono mai toccati.
+//! ripulita a ogni nuova condivisione da quanto ha più di un'ora e svuotata
+//! all'apertura della libreria: gli originali non vengono mai toccati.
 //! - RAW: JPEG con lo sviluppo e le regolazioni dell'app applicati;
 //! - foto con modifiche (regolazioni dell'app o versione modificata di Apple
 //!   Foto): JPEG con le modifiche, cioè quello che si vede nel visualizzatore;
@@ -24,8 +25,8 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Mutex;
 use tauri::State;
 
-/// Una preparazione alla volta: due condivisioni insieme si svuoterebbero a
-/// vicenda la cartella.
+/// Una preparazione alla volta: una pulizia sola e nomi delle sottocartelle
+/// (con l'ora al millisecondo) mai uguali.
 static PREPARING: Mutex<()> = Mutex::new(());
 
 /// Formato del file da condividere per un elemento.
@@ -68,7 +69,13 @@ fn prepare(lib: &photocore::Library, id: i64) -> anyhow::Result<PathBuf> {
                 .and_then(|t| t.elapsed().ok())
                 .is_none_or(|age| age > std::time::Duration::from_secs(3600));
             if old {
-                if let Err(err) = std::fs::remove_dir_all(e.path()) {
+                let p = e.path();
+                let res = if e.file_type().is_ok_and(|t| t.is_dir()) {
+                    std::fs::remove_dir_all(&p)
+                } else {
+                    std::fs::remove_file(&p)
+                };
+                if let Err(err) = res {
                     log::warn!("condivisione vecchia non tolta: {err}");
                 }
             }

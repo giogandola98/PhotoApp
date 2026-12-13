@@ -17,6 +17,7 @@ fn main() -> anyhow::Result<()> {
     }
     let opts = Options {
         take_over: args.iter().any(|a| a == "--take-over"),
+        restart: args.iter().any(|a| a == "--restart"),
         confirm_deletes: args.iter().any(|a| a == "--confirm-deletes"),
     };
     let lib = Library::open(PathBuf::from(&args[1]))?;

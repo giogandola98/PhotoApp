@@ -58,12 +58,23 @@ pub fn mirror_dir(parent: &Path, lib_root: &Path, library_id: &str) -> Result<Pa
 
 /// Identificativo della libreria nel marcatore di una copia, se c'è.
 fn marker_library_id(dir: &Path) -> Option<String> {
+    use std::io::Read;
     let p = dir.join(crate::engine::MARKER);
-    // Da una cartella non fidata si legge poco.
-    if std::fs::metadata(&p).ok()?.len() > 64 * 1024 {
+    // Da una cartella non fidata si legge poco, e solo un file normale (non
+    // un collegamento a un dispositivo o una pipe, che bloccherebbero).
+    if !std::fs::symlink_metadata(&p).ok()?.is_file() {
         return None;
     }
-    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(p).ok()?).ok()?;
+    let mut buf = Vec::new();
+    std::fs::File::open(&p)
+        .ok()?
+        .take(64 * 1024 + 1)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() > 64 * 1024 {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_slice(&buf).ok()?;
     v.get("library_id")?.as_str().map(str::to_string)
 }
 

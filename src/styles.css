@@ -238,10 +238,9 @@ input { font: inherit; }
 .pick-map { height: 440px; border-radius: 8px; overflow: hidden; }
 .pick-search { gap: 6px; margin-bottom: 6px; }
 .pick-query { flex: 1; min-width: 0; }
-.pick-status:empty { display: none; }
-.pick-status { margin-bottom: 6px; font-size: 12px; }
+.pick-status { margin-bottom: 6px; font-size: 12px; min-height: 1em; }
 .pick-results { list-style: none; margin: 0 0 8px; padding: 0; display: grid; gap: 4px; max-height: 140px; overflow-y: auto; }
-.pick-result { text-align: left; font-size: 12.5px; }
+.pick-result { text-align: left; font-size: 12.5px; min-height: 24px; padding: 4px 0; }
 .pick-coords { margin-right: auto; align-self: center; font-variant-numeric: tabular-nums; }
 
 /* Ritaglio */
