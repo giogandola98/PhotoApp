@@ -58,7 +58,7 @@ pub const DELETE_AFTER_SECS: i64 = 30 * 86_400;
 /// la conferma non serve mai (librerie piccole).
 pub const MASS_DELETE_FRACTION: f64 = 0.05;
 pub const MASS_DELETE_MAX: usize = 500;
-pub const MASS_DELETE_MIN: usize = 20;
+pub const MASS_DELETE_MIN: usize = 5;
 /// Originali scritti tra una barriera di durabilità e l'altra.
 pub const BATCH_FILES: usize = 256;
 pub const BATCH_BYTES: u64 = 256 << 20;
@@ -410,7 +410,10 @@ fn snapshots_to_prune(names: &[String], now: i64) -> Vec<String> {
 struct Edits {
     /// (nome nella copia, percorso, stampo).
     files: Vec<(String, PathBuf, String)>,
-    /// File che non si possono copiare (nome non UTF-8 o non valido).
+    /// File che non si possono copiare (nome non UTF-8 o con caratteri che
+    /// la copia non accetta, come `:`). Non rendono la copia incompleta: un
+    /// nome così resterebbe tale per sempre, e il giro non risulterebbe mai
+    /// aggiornato. Restano nel registro e proteggono le eliminazioni.
     skipped: u64,
     /// Cartelle o file non letti: l'elenco può essere incompleto, e quel
     /// che manca non va trattato come eliminato.
@@ -584,6 +587,11 @@ fn check_destination(
             present.insert(name, size);
         }
     }
+    // Un volume di rete staccato a metà elenco fa sembrare vuote le cartelle
+    // rimaste: prima di dimenticare qualcosa, la copia dev'essere ancora lì.
+    if read_marker(remote)?.is_none() {
+        return Err(BackupError::Unreachable.into());
+    }
     let gone: Vec<String> = done
         .iter()
         .filter(|(n, o)| n.starts_with("originals/") && present.get(*n) != Some(&o.size))
@@ -672,13 +680,15 @@ fn run_inner(
     // al prossimo giro.
     let mark = lib.catalog_mark();
 
-    // 1. La destinazione è nostra?
+    // 1. La destinazione è nostra? Una copia aperta come libreria (marcatore
+    // "staccata", anche accanto a quello vecchio non rinominato) non si
+    // tocca più.
+    if remote.stat(MARKER_DETACHED)?.is_some() {
+        return Err(BackupError::Detached.into());
+    }
     let marker = read_marker(remote)?;
     match &marker {
         None => {
-            if remote.stat(MARKER_DETACHED)?.is_some() {
-                return Err(BackupError::Detached.into());
-            }
             // Mai scrivere in una cartella che semplicemente esiste.
             if !remote.is_empty()? {
                 return Err(BackupError::NotEmpty.into());
@@ -874,7 +884,6 @@ fn run_inner(
 
     // 7. Copie di lavoro degli editor esterni.
     let edits = edit_files(lib);
-    rep.failed += edits.skipped;
     // Copie di lavoro non tutte leggibili: la copia non è completa.
     if edits.partial {
         rep.failed += 1;
@@ -1549,6 +1558,23 @@ mod tests {
         };
         let rep = complete(go(&f, &r, opts).unwrap());
         assert_eq!(rep.uploaded, 2);
+    }
+
+    #[test]
+    fn a_detached_copy_is_left_alone_even_with_the_old_marker() {
+        let f = fixture(1);
+        let r = FakeRemote::default();
+        complete(go(&f, &r, Options::default()).unwrap());
+        // Copia aperta come libreria: marcatore non rinominato, "staccata"
+        // scritto accanto.
+        r.files
+            .lock()
+            .unwrap()
+            .insert(MARKER_DETACHED.to_string(), b"{}".to_vec());
+        let puts = r.puts.load(Ordering::SeqCst);
+        let err = go(&f, &r, Options::default()).unwrap_err();
+        assert!(matches!(err.downcast_ref(), Some(BackupError::Detached)), "{err:#}");
+        assert_eq!(r.puts.load(Ordering::SeqCst), puts, "niente scritto");
     }
 
     #[test]

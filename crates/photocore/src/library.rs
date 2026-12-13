@@ -3135,15 +3135,33 @@ fn detach_backup_mirror(root: &Path, db: &Db) -> Result<()> {
     if !marker.exists() {
         return Ok(());
     }
-    let id = db.reset_library_id()?;
-    // Il nuovo id basta a staccarla (la copia rifiuta una libreria diversa):
-    // se il marcatore non si può rinominare (disco di sola lettura) la
-    // libreria si apre lo stesso e ci si riprova alla prossima apertura.
-    match std::fs::rename(&marker, root.join(BACKUP_MARKER_DETACHED)) {
-        Ok(()) => crate::store::sync_dir(root),
-        Err(e) => log::warn!("marcatore della copia non rinominato: {e}"),
+    let detached = root.join(BACKUP_MARKER_DETACHED);
+    // Già staccata in un'apertura precedente (il marcatore non si era potuto
+    // rinominare): l'id non cambia di nuovo, si riprova solo la rinomina.
+    if !detached.exists() {
+        let id = db.reset_library_id()?;
+        log::warn!("copia di sicurezza aperta come libreria: staccata (nuovo id {id})");
     }
-    log::warn!("copia di sicurezza aperta come libreria: staccata (nuovo id {id})");
+    // La copia controlla il marcatore della libreria d'origine, non il
+    // catalogo: finché il marcatore resta, la libreria d'origine
+    // riscriverebbe qui il suo catalogo sopra a questo. Se non si può
+    // rinominare (file bloccato da un antivirus o da un programma di
+    // sincronizzazione) si scrive accanto il marcatore "staccata", che il
+    // motore della copia rispetta comunque. Su un disco di sola lettura non
+    // riesce nessuno dei due, ma lì nemmeno la copia può scrivere.
+    match std::fs::rename(&marker, &detached) {
+        Ok(()) => crate::store::sync_dir(root),
+        Err(e) => {
+            log::warn!("marcatore della copia non rinominato: {e}");
+            if !detached.exists() {
+                let res = std::fs::write(&detached, b"{\"detached\":true}\n");
+                match res {
+                    Ok(()) => crate::store::sync_dir(root),
+                    Err(e) => log::warn!("marcatore \"staccata\" non scritto: {e}"),
+                }
+            }
+        }
+    }
     Ok(())
 }
 
