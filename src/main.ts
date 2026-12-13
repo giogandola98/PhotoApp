@@ -103,19 +103,29 @@ class App {
       "find-orphans": () => this.findOrphans(),
       "check-updates": () => this.checkUpdates(true),
       "backup-settings": () => backupDialog(),
-      "backup-now": () => api.backupRunNow(null),
+      "backup-now": () => api.backupRunNow(null).catch((e) => dialog.alert(t("common.opFailed"), errorText(e))),
     };
-    api.onMenuAction((id) => { void MENU_ACTIONS[id]?.(); }).catch(noop);
+    api.onMenuAction((id) => { if (Object.hasOwn(MENU_ACTIONS, id)) void MENU_ACTIONS[id](); }).catch(noop);
     api.onLibraryWarning(showWarning).catch(noop);
     // Copia di sicurezza: avanzamento e avviso se è troppo vecchia.
-    api.onBackupProgress((p) => { this.backupLine = progressLine(p); this.renderSidebarFooter(); }).catch(noop);
+    // Un evento di avanzamento arrivato dopo la fine del giro non riaccende la riga.
+    let backupRunning = false;
+    api.onBackupProgress((p) => {
+      if (!backupRunning) return;
+      this.backupLine = progressLine(p);
+      this.renderSidebarFooter();
+    }).catch(noop);
     const backupState = () => api.backupDestinations().then((list) => {
       this.backupWarn = staleLine(list);
-      if (!list.some((d) => d.running)) this.backupLine = "";
+      backupRunning = list.some((d) => d.running);
+      if (!backupRunning) this.backupLine = "";
       this.renderSidebarFooter();
     }).catch(noop);
     api.onBackupStatus(() => void backupState()).catch(noop);
     window.setTimeout(() => void backupState(), 3000);
+    // L'età della copia cresce anche senza eventi (disco scollegato da
+    // giorni): l'avviso si ricalcola ogni ora.
+    window.setInterval(() => void backupState(), 3600_000);
     // Uscita con un import, un export o una verifica in corso: si conferma.
     // Una domanda alla volta: altre richieste di uscita (Cmd+Q ripetuto)
     // mentre la conferma è aperta non ne impilano altre.
@@ -609,7 +619,7 @@ class App {
       h("div", {}, t("footer.items", { count: s.assets, size: formatBytes(s.stored_bytes) })),
       saved > 0 ? h("div", { class: "muted" }, t("footer.saved", { size: formatBytes(saved), pct: Math.round((100 * saved) / s.orig_bytes) })) : "",
       this.facesLine ? h("div", { class: "muted" }, this.facesLine) : "",
-      this.backupLine ? h("div", { class: "muted" }, this.backupLine) : "",
+      h("div", { class: "muted", role: "status", "aria-live": "polite" }, this.backupLine),
       this.backupWarn ? h("button", { class: "link danger-text", onclick: () => void backupDialog() }, this.backupWarn) : "",
       h("div", { class: "row footer-links" },
         h("button", { class: "link", title: this.info.path, onclick: () => this.switchLibrary() }, t("footer.switchLibrary")),

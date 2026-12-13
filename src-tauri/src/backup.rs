@@ -3,7 +3,8 @@
 //!
 //! Quando parte un giro (solo con l'app aperta, una destinazione alla volta):
 //! - dopo la manutenzione all'apertura e dopo ogni import;
-//! - ogni 15 minuti;
+//! - ogni 15 minuti (se il catalogo non è cambiato il giro è breve: niente
+//!   copia del catalogo, solo le copie di lavoro e le eliminazioni);
 //! - quando la destinazione torna raggiungibile (controllo ogni 60 secondi);
 //! - su richiesta ("Copia ora").
 //!
@@ -15,8 +16,9 @@ use photobackup::engine::Phase;
 use photobackup::{Destination, FsRemote, Options, Outcome, Remote, State};
 use photocore::{tr, Library};
 use serde::Serialize;
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
@@ -27,7 +29,13 @@ const EVERY: Duration = Duration::from_secs(15 * 60);
 const TICK: Duration = Duration::from_secs(60);
 /// Attesa massima dopo errori ripetuti.
 const MAX_BACKOFF: Duration = Duration::from_secs(3600);
-/// Oltre questi giorni senza una copia completa si avvisa, oltre gli altri
+/// Una destinazione che non risponde entro questo tempo (condivisione di
+/// rete bloccata) conta come non raggiungibile.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Attesa prima di riprovare una richiesta rimandata (un altro lavoro in
+/// corso).
+const RETRY_SOON: Duration = Duration::from_secs(5);
+/// Da questi giorni senza una copia completa si avvisa, da questi altri
 /// l'avviso diventa un allarme.
 const WARN_DAYS: i64 = 7;
 const ALARM_DAYS: i64 = 30;
@@ -44,8 +52,19 @@ struct Sched {
     last_try: HashMap<String, Instant>,
     /// Un'altra installazione scrive su queste destinazioni: serve conferma.
     take_over: HashMap<String, i64>,
-    /// Giro in corso: destinazione e avanzamento.
-    running: Option<(String, photobackup::Progress)>,
+    /// Destinazioni con un controllo di raggiungibilità ancora in corso
+    /// (bloccato oltre `PROBE_TIMEOUT`): non se ne avvia un altro.
+    probing: HashSet<String>,
+    /// Giro in corso.
+    running: Option<Running>,
+    /// Ultimo testo messo nel menu (si riscrive solo se cambia).
+    menu_text: String,
+}
+
+/// Giro in corso: destinazione e avanzamento.
+struct Running {
+    dest: String,
+    progress: photobackup::Progress,
 }
 
 #[derive(Default)]
@@ -67,9 +86,30 @@ impl Scheduler {
     }
 
     fn force(&self, id: &str, opts: Options) {
-        self.lock().forced.insert(id.to_string(), opts);
+        let mut s = self.lock();
+        // Due richieste per la stessa destinazione: le conferme si sommano.
+        let o = s.forced.entry(id.to_string()).or_default();
+        o.take_over |= opts.take_over;
+        o.confirm_deletes |= opts.confirm_deletes;
+        drop(s);
         self.wake.notify_all();
     }
+
+    fn running_dest(&self) -> Option<String> {
+        self.lock().running.as_ref().map(|r| r.dest.clone())
+    }
+}
+
+/// Livello dell'avviso sull'età della copia.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Age {
+    Ok,
+    /// Da 7 giorni senza copia completa (o da 1 se non ce n'è mai stata una).
+    Warn,
+    /// Da 30 giorni (dall'ultima copia completa, o dall'aggiunta della
+    /// destinazione se non ce n'è mai stata una).
+    Alarm,
 }
 
 /// Destinazione con lo stato che l'interfaccia mostra.
@@ -82,29 +122,28 @@ pub struct DestView {
     running: bool,
     /// Altra installazione sulla stessa copia: data del suo ultimo giro.
     take_over: Option<i64>,
-    /// "ok", "warn" (più di 7 giorni), "alarm" (più di 30 o mai).
-    age: &'static str,
+    age: Age,
 }
 
-fn age_level(d: &Destination, now: i64) -> &'static str {
+fn age_level(d: &Destination, now: i64) -> Age {
     let since = d.last_ok.unwrap_or(d.created_at);
     let days = (now - since) / 86_400;
     if days >= ALARM_DAYS {
-        "alarm"
+        Age::Alarm
     } else if days >= WARN_DAYS || (d.last_ok.is_none() && now - d.created_at > 86_400) {
-        "warn"
+        Age::Warn
     } else {
-        "ok"
+        Age::Ok
     }
 }
 
-fn remote_for(d: &Destination) -> anyhow::Result<Box<dyn Remote>> {
+fn remote_for(d: &Destination) -> anyhow::Result<Arc<dyn Remote>> {
     match d.kind.as_str() {
         "folder" => {
             let p = d
                 .folder()
                 .ok_or_else(|| anyhow::anyhow!("destinazione senza cartella"))?;
-            Ok(Box::new(FsRemote::new(p)))
+            Ok(Arc::new(FsRemote::new(p)))
         }
         k => anyhow::bail!("tipo di destinazione sconosciuto: {k}"),
     }
@@ -129,74 +168,146 @@ fn interval(d: &Destination) -> Duration {
     (TICK * 2u32.pow(exp)).min(MAX_BACKOFF)
 }
 
-/// Avvia il thread di pianificazione (una volta, all'avvio dell'app).
+/// Avvia il thread di pianificazione (una volta, all'avvio dell'app). Se
+/// non parte l'app funziona lo stesso, senza copia in sottofondo.
 pub fn start(app: &AppHandle) {
     let app = app.clone();
-    std::thread::Builder::new()
+    let spawned = std::thread::Builder::new()
         .name("copia-di-sicurezza".into())
-        .spawn(move || loop {
-            {
-                let state = app.state::<AppState>();
-                let s = state.backup.lock();
-                let pending = s.soon || !s.forced.is_empty();
-                if !pending {
-                    let _ = state.backup.wake.wait_timeout(s, TICK);
+        .spawn(move || {
+            let mut retry = false;
+            loop {
+                {
+                    let state = app.state::<AppState>();
+                    let s = state.backup.lock();
+                    let pending = s.soon || !s.forced.is_empty();
+                    // Sempre un'attesa: breve se c'è una richiesta rimandata,
+                    // nessuna per una richiesta nuova, un minuto altrimenti.
+                    let wait = if retry {
+                        Some(RETRY_SOON)
+                    } else if pending {
+                        None
+                    } else {
+                        Some(TICK)
+                    };
+                    if let Some(w) = wait {
+                        let _ = state.backup.wake.wait_timeout(s, w);
+                    }
                 }
+                // Un errore imprevisto in un giro non ferma la copia per
+                // sempre: si registra e si riprova al prossimo controllo.
+                retry = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tick(&app))) {
+                    Ok(r) => r,
+                    Err(_) => {
+                        log::error!("copia di sicurezza: errore imprevisto nel giro");
+                        let state = app.state::<AppState>();
+                        state.backup.lock().running = None;
+                        true
+                    }
+                };
             }
-            tick(&app);
-        })
-        .expect("thread della copia di sicurezza");
+        });
+    if let Err(e) = spawned {
+        log::error!("copia di sicurezza in sottofondo non avviata: {e}");
+    }
 }
 
-fn tick(app: &AppHandle) {
+/// La destinazione risponde entro `PROBE_TIMEOUT`? Il controllo gira in un
+/// thread a parte: un volume di rete bloccato non ferma le altre.
+fn probe(app: &AppHandle, d: &Destination, remote: &Arc<dyn Remote>) -> bool {
     let state = app.state::<AppState>();
+    if !state.backup.lock().probing.insert(d.id.clone()) {
+        // Il controllo precedente non è ancora tornato.
+        return false;
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let r = remote.clone();
+    let id = d.id.clone();
+    let app2 = app.clone();
+    let spawned = std::thread::Builder::new()
+        .name("copia-controllo".into())
+        .spawn(move || {
+            let ok = r.probe().is_ok();
+            app2.state::<AppState>().backup.lock().probing.remove(&id);
+            let _ = tx.send(ok);
+        });
+    if spawned.is_err() {
+        state.backup.lock().probing.remove(&d.id);
+        return false;
+    }
+    rx.recv_timeout(PROBE_TIMEOUT).unwrap_or(false)
+}
+
+/// Un controllo di tutte le destinazioni. Vero se una richiesta è stata
+/// rimandata (un altro lavoro in corso) e va ritentata presto.
+fn tick(app: &AppHandle) -> bool {
+    let state = app.state::<AppState>();
+    let usable = |l: &Arc<Library>| !l.is_closed() && !state.switching.load(Ordering::SeqCst);
     let lib = match state.lib_opt() {
-        Some(l) if !l.is_closed() && !state.switching.load(std::sync::atomic::Ordering::SeqCst) => {
-            l
+        Some(l) if usable(&l) => l,
+        _ => {
+            // Nessuna libreria utilizzabile: le richieste non valgono più.
+            let mut s = state.backup.lock();
+            s.soon = false;
+            s.forced.clear();
+            return false;
         }
-        _ => return,
     };
     {
         let mut s = state.backup.lock();
         if s.root.as_deref() != Some(lib.root.as_path()) {
             *s = Sched {
                 root: Some(lib.root.clone()),
+                menu_text: std::mem::take(&mut s.menu_text),
                 ..Default::default()
             };
         }
     }
-    let st = match State::open(&lib.root) {
-        Ok(s) => s,
-        Err(e) => {
-            log::warn!("stato della copia di sicurezza non apribile: {e:#}");
-            return;
+    // Nessuna destinazione mai aggiunta: niente da aprire né da creare.
+    let st = if photobackup::state::state_path(&lib.root).exists() {
+        match State::open(&lib.root) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                log::warn!("stato della copia di sicurezza non apribile: {e:#}");
+                None
+            }
         }
+    } else {
+        None
     };
-    let dests = match st.destinations() {
-        Ok(d) => d,
-        Err(e) => {
+    let dests = match st.as_ref().map(|s| s.destinations()) {
+        Some(Ok(d)) => d,
+        Some(Err(e)) => {
             log::warn!("destinazioni della copia di sicurezza: {e:#}");
-            return;
+            Vec::new()
         }
+        None => Vec::new(),
     };
-    let soon = std::mem::take(&mut state.backup.lock().soon);
+    let (soon, forced) = {
+        let mut s = state.backup.lock();
+        // Richieste per destinazioni che non ci sono più: si lasciano.
+        s.forced.retain(|id, _| dests.iter().any(|d| d.id == *id));
+        (std::mem::take(&mut s.soon), std::mem::take(&mut s.forced))
+    };
+    let mut deferred: HashMap<String, Options> = HashMap::new();
+    let mut soon_deferred = false;
     let mut changed = false;
-    for d in dests {
-        if lib.is_closed() {
-            return;
+    for d in &dests {
+        if !usable(&lib) {
+            break;
         }
-        let forced = state.backup.lock().forced.remove(&d.id);
-        if !d.enabled && forced.is_none() {
+        let asked = forced.get(&d.id).copied();
+        if !d.enabled && asked.is_none() {
             continue;
         }
-        let remote = match remote_for(&d) {
+        let remote = match remote_for(d) {
             Ok(r) => r,
             Err(e) => {
                 log::warn!("{}: {e:#}", d.name);
                 continue;
             }
         };
-        let reachable = remote.probe().is_ok();
+        let reachable = probe(app, d, &remote);
         let (was, last_try) = {
             let mut s = state.backup.lock();
             (
@@ -206,23 +317,61 @@ fn tick(app: &AppHandle) {
         };
         changed |= was != Some(reachable);
         if !reachable {
+            // L'interfaccia mostra "non raggiungibile": la richiesta
+            // dell'utente non resta in sospeso all'infinito.
             continue;
         }
-        let due = forced.is_some()
+        let due = asked.is_some()
             || soon
             || was == Some(false)
-            || last_try.is_none_or(|t| t.elapsed() >= interval(&d));
+            || last_try.is_none_or(|t| t.elapsed() >= interval(d));
         if !due {
             continue;
         }
-        let opts = forced.unwrap_or_default();
-        run_one(app, &lib, &st, &d, remote.as_ref(), opts);
-        changed = true;
+        let Some(st) = st.as_ref() else { continue };
+        match run_one(app, &lib, st, d, remote.as_ref(), asked.unwrap_or_default()) {
+            Started::Yes => changed = true,
+            Started::Busy => {
+                // Un altro lavoro (o la libreria in chiusura): si riprova.
+                if let Some(o) = asked {
+                    deferred.insert(d.id.clone(), o);
+                }
+                soon_deferred |= soon;
+            }
+        }
+    }
+    let retry = !deferred.is_empty() || soon_deferred;
+    {
+        let mut s = state.backup.lock();
+        for (id, o) in deferred {
+            let e = s.forced.entry(id).or_default();
+            e.take_over |= o.take_over;
+            e.confirm_deletes |= o.confirm_deletes;
+        }
+        s.soon |= soon_deferred;
     }
     if changed {
         let _ = app.emit("backup-status", ());
     }
-    crate::menu::set_backup_status(app, &status_line(&lib));
+    let text = status_line(&dests);
+    let update = {
+        let mut s = state.backup.lock();
+        let update = s.menu_text != text;
+        if update {
+            s.menu_text = text.clone();
+        }
+        update
+    };
+    if update {
+        crate::menu::set_backup_status(app, &text);
+    }
+    retry
+}
+
+enum Started {
+    Yes,
+    /// Non partito: un altro lavoro in corso o libreria in chiusura.
+    Busy,
 }
 
 fn run_one(
@@ -232,31 +381,39 @@ fn run_one(
     d: &Destination,
     remote: &dyn Remote,
     opts: Options,
-) {
+) -> Started {
     let state = app.state::<AppState>();
     let Some(job) = state.jobs.start(JobKind::Backup) else {
-        return;
+        return Started::Busy;
     };
+    // Ricontrollo dopo aver registrato il lavoro: un cambio di libreria
+    // iniziato nel frattempo ha già annullato e aspettato i lavori, senza
+    // vedere questo.
+    if lib.is_closed() || state.switching.load(Ordering::SeqCst) {
+        return Started::Busy;
+    }
     {
         let mut s = state.backup.lock();
         s.last_try.insert(d.id.clone(), Instant::now());
-        s.running = Some((
-            d.id.clone(),
-            photobackup::Progress {
+        s.running = Some(Running {
+            dest: d.id.clone(),
+            progress: photobackup::Progress {
                 phase: Phase::Snapshot,
                 done: 0,
                 total: 0,
                 bytes: 0,
             },
-        ));
+        });
     }
     let _ = app.emit("backup-status", ());
     let cancel = job.cancel_flag();
-    let mut last = Instant::now() - Duration::from_secs(1);
+    let mut last: Option<Instant> = None;
     let res = photobackup::run(lib, st, d, remote, opts, &cancel, &mut |p| {
-        state.backup.lock().running = Some((d.id.clone(), p.clone()));
-        if last.elapsed() >= Duration::from_millis(500) {
-            last = Instant::now();
+        if let Some(r) = state.backup.lock().running.as_mut() {
+            r.progress = p.clone();
+        }
+        if last.is_none_or(|t| t.elapsed() >= Duration::from_millis(500)) {
+            last = Some(Instant::now());
             let _ = app.emit(
                 "backup-progress",
                 ProgressEvent {
@@ -269,49 +426,52 @@ fn run_one(
             );
         }
     });
-    let mut s = state.backup.lock();
-    s.running = None;
-    s.take_over.remove(&d.id);
-    match res {
-        Ok(Outcome::Complete(r)) => {
-            log::info!(
-                "copia di sicurezza {}: {} originali, {} byte, {} eliminati",
-                d.name,
-                r.uploaded,
-                r.bytes,
-                r.deleted
-            );
-            if !r.damaged.is_empty() {
-                let _ = app.emit(
-                    "library-warning",
-                    tr!(BackupDamaged, count = r.damaged.len()),
+    let mut warning = None;
+    {
+        let mut s = state.backup.lock();
+        s.running = None;
+        s.take_over.remove(&d.id);
+        match &res {
+            Ok(Outcome::Complete(r)) => {
+                log::info!(
+                    "copia di sicurezza {}: {} originali, {} byte, {} eliminati{}",
+                    d.name,
+                    r.uploaded,
+                    r.bytes,
+                    r.deleted,
+                    if r.quick { " (giro breve)" } else { "" }
                 );
+                if !r.damaged.is_empty() {
+                    warning = Some(tr!(BackupDamaged, count = r.damaged.len()).to_string());
+                }
             }
+            Ok(Outcome::Cancelled(_)) => log::info!("copia di sicurezza {} interrotta", d.name),
+            Ok(Outcome::NeedsTakeOver { updated_at }) => {
+                s.take_over.insert(d.id.clone(), *updated_at);
+            }
+            Err(e) => log::warn!("copia di sicurezza {}: {e:#}", d.name),
         }
-        Ok(Outcome::Cancelled(_)) => log::info!("copia di sicurezza {} interrotta", d.name),
-        Ok(Outcome::NeedsTakeOver { updated_at }) => {
-            s.take_over.insert(d.id.clone(), updated_at);
-        }
-        Err(e) => log::warn!("copia di sicurezza {}: {e:#}", d.name),
     }
+    // Eventi fuori dal blocco: chi li riceve può chiedere lo stato.
+    if let Some(w) = warning {
+        let _ = app.emit("library-warning", w);
+    }
+    drop(job);
+    let _ = app.emit("backup-status", ());
+    Started::Yes
 }
 
 /// Riga di stato per il menu Opzioni.
-fn status_line(lib: &Library) -> String {
-    let Ok(st) = State::open(&lib.root) else {
-        return tr!(BackupStatusOff).to_string();
-    };
-    let dests: Vec<Destination> = st
-        .destinations()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|d| d.enabled)
-        .collect();
+fn status_line(dests: &[Destination]) -> String {
+    let dests: Vec<&Destination> = dests.iter().filter(|d| d.enabled).collect();
     if dests.is_empty() {
         return tr!(BackupStatusOff).to_string();
     }
-    // La destinazione copiata meno di recente.
-    match dests.iter().map(|d| d.last_ok).min().flatten() {
+    // La destinazione copiata meno di recente (mai copiata = la più vecchia).
+    if dests.iter().any(|d| d.last_ok.is_none()) {
+        return tr!(BackupStatusNever).to_string();
+    }
+    match dests.iter().filter_map(|d| d.last_ok).min() {
         Some(t) => {
             let when = chrono::DateTime::from_timestamp(t, 0)
                 .map(|d| {
@@ -326,47 +486,17 @@ fn status_line(lib: &Library) -> String {
     }
 }
 
-/// Cartella della copia dentro `parent`: `<Nome della libreria>.photoapp`,
-/// oppure la copia di questa libreria già presente, oppure un nome libero.
-fn mirror_dir(parent: &Path, lib: &Library, library_id: &str) -> anyhow::Result<PathBuf> {
-    let stem = lib
-        .root
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "PhotoApp".into());
-    for i in 1..=20 {
-        let name = if i == 1 {
-            format!("{stem}.photoapp")
-        } else {
-            format!("{stem} ({i}).photoapp")
-        };
-        let dir = parent.join(name);
-        if !dir.exists() {
-            return Ok(dir);
-        }
-        let marker = dir.join(photobackup::engine::MARKER);
-        let ours = std::fs::read(&marker)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-            .is_some_and(|m| m["library_id"] == library_id);
-        if ours {
-            return Ok(dir);
-        }
-    }
-    anyhow::bail!(tr!(BackupNoName))
-}
-
 fn views(app: &AppHandle, lib: &Library) -> anyhow::Result<Vec<DestView>> {
     let st = State::open(&lib.root)?;
+    let dests = st.destinations()?;
     let state = app.state::<AppState>();
     let s = state.backup.lock();
     let now = photobackup::state::now();
-    Ok(st
-        .destinations()?
+    Ok(dests
         .into_iter()
         .map(|d| DestView {
             reachable: s.reachable.get(&d.id).copied(),
-            running: s.running.as_ref().is_some_and(|(id, _)| *id == d.id),
+            running: s.running.as_ref().is_some_and(|r| r.dest == d.id),
             take_over: s.take_over.get(&d.id).copied(),
             age: age_level(&d, now),
             dest: d,
@@ -388,17 +518,16 @@ pub async fn backup_add_folder(app: AppHandle, path: String) -> R<Vec<DestView>>
     let res = blocking({
         let app = app.clone();
         move || {
-            let parent = std::fs::canonicalize(&path)?;
-            anyhow::ensure!(parent.is_dir(), tr!(BackupNotAFolder));
-            let root = std::fs::canonicalize(&lib.root)?;
-            // Mai dentro la libreria (la copia finirebbe nella copia), né la
-            // libreria dentro la copia.
-            anyhow::ensure!(!parent.starts_with(&root), tr!(BackupInsideLibrary));
             let library_id = lib.reader().library_id()?;
-            let dir = mirror_dir(&parent, &lib, &library_id)?;
+            let dir = photobackup::location::mirror_dir(
+                std::path::Path::new(&path),
+                &lib.root,
+                &library_id,
+            )?;
+            let parent = dir.parent().map(PathBuf::from).unwrap_or_default();
             let st = State::open(&lib.root)?;
-            let cfg = serde_json::json!({ "path": dir });
-            if !st.destinations()?.iter().any(|d| d.config == cfg) {
+            let cfg = photobackup::location::folder_config(&dir)?;
+            if !st.destinations()?.iter().any(|d| d.folder() == Some(dir.clone())) {
                 let name = parent
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
@@ -424,20 +553,20 @@ pub async fn backup_remove(app: AppHandle, id: String) -> R<Vec<DestView>> {
     let state = app.state::<AppState>();
     let lib = state.lib()?;
     // Se è in corso un giro su questa destinazione, si ferma prima.
-    let running = state
-        .backup
-        .lock()
-        .running
-        .as_ref()
-        .is_some_and(|(d, _)| *d == id);
+    let running = state.backup.running_dest().as_deref() == Some(id.as_str());
     if running {
         state.jobs.cancel(JobKind::Backup);
     }
     blocking(move || {
-        if running {
-            app.state::<AppState>()
+        if running
+            && !app
+                .state::<AppState>()
                 .jobs
-                .wait_idle(Duration::from_secs(30));
+                .wait_kind_idle(JobKind::Backup, Duration::from_secs(30))
+        {
+            // Il giro non si è ancora fermato: toglierla ora lascerebbe il
+            // giro a scrivere su una destinazione cancellata.
+            anyhow::bail!(tr!(LibraryBusy));
         }
         State::open(&lib.root)?.remove_destination(&id)?;
         views(&app, &lib)
@@ -450,13 +579,7 @@ pub async fn backup_set_enabled(app: AppHandle, id: String, enabled: bool) -> R<
     let lib = app.state::<AppState>().lib()?;
     if !enabled {
         let state = app.state::<AppState>();
-        if state
-            .backup
-            .lock()
-            .running
-            .as_ref()
-            .is_some_and(|(d, _)| *d == id)
-        {
+        if state.backup.running_dest().as_deref() == Some(id.as_str()) {
             state.jobs.cancel(JobKind::Backup);
         }
     }
@@ -477,33 +600,44 @@ pub async fn backup_set_cloud(app: AppHandle, id: String, cloud: bool) -> R<Vec<
     .await
 }
 
-/// "Copia ora": un giro subito (tutte le destinazioni se `id` manca), con
-/// le conferme date dall'utente (subentro, eliminazioni sospese).
+/// "Copia ora": un giro subito. Con `id`, su quella destinazione e con le
+/// conferme date dall'utente (subentro, eliminazioni sospese); senza, su
+/// tutte quelle attive e senza conferme. Errore se non ce n'è nessuna.
 #[tauri::command]
-pub fn backup_run_now(
+pub async fn backup_run_now(
     app: AppHandle,
     id: Option<String>,
     take_over: bool,
     confirm_deletes: bool,
 ) -> R<()> {
-    let state = app.state::<AppState>();
-    let lib = state.lib()?;
+    let lib = app.state::<AppState>().lib()?;
     let opts = Options {
         take_over,
         confirm_deletes,
     };
-    match id {
-        Some(id) => state.backup.force(&id, opts),
-        None => {
-            let st = State::open(&lib.root).map_err(crate::e)?;
-            for d in st.destinations().map_err(crate::e)? {
-                if d.enabled {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        match id {
+            Some(id) => state.backup.force(&id, opts),
+            None => {
+                let dests: Vec<Destination> = if photobackup::state::state_path(&lib.root).exists() {
+                    State::open(&lib.root)?
+                        .destinations()?
+                        .into_iter()
+                        .filter(|d| d.enabled)
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                anyhow::ensure!(!dests.is_empty(), tr!(BackupNoDestinations));
+                for d in dests {
                     state.backup.force(&d.id, Options::default());
                 }
             }
         }
-    }
-    Ok(())
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -530,6 +664,8 @@ mod tests {
             failures,
             remaining: None,
             pending_deletes: 0,
+            catalog_mark: None,
+            checked_at: None,
         }
     }
 
@@ -545,12 +681,19 @@ mod tests {
     fn stale_copies_warn_then_alarm() {
         let day = 86_400;
         let now = 100 * day;
-        assert_eq!(age_level(&dest(0, Some(now - day), 0), now), "ok");
-        assert_eq!(age_level(&dest(0, Some(now - 8 * day), 0), now), "warn");
-        assert_eq!(age_level(&dest(0, Some(now - 31 * day), 0), now), "alarm");
+        assert_eq!(age_level(&dest(0, Some(now - day), 0), now), Age::Ok);
+        assert_eq!(age_level(&dest(0, Some(now - 8 * day), 0), now), Age::Warn);
+        assert_eq!(age_level(&dest(0, Some(now - 31 * day), 0), now), Age::Alarm);
         // Mai riuscita: avviso dopo un giorno, allarme dopo 30.
-        assert_eq!(age_level(&dest(0, None, now - 3600), now), "ok");
-        assert_eq!(age_level(&dest(0, None, now - 2 * day), now), "warn");
-        assert_eq!(age_level(&dest(0, None, now - 40 * day), now), "alarm");
+        assert_eq!(age_level(&dest(0, None, now - 3600), now), Age::Ok);
+        assert_eq!(age_level(&dest(0, None, now - 2 * day), now), Age::Warn);
+        assert_eq!(age_level(&dest(0, None, now - 40 * day), now), Age::Alarm);
+    }
+
+    #[test]
+    fn menu_status_shows_the_oldest_copy() {
+        assert_eq!(status_line(&[]), tr!(BackupStatusOff).to_string());
+        let never = [dest(0, Some(10), 0), dest(0, None, 0)];
+        assert_eq!(status_line(&never), tr!(BackupStatusNever).to_string());
     }
 }

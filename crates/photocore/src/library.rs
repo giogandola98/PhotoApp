@@ -75,6 +75,8 @@ pub struct Library {
     /// ne è stata aperta un'altra sulla stessa cartella): alla fine non
     /// chiude la sessione, che ora è di quella nuova.
     abandoned: AtomicBool,
+    /// Valore casuale scelto all'apertura (vedi `catalog_mark`).
+    session: u64,
 }
 
 /// Fine di un'analisi dei volti, comunque vada: i volti eliminati non si
@@ -181,6 +183,12 @@ impl Library {
         // lo saprà (vedi `is_closed`).
         let generation = catalog_generation(&root);
         let path = root.join("library.db");
+        // Una copia di sicurezza ancora senza catalogo (primo giro non
+        // finito) non si apre: diventerebbe una libreria vuota con gli
+        // originali sparsi.
+        if root.join(BACKUP_MARKER).exists() && !path.exists() {
+            anyhow::bail!("{}", tr!(BackupMirrorIncomplete));
+        }
         let db = Db::open(&path).context(tr!(OpeningCatalog))?;
         detach_backup_mirror(&root, &db)?;
         // Prima di ogni altra attività (nessun lettore ancora aperto): un
@@ -216,7 +224,20 @@ impl Library {
             closed: AtomicBool::new(false),
             generation,
             abandoned: AtomicBool::new(false),
+            session: {
+                // Casuale per ogni apertura (vedi `catalog_mark`).
+                use std::hash::{BuildHasher, Hasher};
+                std::collections::hash_map::RandomState::new().build_hasher().finish()
+            },
         })
+    }
+
+    /// Impronta dello stato del catalogo: cambia a ogni scrittura fatta da
+    /// questa istanza (e a ogni apertura). Due valori uguali vogliono dire
+    /// catalogo non cambiato nel frattempo; scritture di altri processi
+    /// sulla stessa libreria non si vedono (non ce ne sono: vedi `lock`).
+    pub fn catalog_mark(&self) -> String {
+        format!("{:016x}:{}", self.session, self.db().total_changes())
     }
 
     /// Lavori da fare dopo l'apertura, da chiamare in background (l'apertura
@@ -308,7 +329,7 @@ impl Library {
             return Err(e);
         }
         drop(src);
-        if let Err(e) = crate::db::check_integrity(dest) {
+        if let Err(e) = crate::db::check_integrity(dest, true) {
             let _ = std::fs::remove_file(dest);
             return Err(e);
         }
@@ -3108,8 +3129,13 @@ fn detach_backup_mirror(root: &Path, db: &Db) -> Result<()> {
         return Ok(());
     }
     let id = db.reset_library_id()?;
-    std::fs::rename(&marker, root.join(BACKUP_MARKER_DETACHED))?;
-    crate::store::sync_dir(root);
+    // Il nuovo id basta a staccarla (la copia rifiuta una libreria diversa):
+    // se il marcatore non si può rinominare (disco di sola lettura) la
+    // libreria si apre lo stesso e ci si riprova alla prossima apertura.
+    match std::fs::rename(&marker, root.join(BACKUP_MARKER_DETACHED)) {
+        Ok(()) => crate::store::sync_dir(root),
+        Err(e) => log::warn!("marcatore della copia non rinominato: {e}"),
+    }
     log::warn!("copia di sicurezza aperta come libreria: staccata (nuovo id {id})");
     Ok(())
 }

@@ -1,13 +1,20 @@
 //! Stato della copia di sicurezza, in `<libreria>/backup/state.db`: fuori
 //! dal catalogo (non entra nei suoi backup e non si sfasa dopo un
-//! ripristino). È una cache di ciò che c'è sulla destinazione: se si perde,
-//! si ricostruisce adottando la copia esistente.
+//! ripristino). Contiene le destinazioni configurate, lo storico dei giri e
+//! l'elenco di ciò che è già copiato e verificato. Se si perde, le
+//! destinazioni vanno riaggiunte: la copia esistente si riconosce (il
+//! primo giro chiede di subentrare, perché l'identificativo `writer` è
+//! nuovo) e i file già presenti e identici si adottano senza ricaricarli.
 
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+
+/// Versione dello schema di `state.db` (`PRAGMA user_version`): una
+/// versione più nuova, scritta da un'app più recente, non si apre.
+const STATE_VERSION: i64 = 1;
 
 const SCHEMA: &str = r#"
 PRAGMA journal_mode = WAL;
@@ -27,7 +34,12 @@ CREATE TABLE IF NOT EXISTS destinations (
     failures      INTEGER NOT NULL DEFAULT 0,
     remaining     INTEGER,                -- originali ancora da copiare
     -- Eliminazioni sospese in attesa di conferma (troppe in un giro).
-    pending_deletes INTEGER NOT NULL DEFAULT 0
+    pending_deletes INTEGER NOT NULL DEFAULT 0,
+    -- Impronta del catalogo copiato per ultimo (vedi `Library::catalog_mark`):
+    -- se non è cambiato e la copia è completa, il giro non lo ricarica.
+    catalog_mark  TEXT,
+    -- Ultimo controllo degli originali presenti sulla destinazione.
+    checked_at    INTEGER
 );
 CREATE TABLE IF NOT EXISTS objects (
     dest_id       TEXT NOT NULL REFERENCES destinations(id) ON DELETE CASCADE,
@@ -71,8 +83,27 @@ pub struct Destination {
     pub failures: i64,
     pub remaining: Option<i64>,
     pub pending_deletes: i64,
+    #[serde(skip)]
+    pub catalog_mark: Option<String>,
+    #[serde(skip)]
+    pub checked_at: Option<i64>,
 }
 
+/// Come è finito un giro (vedi [`State::run_ended`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunEnd<'a> {
+    /// Tutto copiato e verificato: la copia è aggiornata.
+    Complete,
+    /// Arrivato in fondo, ma qualcosa non è copiato (codice per
+    /// l'interfaccia). Non fa scattare le attese tra i tentativi, ma la
+    /// copia non conta come aggiornata.
+    Incomplete(&'a str),
+    /// Fermato dall'utente o dalla chiusura dell'app: non è un errore.
+    Cancelled,
+    /// Serve la conferma per subentrare: non è un errore della destinazione.
+    TakeOver,
+    Failed(&'a str),
+}
 impl Destination {
     /// Cartella della copia per una destinazione `folder`.
     pub fn folder(&self) -> Option<PathBuf> {
@@ -87,6 +118,15 @@ pub struct Object {
     pub hash: String,
     pub stamp: Option<String>,
     pub missing_since: Option<i64>,
+}
+
+/// Oggetto da registrare come copiato (vedi [`State::mark_done_many`]).
+#[derive(Debug, Clone)]
+pub struct Done {
+    pub name: String,
+    pub size: u64,
+    pub hash: String,
+    pub stamp: Option<String>,
 }
 
 pub struct State {
@@ -116,14 +156,22 @@ impl State {
     pub fn open_at(path: &Path) -> Result<Self> {
         let conn = Connection::open(path)?;
         conn.busy_timeout(std::time::Duration::from_secs(10))?;
+        let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        anyhow::ensure!(
+            v <= STATE_VERSION,
+            "stato della copia di sicurezza di una versione più recente ({v})"
+        );
         conn.execute_batch(SCHEMA)?;
-        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
-        let s = Self { conn };
-        if s.meta("writer")?.is_none() {
-            let id = new_id(&s.conn)?;
-            s.set_meta("writer", &id)?;
-        }
-        Ok(s)
+        conn.execute_batch(&format!(
+            "PRAGMA foreign_keys = ON; PRAGMA user_version = {STATE_VERSION};"
+        ))?;
+        // Se l'app e il comando `photobackup` aprono insieme per la prima
+        // volta, vince il primo identificativo scritto e lo leggono entrambi.
+        conn.execute(
+            "INSERT OR IGNORE INTO meta VALUES ('writer', lower(hex(randomblob(16))))",
+            [],
+        )?;
+        Ok(Self { conn })
     }
 
     fn meta(&self, key: &str) -> Result<Option<String>> {
@@ -131,14 +179,6 @@ impl State {
             .conn
             .query_row("SELECT value FROM meta WHERE key=?1", [key], |r| r.get(0))
             .optional()?)
-    }
-
-    fn set_meta(&self, key: &str, v: &str) -> Result<()> {
-        self.conn.execute(
-            "INSERT INTO meta VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            params![key, v],
-        )?;
-        Ok(())
     }
 
     /// Identificativo di questa installazione per questa libreria: si scrive
@@ -165,11 +205,14 @@ impl State {
 
     fn row(r: &rusqlite::Row) -> rusqlite::Result<Destination> {
         let config: String = r.get(3)?;
+        let config = serde_json::from_str(&config).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(3, rusqlite::types::Type::Text, Box::new(e))
+        })?;
         Ok(Destination {
             id: r.get(0)?,
             kind: r.get(1)?,
             name: r.get(2)?,
-            config: serde_json::from_str(&config).unwrap_or(serde_json::Value::Null),
+            config,
             cloud: r.get(4)?,
             enabled: r.get(5)?,
             created_at: r.get(6)?,
@@ -179,11 +222,13 @@ impl State {
             failures: r.get(10)?,
             remaining: r.get(11)?,
             pending_deletes: r.get(12)?,
+            catalog_mark: r.get(13)?,
+            checked_at: r.get(14)?,
         })
     }
 
     const COLS: &'static str = "id, kind, name, config, cloud, enabled, created_at, last_ok,
-        last_error, last_error_at, failures, remaining, pending_deletes";
+        last_error, last_error_at, failures, remaining, pending_deletes, catalog_mark, checked_at";
 
     pub fn destinations(&self) -> Result<Vec<Destination>> {
         let mut st = self.conn.prepare(&format!(
@@ -232,9 +277,28 @@ impl State {
     }
 
     pub fn objects(&self, dest: &str) -> Result<HashMap<String, Object>> {
-        let mut st = self.conn.prepare(
-            "SELECT name, size, hash, stamp, missing_since FROM objects WHERE dest_id=?1",
+        self.objects_where(dest, "")
+    }
+
+    /// Solo le copie di lavoro e gli oggetti già segnati come mancanti:
+    /// quanto serve a un giro in cui il catalogo non è cambiato.
+    pub fn objects_light(&self, dest: &str) -> Result<HashMap<String, Object>> {
+        self.objects_where(dest, "AND (name LIKE 'edits/%' OR missing_since IS NOT NULL)")
+    }
+
+    pub fn object_count(&self, dest: &str) -> Result<u64> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM objects WHERE dest_id=?1",
+            [dest],
+            |r| r.get(0),
         )?;
+        Ok(n as u64)
+    }
+
+    fn objects_where(&self, dest: &str, filter: &str) -> Result<HashMap<String, Object>> {
+        let mut st = self.conn.prepare(&format!(
+            "SELECT name, size, hash, stamp, missing_since FROM objects WHERE dest_id=?1 {filter}"
+        ))?;
         let v = st
             .query_map([dest], |r| {
                 Ok((
@@ -260,11 +324,60 @@ impl State {
         hash: &str,
         stamp: Option<&str>,
     ) -> Result<()> {
+        self.mark_done_many(
+            dest,
+            &[Done {
+                name: name.to_string(),
+                size,
+                hash: hash.to_string(),
+                stamp: stamp.map(str::to_string),
+            }],
+        )
+    }
+
+    /// Più oggetti copiati e verificati, in una sola transazione.
+    pub fn mark_done_many(&self, dest: &str, items: &[Done]) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        {
+            let mut st = tx.prepare_cached(
+                "INSERT INTO objects(dest_id, name, size, hash, stamp, done_at) VALUES (?1,?2,?3,?4,?5,?6)
+                 ON CONFLICT(dest_id, name) DO UPDATE SET size=excluded.size, hash=excluded.hash,
+                   stamp=excluded.stamp, done_at=excluded.done_at, missing_since=NULL",
+            )?;
+            let t = now();
+            for d in items {
+                st.execute(params![dest, d.name, d.size as i64, d.hash, d.stamp, t])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Dimentica gli oggetti indicati (non più sulla destinazione).
+    pub fn forget_many(&self, dest: &str, names: &[String]) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        {
+            let mut st = tx.prepare_cached("DELETE FROM objects WHERE dest_id=?1 AND name=?2")?;
+            for n in names {
+                st.execute(params![dest, n])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn set_catalog_mark(&self, dest: &str, mark: Option<&str>) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO objects(dest_id, name, size, hash, stamp, done_at) VALUES (?1,?2,?3,?4,?5,?6)
-             ON CONFLICT(dest_id, name) DO UPDATE SET size=excluded.size, hash=excluded.hash,
-               stamp=excluded.stamp, done_at=excluded.done_at, missing_since=NULL",
-            params![dest, name, size as i64, hash, stamp, now()],
+            "UPDATE destinations SET catalog_mark=?2 WHERE id=?1",
+            params![dest, mark],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_checked(&self, dest: &str, at: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE destinations SET checked_at=?2 WHERE id=?1",
+            params![dest, at],
         )?;
         Ok(())
     }
@@ -297,6 +410,10 @@ impl State {
     pub fn forget_all(&self, dest: &str) -> Result<()> {
         self.conn
             .execute("DELETE FROM objects WHERE dest_id=?1", [dest])?;
+        self.conn.execute(
+            "UPDATE destinations SET catalog_mark=NULL, checked_at=NULL WHERE id=?1",
+            [dest],
+        )?;
         Ok(())
     }
 
@@ -309,13 +426,14 @@ impl State {
         // Si tiene la storia degli ultimi 200 giri per destinazione.
         self.conn.execute(
             "DELETE FROM runs WHERE dest_id=?1 AND id NOT IN
-               (SELECT id FROM runs WHERE dest_id=?1 ORDER BY started_at DESC LIMIT 200)",
+               (SELECT id FROM runs WHERE dest_id=?1 ORDER BY id DESC LIMIT 200)",
             [dest],
         )?;
         Ok(id)
     }
 
-    /// Fine di un giro: `error` se non è andato a buon fine (anche annullato).
+    /// Fine di un giro. `remaining`: originali ancora da copiare, `None` se
+    /// il giro si è fermato prima di contarli (resta il valore di prima).
     #[allow(clippy::too_many_arguments)]
     pub fn run_ended(
         &self,
@@ -325,13 +443,18 @@ impl State {
         bytes: u64,
         deleted: u64,
         remaining: Option<u64>,
-        error: Option<&str>,
-        complete: bool,
+        end: RunEnd,
     ) -> Result<()> {
         let t = now();
+        let run_error = match end {
+            RunEnd::Complete => None,
+            RunEnd::Incomplete(c) | RunEnd::Failed(c) => Some(c),
+            RunEnd::Cancelled => Some("cancelled"),
+            RunEnd::TakeOver => Some("take_over"),
+        };
         self.conn.execute(
             "UPDATE runs SET ended_at=?2, uploaded=?3, bytes=?4, deleted=?5, error=?6 WHERE id=?1",
-            params![run, t, uploaded as i64, bytes as i64, deleted as i64, error],
+            params![run, t, uploaded as i64, bytes as i64, deleted as i64, run_error],
         )?;
         if let Some(r) = remaining {
             self.conn.execute(
@@ -339,16 +462,26 @@ impl State {
                 params![dest, r as i64],
             )?;
         }
-        if complete {
-            self.conn.execute(
-                "UPDATE destinations SET last_ok=?2, last_error=NULL, last_error_at=NULL, failures=0 WHERE id=?1",
-                params![dest, t],
-            )?;
-        } else if let Some(e) = error {
-            self.conn.execute(
-                "UPDATE destinations SET last_error=?2, last_error_at=?3, failures=failures+1 WHERE id=?1",
-                params![dest, e, t],
-            )?;
+        match end {
+            RunEnd::Complete => {
+                self.conn.execute(
+                    "UPDATE destinations SET last_ok=?2, last_error=NULL, last_error_at=NULL, failures=0 WHERE id=?1",
+                    params![dest, t],
+                )?;
+            }
+            RunEnd::Incomplete(e) => {
+                self.conn.execute(
+                    "UPDATE destinations SET last_error=?2, last_error_at=?3, failures=0 WHERE id=?1",
+                    params![dest, e, t],
+                )?;
+            }
+            RunEnd::Failed(e) => {
+                self.conn.execute(
+                    "UPDATE destinations SET last_error=?2, last_error_at=?3, failures=failures+1 WHERE id=?1",
+                    params![dest, e, t],
+                )?;
+            }
+            RunEnd::Cancelled | RunEnd::TakeOver => {}
         }
         Ok(())
     }
@@ -395,15 +528,30 @@ mod tests {
             None
         );
         let run = s.run_started(&d.id).unwrap();
-        s.run_ended(run, &d.id, 1, 3, 0, Some(0), Some("rete"), false)
+        s.run_ended(run, &d.id, 1, 3, 0, Some(0), RunEnd::Failed("rete"))
             .unwrap();
         let d2 = s.destination(&d.id).unwrap().unwrap();
         assert_eq!((d2.failures, d2.last_error.as_deref()), (1, Some("rete")));
         let run = s.run_started(&d.id).unwrap();
-        s.run_ended(run, &d.id, 0, 0, 0, Some(0), None, true)
+        s.run_ended(run, &d.id, 0, 0, 0, Some(0), RunEnd::Complete)
             .unwrap();
         let d3 = s.destination(&d.id).unwrap().unwrap();
         assert!(d3.last_ok.is_some() && d3.failures == 0 && d3.last_error.is_none());
+        // Incompleto: niente "ultimo giro riuscito" nuovo, niente attese.
+        let ok = d3.last_ok;
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let run = s.run_started(&d.id).unwrap();
+        s.run_ended(run, &d.id, 0, 0, 0, Some(2), RunEnd::Incomplete("incomplete"))
+            .unwrap();
+        let d4 = s.destination(&d.id).unwrap().unwrap();
+        assert_eq!((d4.last_ok, d4.failures, d4.remaining), (ok, 0, Some(2)));
+        // Subentro e annullamento non sono errori; `None` non tocca `remaining`.
+        for end in [RunEnd::TakeOver, RunEnd::Cancelled] {
+            let run = s.run_started(&d.id).unwrap();
+            s.run_ended(run, &d.id, 0, 0, 0, None, end).unwrap();
+        }
+        let d5 = s.destination(&d.id).unwrap().unwrap();
+        assert_eq!((d5.failures, d5.remaining), (0, Some(2)));
         // Stesso writer alla riapertura.
         drop(s);
         let s = State::open(dir.path()).unwrap();

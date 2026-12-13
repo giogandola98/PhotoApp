@@ -3,42 +3,73 @@
 //! Formato "specchio" (cartella non cifrata): la destinazione è una libreria
 //! apribile, `<Nome>.photoapp/` con
 //! - `originals/ab/<hash>`: i byte memorizzati, identici a quelli locali;
-//! - `library.db`: catalogo, sostituito solo alla fine di un giro completo;
-//! - `backups/library-<UTC>.db`: catalogo di ogni giro (conservazione a scalare);
+//! - `library.db`: catalogo, scritto alla fine di ogni giro che arriva in
+//!   fondo (se il giro non ha copiato tutto, il marcatore lo dice con
+//!   `complete: false` e il catalogo può citare originali non ancora qui);
+//! - `backups/library-<UTC>.db`: un catalogo al giorno (conservazione a scalare);
 //! - `edits/`: copie di lavoro degli editor esterni;
 //! - `photoapp-backup.json`: il marcatore.
 //!
 //! Regole di sicurezza:
 //! - si scrive solo in una cartella vuota o con il marcatore di questa
-//!   libreria e di questa installazione (subentrare va chiesto);
-//! - ogni originale si verifica prima di copiarlo (un file rovinato non va a
-//!   sostituire nulla) e si rilegge dopo averlo scritto;
+//!   libreria e di questa installazione (subentrare va chiesto); una copia
+//!   che c'era e non si trova più non si rifà da capo senza conferma (può
+//!   essere un disco non collegato, con al suo posto una cartella vuota);
+//! - ogni originale si verifica prima o durante la copia (un file rovinato
+//!   non va a sostituire nulla) e si rilegge dopo averlo scritto; si
+//!   registra come copiato solo dopo che è durevole sulla destinazione;
 //! - un originale che non è più nella libreria si cancella dalla copia solo
-//!   dopo 30 giorni, mai in un giro con originali rovinati, e mai troppi in
-//!   una volta senza conferma.
+//!   dopo 30 giorni, mai finché il file è ancora sul disco locale, mai in un
+//!   giro con originali rovinati, e mai troppi in una volta senza conferma;
+//! - una volta al giorno si controlla che i file creduti copiati ci siano
+//!   ancora sulla destinazione (con la dimensione giusta).
+//!
+//! Prestazioni: se il catalogo non è cambiato dall'ultimo giro completo
+//! (vedi `Library::catalog_mark`) non si rifà la sua copia né la si
+//! ricarica; gli originali si rendono durevoli a blocchi (una barriera ogni
+//! [`BATCH_FILES`] file o [`BATCH_BYTES`] byte) invece che uno per uno.
 
-use crate::remote::Remote;
-use crate::state::{now, Destination, State};
-use anyhow::{bail, Context, Result};
+use crate::remote::{Remote, TEMP_PREFIX};
+use crate::state::{now, Destination, Done, RunEnd, State};
+use anyhow::{bail, Result};
 use photocore::store::{is_valid_hash, Codec, Damage};
 use photocore::Library;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Nome del marcatore nella destinazione (lo stesso che una libreria
 /// riconosce e "stacca" se la copia viene aperta).
 pub const MARKER: &str = photocore::library::BACKUP_MARKER;
+/// Marcatore di una copia aperta come libreria (e quindi staccata).
+const MARKER_DETACHED: &str = photocore::library::BACKUP_MARKER_DETACHED;
+/// Il marcatore si legge da una destinazione non fidata: oltre questa
+/// dimensione non è nostro.
+const MARKER_MAX: u64 = 64 * 1024;
 /// Versione del formato della copia.
 pub const FORMAT: u32 = 1;
 /// Dopo quanto un originale tolto dalla libreria sparisce anche dalla copia.
 pub const DELETE_AFTER_SECS: i64 = 30 * 86_400;
 /// Oltre questa quota (o [`MASS_DELETE_MAX`]) di originali spariti in un
 /// solo giro non si segna nulla senza conferma: può essere un catalogo
-/// sbagliato, non migliaia di eliminazioni volute.
+/// sbagliato, non migliaia di eliminazioni volute. Sotto [`MASS_DELETE_MIN`]
+/// la conferma non serve mai (librerie piccole).
 pub const MASS_DELETE_FRACTION: f64 = 0.05;
 pub const MASS_DELETE_MAX: usize = 500;
+pub const MASS_DELETE_MIN: usize = 20;
+/// Originali scritti tra una barriera di durabilità e l'altra.
+pub const BATCH_FILES: usize = 256;
+pub const BATCH_BYTES: u64 = 256 << 20;
+/// Ogni quanto si controllano i file presenti sulla destinazione.
+pub const CHECK_EVERY_SECS: i64 = 86_400;
+/// Un catalogo in `backups/` al massimo ogni tanto (la conservazione ne
+/// tiene comunque uno al giorno).
+pub const SNAPSHOT_EVERY_SECS: i64 = 20 * 3600;
+
+/// Byte letti a ogni passo dalle sorgenti locali.
+const CHUNK: usize = 1 << 20;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Marker {
@@ -47,8 +78,9 @@ pub struct Marker {
     pub library_id: String,
     pub destination_id: String,
     pub writer: String,
-    /// Falso durante un giro: la copia può avere originali più nuovi di
-    /// `library.db`, che però resta coerente con sé stesso.
+    /// Vero solo dopo un giro che ha copiato tutto: durante un giro, e dopo
+    /// uno che ha lasciato indietro qualcosa, la copia può avere originali
+    /// più nuovi di `library.db` o mancare di qualcuno che il catalogo cita.
     pub complete: bool,
     pub updated_at: i64,
     pub app_version: String,
@@ -57,7 +89,8 @@ pub struct Marker {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Options {
     /// L'utente ha confermato di subentrare a un'altra installazione che
-    /// scriveva su questa destinazione.
+    /// scriveva su questa destinazione, o di rifare da capo una copia che
+    /// non si trova più.
     pub take_over: bool,
     /// L'utente ha confermato le eliminazioni sospese (troppe in un giro).
     pub confirm_deletes: bool,
@@ -91,15 +124,32 @@ pub struct Report {
     pub damaged: Vec<String>,
     /// Originali ancora da copiare (giro interrotto o saltati).
     pub remaining: u64,
+    /// File non copiati per un errore locale (lettura, nome non valido):
+    /// si riprovano al prossimo giro.
+    pub failed: u64,
     /// Oggetti eliminati dalla copia in questo giro.
     pub deleted: u64,
     /// Originali spariti dalla libreria in attesa di conferma (troppi).
     pub held_deletes: u64,
+    /// Giro breve: catalogo non cambiato, niente da copiare.
+    pub quick: bool,
+    /// `remaining` è stato contato (il giro è arrivato agli originali, o
+    /// non c'era niente da copiare).
+    #[serde(skip)]
+    pub counted: bool,
+}
+
+impl Report {
+    /// Tutto copiato e verificato.
+    pub fn is_complete(&self) -> bool {
+        self.remaining == 0 && self.failed == 0 && self.damaged.is_empty()
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum Outcome {
+    /// Arrivato in fondo: vedi [`Report::is_complete`].
     Complete(Report),
     Cancelled(Report),
     /// Un'altra installazione (o una copia della libreria) scrive qui.
@@ -108,8 +158,9 @@ pub enum Outcome {
     },
 }
 
-/// Errori che l'interfaccia spiega a parte.
-#[derive(Debug)]
+/// Errori che l'interfaccia spiega a parte: il codice (vedi [`BackupError::code`])
+/// è quello che finisce in `last_error` e che l'interfaccia traduce.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackupError {
     /// Cartella non vuota e senza marcatore: non è una copia di PhotoApp.
     NotEmpty,
@@ -117,21 +168,58 @@ pub enum BackupError {
     OtherLibrary,
     /// Formato della copia più nuovo di questa versione.
     TooNew,
+    /// Marcatore illeggibile o troppo grande.
+    BadMarker,
+    /// La copia c'era e non si trova più (disco diverso, cartella vuota al
+    /// posto del disco non collegato, copia cancellata): serve conferma.
+    Missing,
+    /// La copia è stata aperta come libreria e da allora è a sé.
+    Detached,
+    /// La destinazione non è raggiungibile (disco non collegato, rete).
+    Unreachable,
+    /// L'identificativo della libreria è cambiato durante il giro.
+    LibraryChanged,
+}
+
+impl BackupError {
+    pub fn code(self) -> &'static str {
+        match self {
+            BackupError::NotEmpty => "not_empty",
+            BackupError::OtherLibrary => "other_library",
+            BackupError::TooNew => "too_new",
+            BackupError::BadMarker => "bad_marker",
+            BackupError::Missing => "missing",
+            BackupError::Detached => "detached",
+            BackupError::Unreachable => "unreachable",
+            BackupError::LibraryChanged => "library_changed",
+        }
+    }
 }
 
 impl std::fmt::Display for BackupError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            BackupError::NotEmpty => "not_empty",
-            BackupError::OtherLibrary => "other_library",
-            BackupError::TooNew => "too_new",
-        })
+        f.write_str(self.code())
     }
 }
 impl std::error::Error for BackupError {}
 
+/// Codice per l'interfaccia di un errore del giro: quello di
+/// [`BackupError`] se c'è, altrimenti il testo dell'errore.
+pub fn error_code(e: &anyhow::Error) -> String {
+    match e.downcast_ref::<BackupError>() {
+        Some(b) => b.code().to_string(),
+        None => format!("{e:#}"),
+    }
+}
+
 fn original_name(hash: &str) -> String {
     format!("originals/{}/{hash}", &hash[..2])
+}
+
+/// Hash dell'originale dal suo nome nella copia.
+fn original_hash(name: &str) -> Option<&str> {
+    let h = name.strip_prefix("originals/")?.get(3..)?;
+    is_valid_hash(h).then_some(h)
 }
 
 /// Stampo di un originale: se cambia (ricompressione, riparazione) va
@@ -166,7 +254,15 @@ fn snapshot_blobs(snapshot: &Path) -> Result<Vec<Blob>> {
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(v.into_iter().filter(|b| is_valid_hash(&b.hash)).collect())
+    let all = v.len();
+    let v: Vec<Blob> = v.into_iter().filter(|b| is_valid_hash(&b.hash)).collect();
+    if v.len() < all {
+        log::warn!(
+            "copia di sicurezza: {} originali con hash non valido nel catalogo, saltati",
+            all - v.len()
+        );
+    }
+    Ok(v)
 }
 
 fn library_id_of(snapshot: &Path) -> Result<String> {
@@ -182,18 +278,23 @@ fn library_id_of(snapshot: &Path) -> Result<String> {
 }
 
 fn read_marker(remote: &dyn Remote) -> Result<Option<Marker>> {
-    if remote.stat(MARKER)?.is_none() {
-        return Ok(None);
+    match remote.stat(MARKER)? {
+        None => return Ok(None),
+        Some(n) if n > MARKER_MAX => return Err(BackupError::BadMarker.into()),
+        Some(_) => {}
     }
     let mut buf = Vec::new();
     remote.get(MARKER, &mut buf)?;
-    let m: serde_json::Value = serde_json::from_slice(&buf).context("marcatore illeggibile")?;
+    let m: serde_json::Value =
+        serde_json::from_slice(&buf).map_err(|_| BackupError::BadMarker)?;
     if m.get("format").and_then(|f| f.as_u64()).unwrap_or(0) > FORMAT as u64 {
         return Err(BackupError::TooNew.into());
     }
-    Ok(Some(
-        serde_json::from_value(m).context("marcatore illeggibile")?,
-    ))
+    let m: Marker = serde_json::from_value(m).map_err(|_| BackupError::BadMarker)?;
+    if m.kind != "mirror" {
+        return Err(BackupError::BadMarker.into());
+    }
+    Ok(Some(m))
 }
 
 fn write_marker(remote: &dyn Remote, m: &Marker) -> Result<()> {
@@ -206,17 +307,57 @@ fn write_marker(remote: &dyn Remote, m: &Marker) -> Result<()> {
     Ok(())
 }
 
-/// Copia un file locale sulla destinazione e la rilegge.
-fn put_verified(remote: &dyn Remote, name: &str, src: &Path) -> Result<(u64, String)> {
-    let mut f = std::io::BufReader::with_capacity(1 << 20, std::fs::File::open(src)?);
-    let (n, sent) = remote.put(name, &mut f)?;
+/// Sorgente locale di una copia: si ferma se il giro viene annullato (anche
+/// a metà di un file grande) e ricorda se l'errore è suo, cioè della
+/// lettura locale e non della destinazione.
+struct Source<'a, R> {
+    inner: R,
+    cancel: &'a AtomicBool,
+    failed: bool,
+}
+
+impl<'a, R: Read> Source<'a, R> {
+    fn new(inner: R, cancel: &'a AtomicBool) -> Self {
+        Self {
+            inner,
+            cancel,
+            failed: false,
+        }
+    }
+}
+
+impl<R: Read> Read for Source<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.cancel.load(Ordering::SeqCst) {
+            return Err(std::io::Error::other("copia annullata"));
+        }
+        self.inner.read(buf).inspect_err(|_| self.failed = true)
+    }
+}
+
+/// Copia un file locale sulla destinazione (durevole) e la rilegge.
+fn put_verified(
+    remote: &dyn Remote,
+    name: &str,
+    src: &Path,
+    cancel: &AtomicBool,
+) -> Result<(u64, String)> {
+    let f = std::fs::File::open(src)?;
+    let mut s = Source::new(std::io::BufReader::with_capacity(CHUNK, f), cancel);
+    let (n, sent) = remote.put(name, &mut s)?;
+    verify_written(remote, name, n, &sent)?;
+    Ok((n, sent))
+}
+
+/// Rilegge dalla destinazione ciò che si è appena scritto.
+fn verify_written(remote: &dyn Remote, name: &str, n: u64, sent: &str) -> Result<()> {
     let (m, back) = remote.read_back(name)?;
-    if (m, &back) != (n, &sent) {
+    if (m, back.as_str()) != (n, sent) {
         // Una copia sbagliata non deve restare al posto di nulla.
         let _ = remote.delete(name);
         bail!("{}: {name}", photocore::tr!(BackupVerifyFailed));
     }
-    Ok((n, sent))
+    Ok(())
 }
 
 /// Nome dei cataloghi in `backups/` nella copia.
@@ -263,26 +404,51 @@ fn snapshots_to_prune(names: &[String], now: i64) -> Vec<String> {
         .collect()
 }
 
-/// Copie di lavoro degli editor esterni: (nome nella copia, percorso, stampo).
-fn edit_files(lib: &Library) -> Vec<(String, PathBuf, String)> {
+/// Copie di lavoro degli editor esterni.
+struct Edits {
+    /// (nome nella copia, percorso, stampo).
+    files: Vec<(String, PathBuf, String)>,
+    /// File che non si possono copiare (nome non UTF-8 o non valido).
+    skipped: u64,
+    /// Cartelle o file non letti: l'elenco può essere incompleto, e quel
+    /// che manca non va trattato come eliminato.
+    partial: bool,
+}
+
+fn edit_files(lib: &Library) -> Edits {
     let root = lib.edits_dir();
-    let mut out = Vec::new();
-    for e in walkdir(&root) {
+    let mut out = Edits {
+        files: Vec::new(),
+        skipped: 0,
+        partial: false,
+    };
+    let (paths, partial) = walkdir(&root);
+    out.partial = partial;
+    for e in paths {
         let Ok(rel) = e.strip_prefix(&root) else {
             continue;
         };
-        let parts: Vec<String> = rel
-            .components()
-            .filter_map(|c| c.as_os_str().to_str().map(str::to_string))
-            .collect();
-        if parts.is_empty() || parts.iter().any(|p| p.starts_with('.')) {
+        let mut parts = Vec::new();
+        let mut utf8 = true;
+        for c in rel.components() {
+            match c.as_os_str().to_str() {
+                Some(p) => parts.push(p),
+                None => utf8 = false,
+            }
+        }
+        if parts.iter().any(|p| p.starts_with('.')) {
             continue;
         }
         let name = format!("edits/{}", parts.join("/"));
-        if crate::remote::check_rel(&name).is_err() {
+        // Un nome che la copia non può rappresentare non si accorcia (due
+        // file finirebbero sullo stesso nome): si salta e lo si conta.
+        if !utf8 || parts.is_empty() || crate::remote::check_rel(&name).is_err() {
+            log::warn!("copia di lavoro con un nome non copiabile: {}", e.display());
+            out.skipped += 1;
             continue;
         }
         let Ok(md) = std::fs::metadata(&e) else {
+            out.partial = true;
             continue;
         };
         let mtime = md
@@ -291,39 +457,145 @@ fn edit_files(lib: &Library) -> Vec<(String, PathBuf, String)> {
             .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        out.push((name, e, format!("{}:{mtime}", md.len())));
+        out.files.push((name, e, format!("{}:{mtime}", md.len())));
     }
     out
 }
 
-fn walkdir(root: &Path) -> Vec<PathBuf> {
+/// File sotto `root` e se qualche cartella non si è potuta leggere.
+fn walkdir(root: &Path) -> (Vec<PathBuf>, bool) {
     let mut out = Vec::new();
+    let mut partial = false;
     let mut stack = vec![root.to_path_buf()];
     while let Some(d) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&d) else {
-            continue;
+        let rd = match std::fs::read_dir(&d) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && d == root => continue,
+            Err(_) => {
+                partial = true;
+                continue;
+            }
         };
-        for e in rd.flatten() {
+        for e in rd {
+            let Ok(e) = e else {
+                partial = true;
+                continue;
+            };
             match e.file_type() {
                 Ok(t) if t.is_dir() => stack.push(e.path()),
                 Ok(t) if t.is_file() => out.push(e.path()),
-                _ => {}
+                Ok(_) => {}
+                Err(_) => partial = true,
             }
         }
     }
-    out
+    (out, partial)
 }
 
-/// Copia temporanea del catalogo per il giro, tolta alla fine in ogni caso.
+/// Copia temporanea del catalogo per il giro, tolta alla fine in ogni caso
+/// (con gli eventuali file accanto di SQLite).
 struct TempSnapshot(PathBuf);
 impl Drop for TempSnapshot {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
+        for ext in ["-wal", "-shm", "-journal"] {
+            let mut p = self.0.clone().into_os_string();
+            p.push(ext);
+            let _ = std::fs::remove_file(p);
+        }
     }
 }
 
-/// Esegue un giro di copia. Gli errori sono registrati nello stato della
-/// destinazione (ultimo errore, tentativi falliti) oltre che restituiti.
+/// Toglie le copie temporanee del catalogo lasciate da un giro interrotto
+/// (app chiusa a forza, corrente mancata) per questa destinazione.
+fn clean_temp_snapshots(tmp_dir: &Path, dest_id: &str) {
+    let Ok(rd) = std::fs::read_dir(tmp_dir) else {
+        return;
+    };
+    let prefix = format!("{dest_id}-");
+    for e in rd.flatten() {
+        if e.file_name().to_string_lossy().starts_with(&prefix) {
+            if let Err(err) = std::fs::remove_file(e.path()) {
+                log::warn!("temporaneo della copia non tolto: {err}");
+            }
+        }
+    }
+}
+
+/// Originali copiati ma non ancora registrati: diventano "copiati" nello
+/// stato solo dopo la barriera di durabilità della destinazione.
+#[derive(Default)]
+struct Batch {
+    items: Vec<Done>,
+    bytes: u64,
+}
+
+impl Batch {
+    fn push(&mut self, d: Done, written: u64) {
+        self.items.push(d);
+        self.bytes += written;
+    }
+
+    fn full(&self) -> bool {
+        self.items.len() >= BATCH_FILES || self.bytes >= BATCH_BYTES
+    }
+
+    fn flush(&mut self, state: &State, dest: &Destination, remote: &dyn Remote) -> Result<()> {
+        if self.items.is_empty() {
+            return Ok(());
+        }
+        remote.barrier()?;
+        state.mark_done_many(&dest.id, &self.items)?;
+        self.items.clear();
+        self.bytes = 0;
+        Ok(())
+    }
+}
+
+/// Controllo dei file sulla destinazione: gli originali creduti copiati che
+/// non ci sono più (o hanno un'altra dimensione) si dimenticano, così il
+/// giro li ricopia. Toglie anche i temporanei rimasti da scritture
+/// interrotte. Restituisce quanti originali vanno ricopiati.
+fn check_destination(
+    state: &State,
+    dest: &Destination,
+    remote: &dyn Remote,
+    cancel: &AtomicBool,
+) -> Result<usize> {
+    let done = state.objects(&dest.id)?;
+    let mut present: HashMap<String, u64> = HashMap::new();
+    for i in 0..=255u8 {
+        if cancel.load(Ordering::SeqCst) {
+            bail!("copia annullata");
+        }
+        let dir = format!("originals/{i:02x}");
+        for (n, size) in remote.list(&dir)? {
+            let name = format!("{dir}/{n}");
+            if n.starts_with(TEMP_PREFIX) && n.ends_with(".tmp") {
+                remote.delete(&name)?;
+                continue;
+            }
+            present.insert(name, size);
+        }
+    }
+    let gone: Vec<String> = done
+        .iter()
+        .filter(|(n, o)| n.starts_with("originals/") && present.get(*n) != Some(&o.size))
+        .map(|(n, _)| n.clone())
+        .collect();
+    if !gone.is_empty() {
+        log::warn!(
+            "copia di sicurezza {}: {} originali non più sulla destinazione, si ricopiano",
+            dest.name,
+            gone.len()
+        );
+        state.forget_many(&dest.id, &gone)?;
+    }
+    Ok(gone.len())
+}
+
+/// Esegue un giro di copia. L'esito è registrato nello stato della
+/// destinazione (vedi [`RunEnd`]) oltre che restituito.
 pub fn run(
     lib: &Library,
     state: &State,
@@ -333,26 +605,39 @@ pub fn run(
     cancel: &AtomicBool,
     on: &mut dyn FnMut(&Progress),
 ) -> Result<Outcome> {
+    // Lo stato più recente della destinazione (chi chiama può averne uno
+    // vecchio): decide il giro breve e il controllo della copia sparita.
+    let fresh = state.destination(&dest.id)?;
+    let dest = fresh.as_ref().unwrap_or(dest);
     let run_id = state.run_started(&dest.id)?;
     let mut rep = Report::default();
     let res = run_inner(lib, state, dest, remote, opts, cancel, on, &mut rep);
-    let (err, complete) = match &res {
-        Ok(Outcome::Complete(_)) => (None, true),
-        Ok(Outcome::Cancelled(_)) => (Some("cancelled".to_string()), false),
-        Ok(Outcome::NeedsTakeOver { .. }) => (Some("take_over".to_string()), false),
-        Err(e) => (Some(format!("{e:#}")), false),
+    // Un errore dovuto all'annullamento (anche a metà di un file) è un
+    // annullamento.
+    let res = match res {
+        Err(_) if cancel.load(Ordering::SeqCst) => Ok(Outcome::Cancelled(rep.clone())),
+        r => r,
     };
-    // Un giro annullato non conta come errore della destinazione.
-    let as_error = err.as_deref().filter(|e| *e != "cancelled");
+    let msg;
+    let end = match &res {
+        Ok(Outcome::Complete(r)) if r.is_complete() => RunEnd::Complete,
+        Ok(Outcome::Complete(r)) if !r.damaged.is_empty() => RunEnd::Incomplete("damaged"),
+        Ok(Outcome::Complete(_)) => RunEnd::Incomplete("incomplete"),
+        Ok(Outcome::Cancelled(_)) => RunEnd::Cancelled,
+        Ok(Outcome::NeedsTakeOver { .. }) => RunEnd::TakeOver,
+        Err(e) => {
+            msg = error_code(e);
+            RunEnd::Failed(&msg)
+        }
+    };
     if let Err(e) = state.run_ended(
         run_id,
         &dest.id,
         rep.uploaded,
         rep.bytes,
         rep.deleted,
-        Some(rep.remaining),
-        as_error,
-        complete,
+        rep.counted.then_some(rep.remaining),
+        end,
     ) {
         log::warn!("stato della copia non aggiornato: {e:#}");
     }
@@ -374,17 +659,28 @@ fn run_inner(
     remote.probe()?;
     let writer = state.writer()?;
     let library_id = lib.reader().library_id()?;
+    // Prima di ogni copia: una modifica successiva fa rifare il catalogo
+    // al prossimo giro.
+    let mark = lib.catalog_mark();
 
     // 1. La destinazione è nostra?
     let marker = read_marker(remote)?;
     match &marker {
         None => {
+            if remote.stat(MARKER_DETACHED)?.is_some() {
+                return Err(BackupError::Detached.into());
+            }
             // Mai scrivere in una cartella che semplicemente esiste.
-            let present = remote.list("")?;
-            if present.iter().any(|(n, _)| !n.starts_with('.')) {
+            if !remote.is_empty()? {
                 return Err(BackupError::NotEmpty.into());
             }
-            // Destinazione vuota: quello che si credeva copiato non c'è più.
+            // Una copia che c'era e ora manca: forse è un disco non
+            // collegato, con al suo posto una cartella vuota (punto di
+            // montaggio). Ricopiare tutto lì riempirebbe il disco sbagliato.
+            let had_copy = dest.last_ok.is_some() || state.object_count(&dest.id)? > 0;
+            if had_copy && !opts.take_over {
+                return Err(BackupError::Missing.into());
+            }
             state.forget_all(&dest.id)?;
         }
         Some(m) if m.library_id != library_id => return Err(BackupError::OtherLibrary.into()),
@@ -404,6 +700,30 @@ fn run_inner(
         }
         Some(_) => {}
     }
+    let ours_and_complete = marker
+        .as_ref()
+        .is_some_and(|m| m.complete && m.writer == writer && m.destination_id == dest.id);
+
+    let tmp_dir = lib.root.join("backup").join("tmp");
+    clean_temp_snapshots(&tmp_dir, &dest.id);
+
+    // 2. Una volta al giorno: i file creduti copiati ci sono ancora?
+    let mut drifted = 0;
+    if ours_and_complete && dest.checked_at.is_none_or(|t| now() - t >= CHECK_EVERY_SECS) {
+        drifted = check_destination(state, dest, remote, cancel)?;
+        state.set_checked(&dest.id, now())?;
+    }
+
+    // 3. Giro breve: catalogo uguale a quello già copiato, copia completa.
+    let quick = drifted == 0
+        && ours_and_complete
+        && !opts.take_over
+        && !opts.confirm_deletes
+        && dest.pending_deletes == 0
+        && dest.remaining == Some(0)
+        && dest.catalog_mark.as_deref() == Some(mark.as_str());
+    rep.quick = quick;
+
     let mut marker = Marker {
         format: FORMAT,
         kind: "mirror".into(),
@@ -414,85 +734,134 @@ fn run_inner(
         updated_at: now(),
         app_version: env!("CARGO_PKG_VERSION").into(),
     };
-    write_marker(remote, &marker)?;
-
-    // 2. Copia coerente del catalogo, con controllo di integrità.
-    on(&Progress {
-        phase: Phase::Snapshot,
-        done: 0,
-        total: 0,
-        bytes: 0,
-    });
-    let tmp_dir = lib.root.join("backup").join("tmp");
-    std::fs::create_dir_all(&tmp_dir)?;
-    let started = chrono::Utc::now();
-    let snap = TempSnapshot(tmp_dir.join(format!("{}-{}.db", dest.id, started.timestamp_millis())));
-    lib.snapshot_catalog(&snap.0)?;
-    if library_id_of(&snap.0)? != library_id {
-        bail!("identificativo della libreria cambiato durante la copia");
-    }
-
-    // 3. Il catalogo del giro va subito sulla destinazione.
-    let snap_name = format!("backups/{}", snapshot_name(started));
-    put_verified(remote, &snap_name, &snap.0)?;
-
-    // 4. Originali da copiare.
-    let blobs = snapshot_blobs(&snap.0)?;
-    let mut done = state.objects(&dest.id)?;
-    let todo: Vec<&Blob> = blobs
-        .iter()
-        .filter(|b| {
-            done.get(&original_name(&b.hash))
-                .and_then(|o| o.stamp.as_deref())
-                != Some(original_stamp(&b.codec, b.stored_size).as_str())
-        })
-        .collect();
-    let total = todo.len() as u64;
-    rep.remaining = total;
     let mut damaged: Vec<(String, Damage)> = Vec::new();
-    for (i, b) in todo.iter().enumerate() {
-        if cancelled() {
-            return Ok(Outcome::Cancelled(rep.clone()));
-        }
+    let mut snap: Option<TempSnapshot> = None;
+    let mut blobs: Vec<Blob> = Vec::new();
+    let done: HashMap<String, crate::state::Object>;
+    let mut wrote_snapshot = false;
+
+    if quick {
+        rep.counted = true;
+        done = state.objects_light(&dest.id)?;
+    } else {
+        write_marker(remote, &marker)?;
+
+        // 4. Copia coerente del catalogo, con controllo di integrità.
         on(&Progress {
-            phase: Phase::Originals,
-            done: i as u64,
-            total,
-            bytes: rep.bytes,
+            phase: Phase::Snapshot,
+            done: 0,
+            total: 0,
+            bytes: 0,
         });
-        match copy_original(lib, remote, b, dest.cloud)? {
-            Copied::Adopted(n, hash) => {
-                let name = original_name(&b.hash);
-                let stamp = original_stamp(&b.codec, b.stored_size);
-                state.mark_done(&dest.id, &name, n, &hash, Some(&stamp))?;
-                rep.adopted += 1;
-                rep.remaining -= 1;
+        std::fs::create_dir_all(&tmp_dir)?;
+        let started = chrono::Utc::now();
+        let s = TempSnapshot(tmp_dir.join(format!(
+            "{}-{}.db",
+            dest.id,
+            started.timestamp_millis()
+        )));
+        lib.snapshot_catalog(&s.0)?;
+        if library_id_of(&s.0)? != library_id {
+            return Err(BackupError::LibraryChanged.into());
+        }
+
+        // 5. Un catalogo al giorno in `backups/`, subito sulla destinazione.
+        let newest = remote
+            .list("backups")?
+            .iter()
+            .filter_map(|(n, _)| parse_snapshot_name(n))
+            .max();
+        if newest.is_none_or(|t| started.timestamp() - t >= SNAPSHOT_EVERY_SECS) {
+            let name = format!("backups/{}", snapshot_name(started));
+            put_verified(remote, &name, &s.0, cancel)?;
+            wrote_snapshot = true;
+        }
+
+        // 6. Originali da copiare.
+        blobs = snapshot_blobs(&s.0)?;
+        snap = Some(s);
+        done = state.objects(&dest.id)?;
+        let todo: Vec<&Blob> = blobs
+            .iter()
+            .filter(|b| {
+                done.get(&original_name(&b.hash))
+                    .and_then(|o| o.stamp.as_deref())
+                    != Some(original_stamp(&b.codec, b.stored_size).as_str())
+            })
+            .collect();
+        let total = todo.len() as u64;
+        rep.remaining = total;
+        rep.counted = true;
+        let mut batch = Batch::default();
+        for (i, b) in todo.iter().enumerate() {
+            if cancelled() {
+                batch.flush(state, dest, remote)?;
+                return Ok(Outcome::Cancelled(rep.clone()));
             }
-            Copied::Done(n, hash) => {
-                let name = original_name(&b.hash);
-                let stamp = original_stamp(&b.codec, b.stored_size);
-                state.mark_done(&dest.id, &name, n, &hash, Some(&stamp))?;
-                rep.uploaded += 1;
-                rep.bytes += n;
-                rep.remaining -= 1;
+            on(&Progress {
+                phase: Phase::Originals,
+                done: i as u64,
+                total,
+                bytes: rep.bytes,
+            });
+            let copied = match copy_original(lib, remote, b, dest.cloud, cancel) {
+                Ok(c) => c,
+                Err(e) => {
+                    // Errore della destinazione: quel che è già scritto si
+                    // registra se la barriera riesce, il resto si adotta
+                    // al prossimo giro.
+                    if let Err(f) = batch.flush(state, dest, remote) {
+                        log::debug!("barriera dopo un errore non riuscita: {f:#}");
+                    }
+                    return Err(e);
+                }
+            };
+            let entry = |n: u64, hash: String| Done {
+                name: original_name(&b.hash),
+                size: n,
+                hash,
+                stamp: Some(original_stamp(&b.codec, b.stored_size)),
+            };
+            match copied {
+                Copied::Adopted(n, hash) => {
+                    batch.push(entry(n, hash), 0);
+                    rep.adopted += 1;
+                    rep.remaining -= 1;
+                }
+                Copied::Done(n, hash) => {
+                    batch.push(entry(n, hash), n);
+                    rep.uploaded += 1;
+                    rep.bytes += n;
+                    rep.remaining -= 1;
+                }
+                Copied::Skipped => {}
+                Copied::Damaged(d) => {
+                    rep.damaged.push(b.hash.clone());
+                    damaged.push((b.hash.clone(), d));
+                }
+                Copied::Failed(msg) => {
+                    log::warn!("originale non copiato {}: {msg}", b.hash);
+                    rep.failed += 1;
+                }
             }
-            Copied::Skipped => {}
-            Copied::Damaged(d) => {
-                rep.damaged.push(b.hash.clone());
-                damaged.push((b.hash.clone(), d));
+            if batch.full() {
+                batch.flush(state, dest, remote)?;
             }
         }
-    }
-    if !damaged.is_empty() {
-        // Come la verifica della libreria: l'interfaccia li mostra.
-        if let Err(e) = lib.db().record_verify(&damaged, &[], now()) {
-            log::warn!("originali rovinati non registrati: {e:#}");
+        batch.flush(state, dest, remote)?;
+        if !damaged.is_empty() {
+            // Come la verifica della libreria: l'interfaccia li mostra.
+            if let Err(e) = lib.db().record_verify(&damaged, &[], now()) {
+                log::warn!("originali rovinati non registrati: {e:#}");
+            }
         }
     }
 
-    // 5. Copie di lavoro degli editor esterni.
+    // 7. Copie di lavoro degli editor esterni.
     let edits = edit_files(lib);
+    rep.failed += edits.skipped;
     let todo_edits: Vec<_> = edits
+        .files
         .iter()
         .filter(|(n, _, stamp)| done.get(n).and_then(|o| o.stamp.as_deref()) != Some(stamp))
         .collect();
@@ -506,31 +875,45 @@ fn run_inner(
             total: todo_edits.len() as u64,
             bytes: rep.bytes,
         });
-        match put_verified(remote, name, path) {
+        match put_verified(remote, name, path, cancel) {
             Ok((n, h)) => {
                 state.mark_done(&dest.id, name, n, &h, Some(stamp))?;
                 rep.bytes += n;
             }
+            Err(e) if cancelled() => return Err(e),
             // Una copia di lavoro può sparire mentre si copia (l'editor la
-            // riscrive): si riprova al prossimo giro.
+            // riscrive): si riprova al prossimo giro senza contarla.
             Err(e) if !path.exists() => log::info!("copia di lavoro sparita: {e:#}"),
-            Err(e) => return Err(e),
+            // Destinazione sparita: il giro si ferma.
+            Err(e) if remote.probe().is_err() => return Err(e),
+            // Errore su questo file soltanto (bloccato da un editor, nome
+            // non accettato dalla destinazione): gli altri vanno avanti.
+            Err(e) => {
+                log::warn!("copia di lavoro non copiata {name}: {e:#}");
+                rep.failed += 1;
+            }
         }
     }
 
-    // 6. Chiusura: catalogo e marcatore "completo" per ultimi.
-    on(&Progress {
-        phase: Phase::Finish,
-        done: 0,
-        total: 0,
-        bytes: rep.bytes,
-    });
-    put_verified(remote, "library.db", &snap.0)?;
-    marker.complete = rep.remaining == 0;
-    marker.updated_at = now();
-    write_marker(remote, &marker)?;
+    // 8. Chiusura: catalogo e marcatore per ultimi (solo se il catalogo è
+    // stato copiato in questo giro).
+    if let Some(s) = &snap {
+        on(&Progress {
+            phase: Phase::Finish,
+            done: 0,
+            total: 0,
+            bytes: rep.bytes,
+        });
+        put_verified(remote, "library.db", &s.0, cancel)?;
+        marker.complete = rep.is_complete();
+        marker.updated_at = now();
+        write_marker(remote, &marker)?;
+        // Solo una copia completa permette il giro breve la prossima volta.
+        state.set_catalog_mark(&dest.id, marker.complete.then_some(mark.as_str()))?;
+    }
+    drop(snap);
 
-    // 7. Eliminazioni (mai con originali rovinati in questo giro).
+    // 9. Eliminazioni (mai con originali rovinati in questo giro).
     on(&Progress {
         phase: Phase::Cleanup,
         done: 0,
@@ -538,20 +921,43 @@ fn run_inner(
         bytes: rep.bytes,
     });
     if damaged.is_empty() {
-        done = state.objects(&dest.id)?;
         let mut live: HashSet<String> = blobs.iter().map(|b| original_name(&b.hash)).collect();
-        live.extend(edits.iter().map(|(n, _, _)| n.clone()));
-        apply_deletes(state, dest, remote, &done, &live, blobs.len(), opts, rep)?;
+        drop(blobs);
+        live.extend(edits.files.iter().map(|(n, _, _)| n.clone()));
+        if edits.partial || edits.skipped > 0 {
+            // Elenco delle copie di lavoro incompleto: nessuna si considera
+            // eliminata in questo giro.
+            live.extend(done.keys().filter(|n| n.starts_with("edits/")).cloned());
+        }
+        let known = if quick {
+            state.object_count(&dest.id)? as usize
+        } else {
+            done.len()
+        };
+        apply_deletes(
+            lib,
+            state,
+            dest,
+            remote,
+            &done,
+            &live,
+            known,
+            quick,
+            opts,
+            rep,
+        )?;
     }
 
-    // 8. Conservazione dei cataloghi nella copia.
-    let names: Vec<String> = remote
-        .list("backups")?
-        .into_iter()
-        .map(|(n, _)| n)
-        .collect();
-    for n in snapshots_to_prune(&names, now()) {
-        remote.delete(&format!("backups/{n}"))?;
+    // 10. Conservazione dei cataloghi nella copia.
+    if wrote_snapshot {
+        let names: Vec<String> = remote
+            .list("backups")?
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
+        for n in snapshots_to_prune(&names, now()) {
+            remote.delete(&format!("backups/{n}"))?;
+        }
     }
     Ok(Outcome::Complete(rep.clone()))
 }
@@ -564,86 +970,151 @@ enum Copied {
     /// riprende al prossimo giro.
     Skipped,
     Damaged(Damage),
+    /// Errore locale su questo originale soltanto: si riprova al prossimo giro.
+    Failed(String),
 }
 
-fn copy_original(lib: &Library, remote: &dyn Remote, b: &Blob, cloud: bool) -> Result<Copied> {
-    // Nessuna eliminazione definitiva cancella l'originale mentre lo si legge.
-    let _gate = lib.store_read_guard();
-    let path = lib.store.path_for(&b.hash);
-    let live_codec = lib.reader().blob_codec(&b.hash)?;
-    let Some(live_codec) = live_codec else {
-        // Eliminato dopo la copia del catalogo.
-        return Ok(Copied::Skipped);
+/// L'originale è ancora nel catalogo con lo stesso codec e dimensione?
+fn still_live(lib: &Library, b: &Blob, codec: Codec) -> Result<bool> {
+    Ok(lib.reader().blob_live(&b.hash)? == Some((codec, b.stored_size)))
+}
+
+/// Copia un originale. Gli errori della destinazione si restituiscono come
+/// errore (il giro si ferma); quelli di questo solo file come `Failed`.
+fn copy_original(
+    lib: &Library,
+    remote: &dyn Remote,
+    b: &Blob,
+    cloud: bool,
+    cancel: &AtomicBool,
+) -> Result<Copied> {
+    let fail = |e: &dyn std::fmt::Display| Ok(Copied::Failed(e.to_string()));
+    let codec = match Codec::parse(&b.codec) {
+        Ok(c) => c,
+        Err(e) => return fail(&e),
     };
-    let codec = Codec::parse(&b.codec)?;
-    if live_codec != codec {
-        return Ok(Copied::Skipped);
-    }
-    match std::fs::metadata(&path) {
-        Ok(m) if m.len() != b.stored_size => return Ok(Copied::Skipped),
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(Copied::Damaged(Damage::Unreadable))
+    let path = lib.store.path_for(&b.hash);
+    // Controlli e apertura con il blocco dello store: nessuna eliminazione
+    // definitiva in mezzo. Poi il blocco si lascia: copiare un video su un
+    // NAS lento può durare minuti, e svuotare il cestino o importare non
+    // devono aspettarlo. Il file aperto resta leggibile anche se nel
+    // frattempo viene eliminato (Unix; su Windows la libreria standard lo
+    // apre permettendo l'eliminazione, che avviene alla chiusura).
+    let mut file = {
+        let _gate = lib.store_read_guard();
+        match still_live(lib, b, codec) {
+            Ok(true) => {}
+            // Eliminato o cambiato dopo la copia del catalogo.
+            Ok(false) => return Ok(Copied::Skipped),
+            Err(e) => return fail(&format!("{e:#}")),
         }
-        Err(e) => return Err(e.into()),
+        match std::fs::File::open(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Copied::Damaged(Damage::Unreadable))
+            }
+            Err(e) => return fail(&e),
+        }
+    };
+    match file.metadata() {
+        // Il catalogo dice un'altra dimensione: originale troncato o rovinato.
+        Ok(m) if m.len() != b.stored_size => return Ok(Copied::Damaged(Damage::Corrupt)),
+        Ok(_) => {}
+        Err(e) => return fail(&e),
     }
-    // Prima si verifica la sorgente: un originale rovinato non si copia.
-    match lib.store.verify(&b.hash, codec) {
-        Ok(true) => {}
-        Ok(false) => return Ok(Copied::Damaged(Damage::Corrupt)),
-        Err(e) => {
-            log::warn!("originale illeggibile {}: {e:#}", b.hash);
-            return Ok(Copied::Damaged(Damage::Unreadable));
+    // Un originale rovinato non si copia. Per i file non compressi l'hash
+    // dei byte è l'hash dell'originale: lo si controlla durante la copia
+    // (una lettura in meno). Gli altri si decodificano prima.
+    if codec != Codec::Raw {
+        match lib.store.verify(&b.hash, codec) {
+            Ok(true) => {}
+            _ if !still_live(lib, b, codec).unwrap_or(true) => return Ok(Copied::Skipped),
+            Ok(false) => return Ok(Copied::Damaged(Damage::Corrupt)),
+            Err(e) => {
+                log::warn!("originale illeggibile {}: {e:#}", b.hash);
+                return Ok(Copied::Damaged(Damage::Unreadable));
+            }
         }
     }
     let name = original_name(&b.hash);
     // Già sulla destinazione (copia adottata dopo un subentro o dopo aver
     // perso lo stato locale): si tiene se è identica, senza ricaricarla.
     if remote.stat(&name)? == Some(b.stored_size) {
-        let f = std::fs::File::open(&path)?;
-        let (n, local) = crate::remote::pump(
-            &mut std::io::BufReader::with_capacity(1 << 20, f),
-            &mut std::io::sink(),
-        )?;
+        let local = if codec == Codec::Raw {
+            b.hash.clone()
+        } else {
+            let mut s = Source::new(std::io::BufReader::with_capacity(CHUNK, &file), cancel);
+            match crate::remote::pump(&mut s, &mut std::io::sink()) {
+                Ok((_, h)) => h,
+                Err(_) if cancel.load(Ordering::SeqCst) => bail!("copia annullata"),
+                Err(e) => return fail(&format!("{e:#}")),
+            }
+        };
         // In una cartella sincronizzata dal cloud rileggere riscaricherebbe
-        // il file: basta la dimensione (il contenuto è indirizzato per hash).
-        if n == b.stored_size && (cloud || remote.read_back(&name)? == (n, local.clone())) {
-            return Ok(Copied::Adopted(n, local));
+        // il file (tutta la libreria, dopo un subentro): basta la
+        // dimensione. Rischio accettato: i nomi sono hash del contenuto e li
+        // scrive solo PhotoApp, verificandoli subito dopo la scrittura.
+        if cloud || remote.read_back(&name)? == (b.stored_size, local.clone()) {
+            return Ok(Copied::Adopted(b.stored_size, local));
         }
     }
-    let (n, h) = put_verified(remote, &name, &path)?;
-    if n != b.stored_size {
-        // Cambiato tra la verifica e la copia: si rifà al prossimo giro.
-        return Ok(Copied::Skipped);
+    if let Err(e) = file.rewind() {
+        return fail(&e);
     }
-    Ok(Copied::Done(n, h))
+    let mut src = Source::new(std::io::BufReader::with_capacity(CHUNK, file), cancel);
+    let (n, sent) = match remote.put_batched(&name, &mut src) {
+        Ok(r) => r,
+        Err(_) if src.failed => return Ok(Copied::Damaged(Damage::Unreadable)),
+        Err(e) => return Err(e),
+    };
+    verify_written(remote, &name, n, &sent)?;
+    if n != b.stored_size || (codec == Codec::Raw && sent != b.hash) {
+        // Letto qualcosa di diverso dall'originale registrato: la copia non
+        // vale e si toglie.
+        remote.delete(&name)?;
+        return Ok(Copied::Damaged(Damage::Corrupt));
+    }
+    Ok(Copied::Done(n, sent))
+}
+
+/// Originale che c'è ancora sul disco locale (anche se il catalogo non lo
+/// cita più, per esempio dopo il ripristino di un catalogo più vecchio): la
+/// sua copia non si cancella.
+fn still_on_disk(lib: &Library, name: &str) -> bool {
+    original_hash(name).is_some_and(|h| lib.store.path_for(h).exists())
 }
 
 #[allow(clippy::too_many_arguments)]
 fn apply_deletes(
+    lib: &Library,
     state: &State,
     dest: &Destination,
     remote: &dyn Remote,
     done: &HashMap<String, crate::state::Object>,
     live: &HashSet<String>,
-    library_blobs: usize,
+    known: usize,
+    quick: bool,
     opts: Options,
     rep: &mut Report,
 ) -> Result<()> {
     let t = now();
+    let is_live = |n: &str| live.contains(n) || still_on_disk(lib, n);
     let back: Vec<String> = done
         .iter()
-        .filter(|(n, o)| o.missing_since.is_some() && live.contains(*n))
+        .filter(|(n, o)| o.missing_since.is_some() && is_live(n))
         .map(|(n, _)| n.clone())
         .collect();
     state.set_missing(&dest.id, &back, None)?;
+    // Nel giro breve gli originali non segnati non sono nell'elenco (il
+    // catalogo non è cambiato): si guardano solo le copie di lavoro.
     let newly: Vec<String> = done
         .iter()
-        .filter(|(n, o)| o.missing_since.is_none() && !live.contains(*n))
+        .filter(|(n, o)| o.missing_since.is_none() && !(quick && n.starts_with("originals/")))
+        .filter(|(n, _)| !is_live(n))
         .map(|(n, _)| n.clone())
         .collect();
-    let limit = ((library_blobs.max(done.len()) as f64 * MASS_DELETE_FRACTION) as usize)
-        .clamp(1, MASS_DELETE_MAX);
+    let limit = ((known as f64 * MASS_DELETE_FRACTION) as usize)
+        .clamp(MASS_DELETE_MIN, MASS_DELETE_MAX);
     if newly.len() > limit && !opts.confirm_deletes {
         rep.held_deletes = newly.len() as u64;
         state.set_pending_deletes(&dest.id, newly.len() as u64)?;
@@ -652,7 +1123,7 @@ fn apply_deletes(
         state.set_pending_deletes(&dest.id, 0)?;
     }
     for (n, o) in done {
-        if live.contains(n) {
+        if is_live(n) {
             continue;
         }
         if o.missing_since.is_some_and(|s| t - s >= DELETE_AFTER_SECS) {
@@ -758,10 +1229,10 @@ mod tests {
             f.lib.reader().library_id().unwrap()
         );
         drop(copy);
-        // Staccata: l'originale non ci scrive più sopra.
+        // Staccata: l'originale non ci scrive più sopra, e lo dice.
         let err = go(&f, &r, Options::default()).unwrap_err();
         assert!(
-            matches!(err.downcast_ref(), Some(BackupError::NotEmpty)),
+            matches!(err.downcast_ref(), Some(BackupError::Detached)),
             "{err:#}"
         );
     }
@@ -883,10 +1354,10 @@ mod tests {
         photo(&f.src, "nuova.png", 200);
         import::import_folder(&f.lib, &f.src, &AtomicBool::new(false), &mut |_| {}).unwrap();
         let before = r.names("originals/");
-        // Nel giro: marcatore, catalogo del giro, poi l'originale nuovo, che
-        // arriva rovinato sulla destinazione.
+        // Nel giro: marcatore (il catalogo del giorno c'è già), poi
+        // l'originale nuovo, che arriva rovinato sulla destinazione.
         let p = r.puts.load(Ordering::SeqCst);
-        r.corrupt_put_at.store(p + 3, Ordering::SeqCst);
+        r.corrupt_put_at.store(p + 2, Ordering::SeqCst);
         assert!(go(&f, &r, Options::default()).is_err());
         assert_eq!(
             r.names("originals/"),
@@ -931,16 +1402,16 @@ mod tests {
         assert_eq!(r.names("originals/").len(), 29);
         // Tante eliminazioni in un giro: niente senza conferma.
         let ids = f.lib.reader().library_ids().unwrap();
-        purge(&f, &ids[..10]);
+        purge(&f, &ids[..21]);
         let rep = complete(go(&f, &r, Options::default()).unwrap());
-        assert_eq!(rep.held_deletes, 10);
+        assert_eq!(rep.held_deletes, 21);
         assert_eq!(
             f.state
                 .destination(&f.dest.id)
                 .unwrap()
                 .unwrap()
                 .pending_deletes,
-            10
+            21
         );
         assert!(f
             .state
@@ -992,6 +1463,113 @@ mod tests {
         assert!(!r.has(&original_name(&h)));
         let dmg = f.lib.reader().damaged_hashes().unwrap();
         assert_eq!(dmg, vec![(h, Damage::Corrupt)]);
+    }
+
+    #[test]
+    fn damaged_originals_leave_the_copy_not_up_to_date() {
+        let f = fixture(2);
+        let r = FakeRemote::default();
+        let (h, _) = f.lib.reader().blobs().unwrap()[0].clone();
+        let p = f.lib.store.path_for(&h);
+        // Troncato: la dimensione non è più quella del catalogo.
+        let b = std::fs::read(&p).unwrap();
+        std::fs::write(&p, &b[..b.len() / 2]).unwrap();
+        let rep = complete(go(&f, &r, Options::default()).unwrap());
+        assert_eq!(rep.damaged, vec![h]);
+        assert!(!rep.is_complete());
+        let d = f.state.destination(&f.dest.id).unwrap().unwrap();
+        assert_eq!((d.last_ok, d.last_error.as_deref(), d.failures), (None, Some("damaged"), 0));
+        let m: Marker = serde_json::from_slice(&r.files.lock().unwrap()[MARKER]).unwrap();
+        assert!(!m.complete);
+    }
+
+    #[test]
+    fn a_vanished_copy_is_not_redone_without_confirmation() {
+        let f = fixture(2);
+        let r = FakeRemote::default();
+        complete(go(&f, &r, Options::default()).unwrap());
+        // Al posto della copia, una cartella vuota (disco non collegato e
+        // punto di montaggio rimasto).
+        r.files.lock().unwrap().clear();
+        let puts = r.puts.load(Ordering::SeqCst);
+        let err = go(&f, &r, Options::default()).unwrap_err();
+        assert!(matches!(err.downcast_ref(), Some(BackupError::Missing)), "{err:#}");
+        assert_eq!(r.puts.load(Ordering::SeqCst), puts, "niente scritto");
+        let opts = Options {
+            take_over: true,
+            ..Default::default()
+        };
+        let rep = complete(go(&f, &r, opts).unwrap());
+        assert_eq!(rep.uploaded, 2);
+    }
+
+    #[test]
+    fn an_unchanged_library_makes_a_quick_run() {
+        let f = fixture(3);
+        let r = FakeRemote::default();
+        complete(go(&f, &r, Options::default()).unwrap());
+        let puts = r.puts.load(Ordering::SeqCst);
+        let rep = complete(go(&f, &r, Options::default()).unwrap());
+        assert!(rep.quick && rep.is_complete());
+        assert_eq!(r.puts.load(Ordering::SeqCst), puts, "niente ricaricato");
+        assert!(f.state.destination(&f.dest.id).unwrap().unwrap().last_ok.is_some());
+        // Una foto nuova: giro completo, con il solo originale nuovo.
+        photo(&f.src, "nuova.png", 90);
+        import::import_folder(&f.lib, &f.src, &AtomicBool::new(false), &mut |_| {}).unwrap();
+        let rep = complete(go(&f, &r, Options::default()).unwrap());
+        assert!(!rep.quick);
+        assert_eq!(rep.uploaded, 1);
+        // Copie fatte in blocchi, con la barriera prima di registrarle.
+        assert!(r.barriers.load(Ordering::SeqCst) >= 2);
+    }
+
+    #[test]
+    fn files_lost_on_the_destination_are_copied_again() {
+        let f = fixture(3);
+        let r = FakeRemote::default();
+        complete(go(&f, &r, Options::default()).unwrap());
+        let lost = r.names("originals/")[0].clone();
+        r.files.lock().unwrap().remove(&lost);
+        // Il controllo si fa una volta al giorno.
+        f.state.set_checked(&f.dest.id, now() - CHECK_EVERY_SECS - 1).unwrap();
+        let rep = complete(go(&f, &r, Options::default()).unwrap());
+        assert!(!rep.quick);
+        assert_eq!(rep.uploaded, 1);
+        assert!(r.has(&lost));
+    }
+
+    #[test]
+    fn a_copy_whose_original_is_still_on_disk_is_never_deleted() {
+        let f = fixture(2);
+        let r = FakeRemote::default();
+        complete(go(&f, &r, Options::default()).unwrap());
+        // Il catalogo non cita più un originale (ripristino di un catalogo
+        // più vecchio), ma il file è ancora sul disco.
+        let (h, _) = f.lib.reader().blobs().unwrap()[0].clone();
+        f.lib
+            .db()
+            .execute_raw(&format!(
+                "DELETE FROM assets WHERE hash='{h}'; "
+            ))
+            .unwrap();
+        f.lib
+            .db()
+            .execute_raw(&format!("DELETE FROM blobs WHERE hash='{h}'"))
+            .unwrap();
+        assert!(f.lib.store.path_for(&h).exists());
+        complete(go(&f, &r, Options::default()).unwrap());
+        let o = &f.state.objects(&f.dest.id).unwrap()[&original_name(&h)];
+        assert_eq!(o.missing_since, None);
+    }
+
+    #[test]
+    fn an_unfinished_mirror_does_not_open_as_a_library() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Copia.photoapp");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join(MARKER), b"{}").unwrap();
+        assert!(Library::open(&root).is_err());
+        assert!(!root.join("library.db").exists());
     }
 
     #[test]

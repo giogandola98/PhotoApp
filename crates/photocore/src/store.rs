@@ -771,7 +771,7 @@ pub fn full_sync_path(path: &Path) -> std::io::Result<()> {
 /// Porta su disco il contenuto di un file appena scritto. Su macOS un
 /// `fsync` semplice (vedi [`BlobStore::durability_barrier`] per lo
 /// svuotamento della cache del disco); altrove `sync_all`.
-fn sync_file(f: &fs::File) -> std::io::Result<()> {
+pub fn sync_file(f: &fs::File) -> std::io::Result<()> {
     #[cfg(target_os = "macos")]
     {
         use std::os::fd::AsRawFd;

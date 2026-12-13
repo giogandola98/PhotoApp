@@ -553,7 +553,7 @@ const MIGRATIONS: &[&str] = &[
     // Congelata: le correzioni vanno in una v6, mai qui.
     r#"
     -- Stelline (0 = nessuna, 1..5).
-    ALTER TABLE assets ADD COLUMN rating INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE assets ADD COLUMN rating INTEGER NOT NULL DEFAULT 0 CHECK (rating BETWEEN 0 AND 5);
     -- Impronte percettive a 64 bit (pHash e dHash) per i doppioni.
     ALTER TABLE assets ADD COLUMN phash INTEGER;
     ALTER TABLE assets ADD COLUMN dhash INTEGER;
@@ -563,16 +563,23 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE assets ADD COLUMN place_id INTEGER;
     ALTER TABLE assets ADD COLUMN country TEXT;
     -- Album smart: regole in JSON; NULL = album normale.
-    ALTER TABLE albums ADD COLUMN rules TEXT;
+    ALTER TABLE albums ADD COLUMN rules TEXT CHECK (rules IS NULL OR json_valid(rules));
 
-    -- Parole chiave ad albero (come in Lightroom: "Luoghi|Italia|Roma").
+    -- Parole chiave ad albero (come in Lightroom: "Luoghi|Italia|Roma"), al
+    -- massimo 8 livelli. A una foto si collegano solo le parole scelte: gli
+    -- antenati entrano da soli nella ricerca (vedi `keyword_chain`).
+    -- `name_key` è il nome in minuscolo calcolato dall'app (anche per lettere
+    -- non ASCII, che NOCASE non confronta): due fratelli non hanno lo stesso.
     CREATE TABLE keywords (
         id         INTEGER PRIMARY KEY,
         name       TEXT NOT NULL,
+        name_key   TEXT NOT NULL,
         parent_id  INTEGER REFERENCES keywords(id) ON DELETE CASCADE,
-        created_at INTEGER NOT NULL
+        created_at INTEGER NOT NULL,
+        CHECK (name <> '' AND instr(name, '|') = 0 AND name_key <> ''),
+        CHECK (parent_id IS NULL OR parent_id <> id)
     );
-    CREATE UNIQUE INDEX keywords_name ON keywords(COALESCE(parent_id, 0), name COLLATE NOCASE);
+    CREATE UNIQUE INDEX keywords_name ON keywords(COALESCE(parent_id, 0), name_key);
     CREATE INDEX keywords_parent ON keywords(parent_id) WHERE parent_id IS NOT NULL;
     CREATE TABLE asset_keywords (
         asset_id   INTEGER NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
@@ -593,9 +600,13 @@ const MIGRATIONS: &[&str] = &[
     -- Operazioni annullabili sul catalogo (modifiche di più foto insieme):
     -- payload JSON compresso con zstd; `undone` = 1 se annullata (si può
     -- ripetere). Se ne tengono poche, le più recenti.
+    -- `kind` dice che operazione è, `fmt` la versione del formato del
+    -- payload: una versione futura riconosce (o rifiuta) quelli vecchi.
     CREATE TABLE undo_log (
         id         INTEGER PRIMARY KEY AUTOINCREMENT,
         created_at INTEGER NOT NULL,
+        kind       TEXT NOT NULL,
+        fmt        INTEGER NOT NULL DEFAULT 1,
         label      TEXT NOT NULL,
         payload    BLOB NOT NULL,
         undone     INTEGER NOT NULL DEFAULT 0
@@ -627,27 +638,61 @@ const MIGRATIONS: &[&str] = &[
     ) WITHOUT ROWID;
     CREATE INDEX memory_assets_asset ON memory_assets(asset_id);
 
+    -- Indice parziale: le query devono contenere `rating > 0` per usarlo.
     CREATE INDEX assets_rating ON assets(rating, taken_at DESC) WHERE rating > 0;
     CREATE INDEX assets_place ON assets(place_id) WHERE place_id IS NOT NULL;
+    CREATE INDEX assets_analysis ON assets(analysis_ver);
+
+    -- Parola chiave con i suoi antenati (a1 = genitore, fino a 7 livelli
+    -- sopra) e il testo per la ricerca (nomi di tutto il percorso). Senza
+    -- CTE: nei trigger SQLite non le ammette.
+    CREATE VIEW keyword_chain(id, a1, a2, a3, a4, a5, a6, a7, text) AS
+        SELECT k0.id, k1.id, k2.id, k3.id, k4.id, k5.id, k6.id, k7.id,
+               trim(k0.name || ' ' || COALESCE(k1.name,'') || ' ' || COALESCE(k2.name,'') || ' ' ||
+                    COALESCE(k3.name,'') || ' ' || COALESCE(k4.name,'') || ' ' || COALESCE(k5.name,'') || ' ' ||
+                    COALESCE(k6.name,'') || ' ' || COALESCE(k7.name,''))
+        FROM keywords k0
+        LEFT JOIN keywords k1 ON k1.id = k0.parent_id
+        LEFT JOIN keywords k2 ON k2.id = k1.parent_id
+        LEFT JOIN keywords k3 ON k3.id = k2.parent_id
+        LEFT JOIN keywords k4 ON k4.id = k3.parent_id
+        LEFT JOIN keywords k5 ON k5.id = k4.parent_id
+        LEFT JOIN keywords k6 ON k6.id = k5.parent_id
+        LEFT JOIN keywords k7 ON k7.id = k6.parent_id;
+    -- Niente cicli e niente oltre gli 8 livelli.
+    CREATE TRIGGER keywords_depth_ins BEFORE INSERT ON keywords
+    WHEN new.parent_id IS NOT NULL BEGIN
+        SELECT RAISE(ABORT, 'keyword too deep')
+        WHERE (SELECT a7 FROM keyword_chain WHERE id = new.parent_id) IS NOT NULL;
+    END;
+    CREATE TRIGGER keywords_cycle_upd BEFORE UPDATE OF parent_id ON keywords
+    WHEN new.parent_id IS NOT NULL BEGIN
+        SELECT RAISE(ABORT, 'keyword cycle')
+        WHERE new.parent_id = new.id OR EXISTS (SELECT 1 FROM keyword_chain c WHERE c.id = new.parent_id
+            AND new.id IN (c.a1, c.a2, c.a3, c.a4, c.a5, c.a6, c.a7));
+        SELECT RAISE(ABORT, 'keyword too deep')
+        WHERE (SELECT a7 FROM keyword_chain WHERE id = new.parent_id) IS NOT NULL;
+    END;
 
     -- Ricerca a testo libero con le parole chiave (tutti i livelli del
-    -- percorso, separati da spazi).
+    -- percorso, separati da spazi). `extra`: testo aggiunto da funzioni
+    -- future (luoghi, persone) senza ricostruire la tabella.
     DROP TRIGGER IF EXISTS assets_fts_ins;
     DROP TRIGGER IF EXISTS assets_fts_del;
     DROP TRIGGER IF EXISTS assets_fts_upd;
     DROP TABLE IF EXISTS assets_fts;
     CREATE VIRTUAL TABLE assets_fts USING fts5(
-        filename, title, caption, camera, keywords,
+        filename, title, caption, camera, keywords, extra,
         tokenize = 'unicode61 remove_diacritics 2'
     );
-    INSERT INTO assets_fts(rowid, filename, title, caption, camera, keywords)
+    INSERT INTO assets_fts(rowid, filename, title, caption, camera, keywords, extra)
         SELECT id, filename, COALESCE(title,''), COALESCE(caption,''),
-               trim(COALESCE(make,'') || ' ' || COALESCE(model,'') || ' ' || COALESCE(lens,'')), ''
+               trim(COALESCE(make,'') || ' ' || COALESCE(model,'') || ' ' || COALESCE(lens,'')), '', ''
         FROM assets;
     CREATE TRIGGER assets_fts_ins AFTER INSERT ON assets BEGIN
-        INSERT INTO assets_fts(rowid, filename, title, caption, camera, keywords) VALUES (new.id, new.filename,
+        INSERT INTO assets_fts(rowid, filename, title, caption, camera, keywords, extra) VALUES (new.id, new.filename,
             COALESCE(new.title,''), COALESCE(new.caption,''),
-            trim(COALESCE(new.make,'') || ' ' || COALESCE(new.model,'') || ' ' || COALESCE(new.lens,'')), '');
+            trim(COALESCE(new.make,'') || ' ' || COALESCE(new.model,'') || ' ' || COALESCE(new.lens,'')), '', '');
     END;
     CREATE TRIGGER assets_fts_del AFTER DELETE ON assets BEGIN
         DELETE FROM assets_fts WHERE rowid = old.id;
@@ -658,25 +703,35 @@ const MIGRATIONS: &[&str] = &[
             camera = trim(COALESCE(new.make,'') || ' ' || COALESCE(new.model,'') || ' ' || COALESCE(new.lens,''))
         WHERE rowid = new.id;
     END;
-    -- Testo delle parole chiave di una foto, ricalcolato quando cambiano i
-    -- collegamenti o il nome di una parola chiave.
+    -- Testo delle parole chiave di una foto (con gli antenati), ricalcolato
+    -- quando cambiano i collegamenti, il nome o la posizione di una parola
+    -- chiave. Le modifiche in blocco conviene farle per foto, in una sola
+    -- transazione: ogni collegamento riscrive la riga FTS della foto.
     CREATE TRIGGER asset_keywords_fts_ins AFTER INSERT ON asset_keywords BEGIN
-        UPDATE assets_fts SET keywords = COALESCE((SELECT group_concat(k.name, ' ')
-            FROM asset_keywords ak JOIN keywords k ON k.id = ak.keyword_id
+        UPDATE assets_fts SET keywords = COALESCE((SELECT group_concat(c.text, ' ')
+            FROM asset_keywords ak JOIN keyword_chain c ON c.id = ak.keyword_id
             WHERE ak.asset_id = new.asset_id), '')
         WHERE rowid = new.asset_id;
     END;
     CREATE TRIGGER asset_keywords_fts_del AFTER DELETE ON asset_keywords BEGIN
-        UPDATE assets_fts SET keywords = COALESCE((SELECT group_concat(k.name, ' ')
-            FROM asset_keywords ak JOIN keywords k ON k.id = ak.keyword_id
+        UPDATE assets_fts SET keywords = COALESCE((SELECT group_concat(c.text, ' ')
+            FROM asset_keywords ak JOIN keyword_chain c ON c.id = ak.keyword_id
             WHERE ak.asset_id = old.asset_id), '')
         WHERE rowid = old.asset_id;
     END;
-    CREATE TRIGGER keywords_fts_upd AFTER UPDATE OF name ON keywords BEGIN
-        UPDATE assets_fts SET keywords = COALESCE((SELECT group_concat(k.name, ' ')
-            FROM asset_keywords ak JOIN keywords k ON k.id = ak.keyword_id
+    CREATE TRIGGER asset_keywords_fts_upd AFTER UPDATE ON asset_keywords BEGIN
+        UPDATE assets_fts SET keywords = COALESCE((SELECT group_concat(c.text, ' ')
+            FROM asset_keywords ak JOIN keyword_chain c ON c.id = ak.keyword_id
             WHERE ak.asset_id = assets_fts.rowid), '')
-        WHERE rowid IN (SELECT asset_id FROM asset_keywords WHERE keyword_id = new.id);
+        WHERE rowid IN (old.asset_id, new.asset_id);
+    END;
+    -- Rinomina o spostamento: cambiano anche le foto dei discendenti.
+    CREATE TRIGGER keywords_fts_upd AFTER UPDATE OF name, parent_id ON keywords BEGIN
+        UPDATE assets_fts SET keywords = COALESCE((SELECT group_concat(c.text, ' ')
+            FROM asset_keywords ak JOIN keyword_chain c ON c.id = ak.keyword_id
+            WHERE ak.asset_id = assets_fts.rowid), '')
+        WHERE rowid IN (SELECT ak.asset_id FROM asset_keywords ak JOIN keyword_chain c ON c.id = ak.keyword_id
+            WHERE new.id IN (c.id, c.a1, c.a2, c.a3, c.a4, c.a5, c.a6, c.a7));
     END;
     "#,
 ];
@@ -780,7 +835,9 @@ impl Db {
                 // migrazione è già confermata; il catalogo resta solo un po'
                 // più grande.
                 if !fresh {
-                    if let Err(e) = db.conn.execute_batch("VACUUM;") {
+                    // Il VACUUM in WAL passa tutto il catalogo nel WAL: si
+                    // riporta subito nel file e il WAL torna vuoto.
+                    if let Err(e) = db.conn.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);") {
                         log::warn!("compattazione dopo la migrazione non riuscita: {e}");
                     }
                 }
@@ -811,9 +868,11 @@ impl Db {
     /// aperta come libreria, che da quel momento è una libreria a sé e la
     /// copia di sicurezza dell'originale non ci scrive più.
     pub fn reset_library_id(&self) -> Result<String> {
-        self.conn
-            .execute("DELETE FROM meta WHERE key='library_id'", [])?;
+        // In una transazione: mai un catalogo rimasto senza identificativo.
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM meta WHERE key='library_id'", [])?;
         self.ensure_library_id()?;
+        tx.commit()?;
         self.library_id()
     }
 
@@ -1050,6 +1109,18 @@ impl Db {
             .query_row([hash], |r| r.get(0))
             .optional()?;
         c.map(|c| Codec::parse(&c)).transpose()
+    }
+
+    /// Codec e dimensione su disco di un blob, `None` se il catalogo non lo
+    /// conosce più.
+    pub fn blob_live(&self, hash: &str) -> Result<Option<(Codec, u64)>> {
+        let r: Option<(String, i64)> = self
+            .conn
+            .prepare_cached("SELECT codec, stored_size FROM blobs WHERE hash=?1")?
+            .query_row([hash], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        r.map(|(c, n)| Ok((Codec::parse(&c)?, n.max(0) as u64)))
+            .transpose()
     }
 
     /// Il catalogo conosce questo blob? A differenza di `blob_codec` non
@@ -2760,9 +2831,12 @@ fn valid_only<T>(rows: Vec<T>, table: &str, hash: impl Fn(&T) -> &String) -> Vec
 /// Cartella dei backup del catalogo, accanto a `library.db`.
 /// Controllo di integrità completo di un catalogo su disco (aperto in sola
 /// lettura, senza toccarlo). Errore se SQLite trova problemi.
-pub fn check_integrity(path: &Path) -> Result<()> {
+pub fn check_integrity(path: &Path, quick: bool) -> Result<()> {
     let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let res: String = conn.query_row("PRAGMA integrity_check(1)", [], |r| r.get(0))?;
+    // `quick_check` salta il confronto tra tabelle e indici: molto più
+    // veloce su cataloghi grandi, abbastanza per una copia appena fatta.
+    let pragma = if quick { "PRAGMA quick_check(1)" } else { "PRAGMA integrity_check(1)" };
+    let res: String = conn.query_row(pragma, [], |r| r.get(0))?;
     anyhow::ensure!(res == "ok", "{}: {res}", tr!(CatalogDamaged));
     Ok(())
 }
@@ -3245,13 +3319,45 @@ mod tests {
         // Le parole chiave entrano nella ricerca e la seguono nei cambi.
         db.conn
             .execute_batch(
-                "INSERT INTO keywords(id, name, parent_id, created_at) VALUES (1, 'Montagna', NULL, 0);
-                 INSERT INTO keywords(id, name, parent_id, created_at) VALUES (2, 'Dolomiti', 1, 0);
+                "INSERT INTO keywords(id, name, name_key, parent_id, created_at) VALUES (1, 'Montagna', 'montagna', NULL, 0);
+                 INSERT INTO keywords(id, name, name_key, parent_id, created_at) VALUES (2, 'Dolomiti', 'dolomiti', 1, 0);
+                 INSERT INTO keywords(id, name, name_key, parent_id, created_at) VALUES (3, 'Mare', 'mare', NULL, 0);
                  INSERT INTO asset_keywords VALUES (5, 2);
                  INSERT INTO asset_keywords VALUES (6, 1);",
             )
             .unwrap();
         assert_eq!(ids("dolomiti"), vec![5]);
+        // Gli antenati entrano nella ricerca: "montagna" trova anche la foto
+        // collegata solo a "Dolomiti".
+        let mut m = ids("montagna");
+        m.sort();
+        assert_eq!(m, vec![5, 6]);
+        // Spostare una parola chiave aggiorna le foto dei discendenti.
+        db.conn
+            .execute("UPDATE keywords SET parent_id=3 WHERE id=2", [])
+            .unwrap();
+        assert_eq!(ids("mare"), vec![5]);
+        assert_eq!(ids("montagna"), vec![6]);
+        db.conn
+            .execute("UPDATE keywords SET parent_id=1 WHERE id=2", [])
+            .unwrap();
+        // Niente cicli, niente "|" nel nome, niente doppioni anche non ASCII.
+        assert!(db
+            .conn
+            .execute("UPDATE keywords SET parent_id=2 WHERE id=1", [])
+            .is_err());
+        assert!(db
+            .conn
+            .execute("INSERT INTO keywords(name, name_key, created_at) VALUES ('a|b', 'a|b', 0)", [])
+            .is_err());
+        assert!(db
+            .conn
+            .execute("INSERT INTO keywords(name, name_key, created_at) VALUES ('MARE', 'mare', 0)", [])
+            .is_err());
+        assert!(db
+            .conn
+            .execute("UPDATE assets SET rating=6 WHERE id=1", [])
+            .is_err());
         db.conn
             .execute("UPDATE keywords SET name='Alpi' WHERE id=2", [])
             .unwrap();
@@ -3260,7 +3366,7 @@ mod tests {
         db.conn
             .execute("DELETE FROM asset_keywords WHERE asset_id=6", [])
             .unwrap();
-        assert!(ids("montagna").is_empty());
+        assert_eq!(ids("montagna"), vec![5]);
         // Eliminare la parola chiave padre toglie anche le figlie e i
         // collegamenti, e la ricerca non le trova più.
         db.conn

@@ -79,7 +79,6 @@ impl Drop for JobGuard {
     }
 }
 
-#[allow(dead_code)] // usati dalle funzioni della 0.1.6 man mano che arrivano
 impl JobRegistry {
     fn map(&self) -> std::sync::MutexGuard<'_, HashMap<JobKind, Arc<AtomicBool>>> {
         self.running.lock().unwrap_or_else(|p| p.into_inner())
@@ -124,6 +123,21 @@ impl JobRegistry {
         let end = Instant::now() + timeout;
         loop {
             if self.map().is_empty() {
+                return true;
+            }
+            if Instant::now() >= end {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Aspetta che finisca il lavoro di quel tipo, al massimo `timeout`.
+    /// Bloccante. Vero se non c'è più.
+    pub fn wait_kind_idle(&self, kind: JobKind, timeout: Duration) -> bool {
+        let end = Instant::now() + timeout;
+        loop {
+            if !self.is_running(kind) {
                 return true;
             }
             if Instant::now() >= end {

@@ -4,9 +4,11 @@
 //! cloud). S3, FTP e SFTP arrivano con la stessa interfaccia.
 
 use anyhow::{bail, Context, Result};
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 /// Byte letti e scritti a ogni passo nelle copie.
 const CHUNK: usize = 1 << 20;
@@ -20,6 +22,18 @@ pub trait Remote: Send + Sync {
     /// vecchio o quello nuovo completo, mai uno a metà. Restituisce byte
     /// scritti e BLAKE3 di ciò che è stato inviato.
     fn put(&self, path: &str, src: &mut dyn Read) -> Result<(u64, String)>;
+    /// Come `put`, ma la durabilità completa (fino al supporto fisico) può
+    /// arrivare solo con il prossimo [`Remote::barrier`]: per i molti file
+    /// di un giro, che si registrano come copiati solo dopo la barriera.
+    fn put_batched(&self, path: &str, src: &mut dyn Read) -> Result<(u64, String)> {
+        self.put(path, src)
+    }
+    /// Rende durevoli tutte le scritture fatte con `put_batched`.
+    fn barrier(&self) -> Result<()> {
+        Ok(())
+    }
+    /// Nessun file né cartella (a parte quelli nascosti) nella radice.
+    fn is_empty(&self) -> Result<bool>;
     /// Rilegge l'oggetto dalla destinazione (non da una cache locale, dove
     /// si può) e ne restituisce dimensione e BLAKE3.
     fn read_back(&self, path: &str) -> Result<(u64, String)>;
@@ -72,11 +86,82 @@ pub(crate) fn pump(src: &mut dyn Read, out: &mut dyn Write) -> Result<(u64, Stri
 /// (`<destinazione>/<Nome>.photoapp`).
 pub struct FsRemote {
     root: PathBuf,
+    /// Cartelle con file scritti da `put_batched` dopo l'ultima barriera.
+    dirty: Mutex<HashSet<PathBuf>>,
+}
+
+/// Prefisso dei file temporanei: comincia con ".tmp" così chi apre la copia
+/// come libreria li riconosce come avanzi e li pulisce, e il giro li toglie
+/// dalle cartelle degli originali (vedi `engine`).
+pub const TEMP_PREFIX: &str = ".tmp-copia-";
+
+/// Alcuni file system (FUSE, certe condivisioni di rete) non supportano la
+/// sincronizzazione e rispondono EINVAL o ENOTSUP: lì si va avanti, perché
+/// la rilettura dopo la scrittura controlla comunque il file.
+fn tolerate_unsupported(r: std::io::Result<()>) -> std::io::Result<()> {
+    match r {
+        #[cfg(unix)]
+        Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL) | Some(libc::ENOTSUP)) => {
+            log::debug!("sincronizzazione non supportata dalla destinazione: {e}");
+            Ok(())
+        }
+        r => r,
+    }
+}
+
+/// Rinomina il temporaneo al suo posto. Su Windows un antivirus o il client
+/// di sincronizzazione possono tenere aperto per un attimo il file da
+/// sostituire ("accesso negato"): si riprova qualche volta.
+fn persist(mut tmp: tempfile::NamedTempFile, dest: &Path) -> std::io::Result<()> {
+    let mut tries = 0;
+    loop {
+        match tmp.persist(dest) {
+            Ok(_) => return Ok(()),
+            Err(e) if cfg!(windows)
+                && e.error.kind() == std::io::ErrorKind::PermissionDenied
+                && tries < 5 =>
+            {
+                tries += 1;
+                tmp = e.file;
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            Err(e) => return Err(e.error),
+        }
+    }
 }
 
 impl FsRemote {
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: root.into(),
+            dirty: Mutex::new(HashSet::new()),
+        }
+    }
+
+    fn write(&self, path: &str, src: &mut dyn Read, batched: bool) -> Result<(u64, String)> {
+        let dest = self.path(path)?;
+        let dir = dest.parent().context("cartella")?;
+        fs::create_dir_all(dir)?;
+        let mut tmp = tempfile::Builder::new()
+            .prefix(TEMP_PREFIX)
+            .suffix(".tmp")
+            .tempfile_in(dir)?;
+        let res = pump(src, tmp.as_file_mut())?;
+        if batched {
+            // Fino alla cache del disco; la barriera la svuota (macOS).
+            tolerate_unsupported(photocore::store::sync_file(tmp.as_file()))?;
+        } else {
+            tolerate_unsupported(photocore::store::full_sync(tmp.as_file()))?;
+        }
+        persist(tmp, &dest)?;
+        photocore::store::sync_dir(dir);
+        if batched {
+            self.dirty
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(dir.to_path_buf());
+        }
+        Ok(res)
     }
 
     pub fn root(&self) -> &Path {
@@ -102,8 +187,12 @@ fn open_uncached(path: &Path) -> std::io::Result<File> {
     {
         use std::os::fd::AsRawFd;
         // SAFETY: descrittore valido per tutta la durata di `f`.
-        unsafe {
-            libc::fcntl(f.as_raw_fd(), libc::F_NOCACHE, 1);
+        if unsafe { libc::fcntl(f.as_raw_fd(), libc::F_NOCACHE, 1) } == -1 {
+            // Si rilegge lo stesso, magari dalla cache: lo si annota.
+            log::debug!(
+                "rilettura senza F_NOCACHE: {}",
+                std::io::Error::last_os_error()
+            );
         }
     }
     Ok(f)
@@ -116,7 +205,8 @@ impl Remote for FsRemote {
         // sistema, in un punto di montaggio vuoto).
         let parent = self.root.parent().context("cartella della copia")?;
         if !parent.is_dir() {
-            bail!("{} non raggiungibile", parent.display());
+            log::info!("{} non raggiungibile", parent.display());
+            return Err(crate::engine::BackupError::Unreachable.into());
         }
         Ok(())
     }
@@ -131,20 +221,56 @@ impl Remote for FsRemote {
     }
 
     fn put(&self, path: &str, src: &mut dyn Read) -> Result<(u64, String)> {
-        let dest = self.path(path)?;
-        let dir = dest.parent().context("cartella")?;
-        fs::create_dir_all(dir)?;
-        // Il file temporaneo comincia con "." e finisce con ".tmp": chi apre
-        // la copia come libreria lo ignora e lo pulisce.
-        let mut tmp = tempfile::Builder::new()
-            .prefix(".copia-")
-            .suffix(".tmp")
-            .tempfile_in(dir)?;
-        let res = pump(src, tmp.as_file_mut())?;
-        photocore::store::full_sync(tmp.as_file())?;
-        tmp.persist(&dest).map_err(|e| e.error)?;
-        photocore::store::sync_dir(dir);
-        Ok(res)
+        self.write(path, src, false)
+    }
+
+    fn put_batched(&self, path: &str, src: &mut dyn Read) -> Result<(u64, String)> {
+        self.write(path, src, true)
+    }
+
+    fn barrier(&self) -> Result<()> {
+        let dirs: Vec<PathBuf> = self
+            .dirty
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
+            .collect();
+        if dirs.is_empty() {
+            return Ok(());
+        }
+        // Su macOS un solo F_FULLFSYNC svuota la cache del disco per tutti
+        // i file e le cartelle scritti prima (come `durability_barrier`
+        // dello store). Altrove ogni file è già durevole (`sync_all`).
+        #[cfg(target_os = "macos")]
+        {
+            let res = File::open(&dirs[0]).and_then(|d| photocore::store::full_sync(&d));
+            if let Err(e) = tolerate_unsupported(res) {
+                // Le cartelle tornano da sincronizzare: niente si registra
+                // come copiato finché la barriera non riesce.
+                self.dirty
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .extend(dirs);
+                return Err(e.into());
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        drop(dirs);
+        Ok(())
+    }
+
+    fn is_empty(&self) -> Result<bool> {
+        let rd = match fs::read_dir(&self.root) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+            Err(e) => return Err(e.into()),
+        };
+        for e in rd {
+            if !e?.file_name().to_string_lossy().starts_with('.') {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     fn read_back(&self, path: &str) -> Result<(u64, String)> {
@@ -214,12 +340,13 @@ pub mod fake {
         pub fail_after_puts: AtomicUsize,
         pub puts: AtomicUsize,
         pub deletes: AtomicUsize,
+        pub barriers: AtomicUsize,
     }
 
     impl FakeRemote {
         fn up(&self) -> Result<()> {
             if self.offline.load(Ordering::SeqCst) {
-                bail!("destinazione non raggiungibile");
+                return Err(crate::engine::BackupError::Unreachable.into());
             }
             Ok(())
         }
@@ -264,6 +391,15 @@ pub mod fake {
             self.files.lock().unwrap().insert(path.to_string(), data);
             self.puts.fetch_add(1, Ordering::SeqCst);
             Ok(res)
+        }
+        fn barrier(&self) -> Result<()> {
+            self.up()?;
+            self.barriers.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        fn is_empty(&self) -> Result<bool> {
+            self.up()?;
+            Ok(self.files.lock().unwrap().keys().all(|k| k.starts_with('.')))
         }
         fn read_back(&self, path: &str) -> Result<(u64, String)> {
             self.up()?;
@@ -335,8 +471,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let r = FsRemote::new(dir.path().join("L.photoapp"));
         r.probe().unwrap();
+        assert!(r.is_empty().unwrap());
         let (n, h) = r.put("originals/ab/x", &mut &b"ciao"[..]).unwrap();
         assert_eq!(n, 4);
+        assert!(!r.is_empty().unwrap());
+        r.put_batched("originals/cd/y", &mut &b"ciao"[..]).unwrap();
+        r.barrier().unwrap();
+        assert_eq!(r.stat("originals/cd/y").unwrap(), Some(4));
         assert_eq!(r.read_back("originals/ab/x").unwrap(), (4, h));
         assert_eq!(r.stat("originals/ab/x").unwrap(), Some(4));
         assert_eq!(r.list("originals/ab").unwrap(), vec![("x".to_string(), 4)]);
