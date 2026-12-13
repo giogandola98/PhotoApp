@@ -13,7 +13,7 @@
 use crate::jobs::JobKind;
 use crate::{blocking, AppState, R};
 use photobackup::engine::Phase;
-use photobackup::{Destination, FsRemote, Options, Outcome, Remote, State};
+use photobackup::{Destination, FsRemote, Options, Outcome, Remote, RunEnd, State};
 use photocore::{tr, Library};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -57,6 +57,8 @@ struct Sched {
     probing: HashSet<String>,
     /// Giro in corso.
     running: Option<Running>,
+    /// Destinazioni in rimozione: nessun giro vi parte.
+    removing: HashSet<String>,
     /// Ultimo testo messo nel menu (si riscrive solo se cambia).
     menu_text: String,
 }
@@ -90,6 +92,7 @@ impl Scheduler {
         // Due richieste per la stessa destinazione: le conferme si sommano.
         let o = s.forced.entry(id.to_string()).or_default();
         o.take_over |= opts.take_over;
+        o.restart |= opts.restart;
         o.confirm_deletes |= opts.confirm_deletes;
         drop(s);
         self.wake.notify_all();
@@ -198,11 +201,18 @@ pub fn start(app: &AppHandle) {
                 // sempre: si registra e si riprova al prossimo controllo.
                 retry = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tick(&app))) {
                     Ok(r) => r,
-                    Err(_) => {
-                        log::error!("copia di sicurezza: errore imprevisto nel giro");
+                    Err(p) => {
+                        let msg = p
+                            .downcast_ref::<&str>()
+                            .map(|s| s.to_string())
+                            .or_else(|| p.downcast_ref::<String>().cloned())
+                            .unwrap_or_default();
+                        log::error!("copia di sicurezza: errore imprevisto nel giro: {msg}");
                         let state = app.state::<AppState>();
                         state.backup.lock().running = None;
-                        true
+                        // Al prossimo controllo normale, non subito: un errore
+                        // che si ripete non deve girare in tondo.
+                        false
                     }
                 };
             }
@@ -227,7 +237,10 @@ fn probe(app: &AppHandle, d: &Destination, remote: &Arc<dyn Remote>) -> bool {
     let spawned = std::thread::Builder::new()
         .name("copia-controllo".into())
         .spawn(move || {
-            let ok = r.probe().is_ok();
+            // Anche se il controllo va in errore imprevisto, la destinazione
+            // non resta "in controllo" per sempre.
+            let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| r.probe().is_ok()))
+                .unwrap_or(false);
             app2.state::<AppState>().backup.lock().probing.remove(&id);
             let _ = tx.send(ok);
         });
@@ -278,9 +291,12 @@ fn tick(app: &AppHandle) -> bool {
     let dests = match st.as_ref().map(|s| s.destinations()) {
         Some(Ok(d)) => d,
         Some(Err(e)) => {
+            // Le richieste dell'utente restano: si riprova al prossimo
+            // controllo. L'interfaccia mostra l'errore (`backup_destinations`).
             log::warn!("destinazioni della copia di sicurezza: {e:#}");
-            Vec::new()
+            return false;
         }
+        None if photobackup::state::state_path(&lib.root).exists() => return false,
         None => Vec::new(),
     };
     let (soon, forced) = {
@@ -303,7 +319,19 @@ fn tick(app: &AppHandle) -> bool {
         let remote = match remote_for(d) {
             Ok(r) => r,
             Err(e) => {
+                // Configurazione non valida: l'errore resta visibile sulla
+                // destinazione invece di sembrare "in attesa".
                 log::warn!("{}: {e:#}", d.name);
+                if let Some(st) = st.as_ref() {
+                    let msg = format!("{e:#}");
+                    let rec = st.run_started(&d.id).and_then(|run| {
+                        st.run_ended(run, &d.id, 0, 0, 0, None, RunEnd::Failed(&msg))
+                    });
+                    if let Err(e) = rec {
+                        log::warn!("{}: errore non registrato: {e:#}", d.name);
+                    }
+                }
+                changed = true;
                 continue;
             }
         };
@@ -331,6 +359,7 @@ fn tick(app: &AppHandle) -> bool {
         let Some(st) = st.as_ref() else { continue };
         match run_one(app, &lib, st, d, remote.as_ref(), asked.unwrap_or_default()) {
             Started::Yes => changed = true,
+            Started::Gone => {}
             Started::Busy => {
                 // Un altro lavoro (o la libreria in chiusura): si riprova.
                 if let Some(o) = asked {
@@ -346,6 +375,7 @@ fn tick(app: &AppHandle) -> bool {
         for (id, o) in deferred {
             let e = s.forced.entry(id).or_default();
             e.take_over |= o.take_over;
+            e.restart |= o.restart;
             e.confirm_deletes |= o.confirm_deletes;
         }
         s.soon |= soon_deferred;
@@ -372,6 +402,8 @@ enum Started {
     Yes,
     /// Non partito: un altro lavoro in corso o libreria in chiusura.
     Busy,
+    /// Non partito: la destinazione è stata tolta nel frattempo.
+    Gone,
 }
 
 fn run_one(
@@ -394,6 +426,12 @@ fn run_one(
     }
     {
         let mut s = state.backup.lock();
+        // Rimozione in corso: `backup_remove` controlla `running` con lo
+        // stesso blocco, quindi o vede questo giro e lo ferma, o il giro
+        // non parte.
+        if s.removing.contains(&d.id) {
+            return Started::Gone;
+        }
         s.last_try.insert(d.id.clone(), Instant::now());
         s.running = Some(Running {
             dest: d.id.clone(),
@@ -404,6 +442,11 @@ fn run_one(
                 bytes: 0,
             },
         });
+    }
+    // Rimossa del tutto tra la lettura dell'elenco e qui.
+    if !matches!(st.destination(&d.id), Ok(Some(_))) {
+        state.backup.lock().running = None;
+        return Started::Gone;
     }
     let _ = app.emit("backup-status", ());
     let cancel = job.cancel_flag();
@@ -543,7 +586,9 @@ pub async fn backup_add_folder(app: AppHandle, path: String) -> R<Vec<DestView>>
         }
     })
     .await;
-    app.state::<AppState>().backup.soon();
+    if res.is_ok() {
+        app.state::<AppState>().backup.soon();
+    }
     res
 }
 
@@ -552,14 +597,21 @@ pub async fn backup_add_folder(app: AppHandle, path: String) -> R<Vec<DestView>>
 pub async fn backup_remove(app: AppHandle, id: String) -> R<Vec<DestView>> {
     let state = app.state::<AppState>();
     let lib = state.lib()?;
-    // Se è in corso un giro su questa destinazione, si ferma prima.
-    let running = state.backup.running_dest().as_deref() == Some(id.as_str());
+    // Se è in corso un giro su questa destinazione, si ferma prima. Dallo
+    // stesso blocco in poi nessun giro nuovo vi parte (vedi `run_one`).
+    let running = {
+        let mut s = state.backup.lock();
+        s.removing.insert(id.clone());
+        s.running.as_ref().is_some_and(|r| r.dest == id)
+    };
     if running {
         state.jobs.cancel(JobKind::Backup);
     }
-    blocking(move || {
+    let id2 = id.clone();
+    let app2 = app.clone();
+    let res = blocking(move || {
         if running
-            && !app
+            && !app2
                 .state::<AppState>()
                 .jobs
                 .wait_kind_idle(JobKind::Backup, Duration::from_secs(30))
@@ -568,10 +620,12 @@ pub async fn backup_remove(app: AppHandle, id: String) -> R<Vec<DestView>> {
             // giro a scrivere su una destinazione cancellata.
             anyhow::bail!(tr!(LibraryBusy));
         }
-        State::open(&lib.root)?.remove_destination(&id)?;
-        views(&app, &lib)
+        State::open(&lib.root)?.remove_destination(&id2)?;
+        views(&app2, &lib)
     })
-    .await
+    .await;
+    app.state::<AppState>().backup.lock().removing.remove(&id);
+    res
 }
 
 #[tauri::command]
@@ -601,18 +655,21 @@ pub async fn backup_set_cloud(app: AppHandle, id: String, cloud: bool) -> R<Vec<
 }
 
 /// "Copia ora": un giro subito. Con `id`, su quella destinazione e con le
-/// conferme date dall'utente (subentro, eliminazioni sospese); senza, su
+/// conferme date dall'utente (subentro, copia da rifare, eliminazioni
+/// sospese); senza, su
 /// tutte quelle attive e senza conferme. Errore se non ce n'è nessuna.
 #[tauri::command]
 pub async fn backup_run_now(
     app: AppHandle,
     id: Option<String>,
     take_over: bool,
+    restart: bool,
     confirm_deletes: bool,
 ) -> R<()> {
     let lib = app.state::<AppState>().lib()?;
     let opts = Options {
         take_over,
+        restart,
         confirm_deletes,
     };
     blocking(move || {

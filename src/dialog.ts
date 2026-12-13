@@ -72,7 +72,8 @@ function custom<T>(spec: DialogSpec<T> | ((close: (v: T) => void) => DialogSpec<
         close(s.cancel);
       } else if (e.key === "Enter" && !e.isComposing) {
         // Un pulsante con il focus si attiva da sé; nelle aree di testo Invio va a capo.
-        if (box.contains(target) && /^(BUTTON|TEXTAREA|SELECT)$/.test(target.tagName)) return;
+        // Un campo con `data-own-enter` (es. una ricerca) usa Invio da sé.
+        if (box.contains(target) && (/^(BUTTON|TEXTAREA|SELECT)$/.test(target.tagName) || target.closest("[data-own-enter]"))) return;
         e.stopPropagation(); e.preventDefault();
         const v = s.enter?.();
         if (v !== undefined) close(v);

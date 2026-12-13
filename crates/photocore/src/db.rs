@@ -643,11 +643,12 @@ const MIGRATIONS: &[&str] = &[
     CREATE INDEX assets_place ON assets(place_id) WHERE place_id IS NOT NULL;
     CREATE INDEX assets_analysis ON assets(analysis_ver);
 
-    -- Parola chiave con i suoi antenati (a1 = genitore, fino a 7 livelli
-    -- sopra) e il testo per la ricerca (nomi di tutto il percorso). Senza
-    -- CTE: nei trigger SQLite non le ammette.
-    CREATE VIEW keyword_chain(id, a1, a2, a3, a4, a5, a6, a7, text) AS
-        SELECT k0.id, k1.id, k2.id, k3.id, k4.id, k5.id, k6.id, k7.id,
+    -- Parola chiave con i suoi antenati (a1 = genitore, fino a 8 livelli
+    -- sopra) e il testo per la ricerca (nomi di tutto il percorso, al
+    -- massimo 8). `a8` serve solo a riconoscere un nono livello. Senza CTE:
+    -- nei trigger SQLite non le ammette.
+    CREATE VIEW keyword_chain(id, a1, a2, a3, a4, a5, a6, a7, a8, text) AS
+        SELECT k0.id, k1.id, k2.id, k3.id, k4.id, k5.id, k6.id, k7.id, k8.id,
                trim(k0.name || ' ' || COALESCE(k1.name,'') || ' ' || COALESCE(k2.name,'') || ' ' ||
                     COALESCE(k3.name,'') || ' ' || COALESCE(k4.name,'') || ' ' || COALESCE(k5.name,'') || ' ' ||
                     COALESCE(k6.name,'') || ' ' || COALESCE(k7.name,''))
@@ -658,20 +659,30 @@ const MIGRATIONS: &[&str] = &[
         LEFT JOIN keywords k4 ON k4.id = k3.parent_id
         LEFT JOIN keywords k5 ON k5.id = k4.parent_id
         LEFT JOIN keywords k6 ON k6.id = k5.parent_id
-        LEFT JOIN keywords k7 ON k7.id = k6.parent_id;
-    -- Niente cicli e niente oltre gli 8 livelli.
+        LEFT JOIN keywords k7 ON k7.id = k6.parent_id
+        LEFT JOIN keywords k8 ON k8.id = k7.parent_id;
+    -- Niente cicli e niente oltre gli 8 livelli, nemmeno spostando un ramo
+    -- con i suoi discendenti.
     CREATE TRIGGER keywords_depth_ins BEFORE INSERT ON keywords
     WHEN new.parent_id IS NOT NULL BEGIN
         SELECT RAISE(ABORT, 'keyword too deep')
         WHERE (SELECT a7 FROM keyword_chain WHERE id = new.parent_id) IS NOT NULL;
     END;
     CREATE TRIGGER keywords_cycle_upd BEFORE UPDATE OF parent_id ON keywords
-    WHEN new.parent_id IS NOT NULL BEGIN
+    WHEN new.parent_id IS NOT NULL AND new.parent_id IS NOT old.parent_id BEGIN
         SELECT RAISE(ABORT, 'keyword cycle')
         WHERE new.parent_id = new.id OR EXISTS (SELECT 1 FROM keyword_chain c WHERE c.id = new.parent_id
             AND new.id IN (c.a1, c.a2, c.a3, c.a4, c.a5, c.a6, c.a7));
         SELECT RAISE(ABORT, 'keyword too deep')
         WHERE (SELECT a7 FROM keyword_chain WHERE id = new.parent_id) IS NOT NULL;
+    END;
+    -- Dopo lo spostamento: un discendente finito al nono livello annulla
+    -- tutto (prima nessuno ci arrivava, quindi viene dal ramo spostato).
+    CREATE TRIGGER keywords_depth_upd AFTER UPDATE OF parent_id ON keywords
+    WHEN new.parent_id IS NOT NULL AND new.parent_id IS NOT old.parent_id BEGIN
+        SELECT RAISE(ABORT, 'keyword too deep')
+        WHERE EXISTS (SELECT 1 FROM keyword_chain c WHERE c.a8 IS NOT NULL
+            AND new.id IN (c.id, c.a1, c.a2, c.a3, c.a4, c.a5, c.a6, c.a7));
     END;
 
     -- Ricerca a testo libero con le parole chiave (tutti i livelli del
@@ -719,19 +730,24 @@ const MIGRATIONS: &[&str] = &[
             WHERE ak.asset_id = old.asset_id), '')
         WHERE rowid = old.asset_id;
     END;
-    CREATE TRIGGER asset_keywords_fts_upd AFTER UPDATE ON asset_keywords BEGIN
+    CREATE TRIGGER asset_keywords_fts_upd AFTER UPDATE ON asset_keywords
+    WHEN old.asset_id IS NOT new.asset_id OR old.keyword_id IS NOT new.keyword_id BEGIN
         UPDATE assets_fts SET keywords = COALESCE((SELECT group_concat(c.text, ' ')
             FROM asset_keywords ak JOIN keyword_chain c ON c.id = ak.keyword_id
             WHERE ak.asset_id = assets_fts.rowid), '')
         WHERE rowid IN (old.asset_id, new.asset_id);
     END;
     -- Rinomina o spostamento: cambiano anche le foto dei discendenti.
-    CREATE TRIGGER keywords_fts_upd AFTER UPDATE OF name, parent_id ON keywords BEGIN
+    -- Prima le parole chiave toccate (poche righe), poi le loro foto con
+    -- l'indice `asset_keywords_kw`: mai una lettura di tutti i collegamenti.
+    CREATE TRIGGER keywords_fts_upd AFTER UPDATE OF name, parent_id ON keywords
+    WHEN old.name IS NOT new.name OR old.parent_id IS NOT new.parent_id BEGIN
         UPDATE assets_fts SET keywords = COALESCE((SELECT group_concat(c.text, ' ')
             FROM asset_keywords ak JOIN keyword_chain c ON c.id = ak.keyword_id
             WHERE ak.asset_id = assets_fts.rowid), '')
-        WHERE rowid IN (SELECT ak.asset_id FROM asset_keywords ak JOIN keyword_chain c ON c.id = ak.keyword_id
-            WHERE new.id IN (c.id, c.a1, c.a2, c.a3, c.a4, c.a5, c.a6, c.a7));
+        WHERE rowid IN (SELECT ak.asset_id FROM asset_keywords ak
+            WHERE ak.keyword_id IN (SELECT c.id FROM keyword_chain c
+                WHERE new.id IN (c.id, c.a1, c.a2, c.a3, c.a4, c.a5, c.a6, c.a7)));
     END;
     "#,
 ];
@@ -837,8 +853,13 @@ impl Db {
                 if !fresh {
                     // Il VACUUM in WAL passa tutto il catalogo nel WAL: si
                     // riporta subito nel file e il WAL torna vuoto.
-                    if let Err(e) = db.conn.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);") {
+                    // Separati: anche se il VACUUM non riesce (disco pieno), il
+                    // WAL della migrazione torna nel file.
+                    if let Err(e) = db.conn.execute_batch("VACUUM;") {
                         log::warn!("compattazione dopo la migrazione non riuscita: {e}");
+                    }
+                    if let Err(e) = db.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);") {
+                        log::warn!("WAL dopo la migrazione non svuotato: {e}");
                     }
                 }
             }
@@ -3358,6 +3379,38 @@ mod tests {
             .conn
             .execute("UPDATE assets SET rating=6 WHERE id=1", [])
             .is_err());
+        // Al massimo 8 livelli: una catena 100..107, poi un ramo di 3
+        // livelli (200..202) che si può spostare solo dove ci sta.
+        for i in 0..8 {
+            let parent = if i == 0 { "NULL".to_string() } else { (99 + i).to_string() };
+            db.conn
+                .execute(
+                    &format!("INSERT INTO keywords(id, parent_id, name, name_key, created_at) VALUES ({}, {parent}, 'l{i}', 'l{i}', 0)", 100 + i),
+                    [],
+                )
+                .unwrap();
+        }
+        assert!(db
+            .conn
+            .execute("INSERT INTO keywords(id, parent_id, name, name_key, created_at) VALUES (108, 107, 'l8', 'l8', 0)", [])
+            .is_err());
+        db.conn
+            .execute_batch(
+                "INSERT INTO keywords(id, parent_id, name, name_key, created_at) VALUES (200, NULL, 'r0', 'r0', 0);
+                 INSERT INTO keywords(id, parent_id, name, name_key, created_at) VALUES (201, 200, 'r1', 'r1', 0);
+                 INSERT INTO keywords(id, parent_id, name, name_key, created_at) VALUES (202, 201, 'r2', 'r2', 0);",
+            )
+            .unwrap();
+        assert!(db
+            .conn
+            .execute("UPDATE keywords SET parent_id=105 WHERE id=200", [])
+            .is_err());
+        db.conn
+            .execute("UPDATE keywords SET parent_id=104 WHERE id=200", [])
+            .unwrap();
+        db.conn
+            .execute("DELETE FROM keywords WHERE id IN (100, 200)", [])
+            .unwrap();
         db.conn
             .execute("UPDATE keywords SET name='Alpi' WHERE id=2", [])
             .unwrap();

@@ -162,9 +162,12 @@ impl State {
             "stato della copia di sicurezza di una versione più recente ({v})"
         );
         conn.execute_batch(SCHEMA)?;
-        conn.execute_batch(&format!(
-            "PRAGMA foreign_keys = ON; PRAGMA user_version = {STATE_VERSION};"
-        ))?;
+        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        // Scritta solo la prima volta: ogni scrittura prende il blocco, e
+        // l'app e il comando `photobackup` possono aprire insieme.
+        if v < STATE_VERSION {
+            conn.execute_batch(&format!("PRAGMA user_version = {STATE_VERSION};"))?;
+        }
         // Se l'app e il comando `photobackup` aprono insieme per la prima
         // volta, vince il primo identificativo scritto e lo leggono entrambi.
         conn.execute(
@@ -205,9 +208,13 @@ impl State {
 
     fn row(r: &rusqlite::Row) -> rusqlite::Result<Destination> {
         let config: String = r.get(3)?;
-        let config = serde_json::from_str(&config).map_err(|e| {
-            rusqlite::Error::FromSqlConversionFailure(3, rusqlite::types::Type::Text, Box::new(e))
-        })?;
+        // Una configurazione illeggibile non nasconde le altre destinazioni:
+        // questa resta in elenco e il suo giro fallisce con un errore
+        // visibile (percorso mancante).
+        let config = serde_json::from_str(&config).unwrap_or_else(|e| {
+            log::warn!("configurazione di una destinazione illeggibile: {e}");
+            serde_json::Value::Null
+        });
         Ok(Destination {
             id: r.get(0)?,
             kind: r.get(1)?,
@@ -283,7 +290,11 @@ impl State {
     /// Solo le copie di lavoro e gli oggetti già segnati come mancanti:
     /// quanto serve a un giro in cui il catalogo non è cambiato.
     pub fn objects_light(&self, dest: &str) -> Result<HashMap<String, Object>> {
-        self.objects_where(dest, "AND (name LIKE 'edits/%' OR missing_since IS NOT NULL)")
+        // Intervallo sul nome (usa la chiave primaria) invece di LIKE, che
+        // ignorerebbe le maiuscole e leggerebbe tutte le righe.
+        let mut m = self.objects_where(dest, "AND name >= 'edits/' AND name < 'edits0'")?;
+        m.extend(self.objects_where(dest, "AND missing_since IS NOT NULL")?);
+        Ok(m)
     }
 
     pub fn object_count(&self, dest: &str) -> Result<u64> {
@@ -408,12 +419,14 @@ impl State {
     /// La destinazione è stata svuotata (o non è più quella di prima): si
     /// dimentica tutto ciò che si credeva copiato.
     pub fn forget_all(&self, dest: &str) -> Result<()> {
-        self.conn
-            .execute("DELETE FROM objects WHERE dest_id=?1", [dest])?;
-        self.conn.execute(
+        // Insieme: mai un segno di "catalogo già copiato" senza oggetti.
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
             "UPDATE destinations SET catalog_mark=NULL, checked_at=NULL WHERE id=?1",
             [dest],
         )?;
+        tx.execute("DELETE FROM objects WHERE dest_id=?1", [dest])?;
+        tx.commit()?;
         Ok(())
     }
 

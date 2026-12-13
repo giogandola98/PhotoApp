@@ -105,20 +105,33 @@ class App {
       "backup-settings": () => backupDialog(),
       "backup-now": () => api.backupRunNow(null).catch((e) => dialog.alert(t("common.opFailed"), errorText(e))),
     };
-    api.onMenuAction((id) => { if (Object.hasOwn(MENU_ACTIONS, id)) void MENU_ACTIONS[id](); }).catch(noop);
+    api.onMenuAction((id) => { if (Object.prototype.hasOwnProperty.call(MENU_ACTIONS, id)) void MENU_ACTIONS[id](); }).catch(noop);
     api.onLibraryWarning(showWarning).catch(noop);
     // Copia di sicurezza: avanzamento e avviso se è troppo vecchia.
     // Un evento di avanzamento arrivato dopo la fine del giro non riaccende la riga.
+    // Un evento senza giro noto (primo giro prima della prima lettura) fa
+    // rileggere lo stato. Solo l'ultima lettura conta.
     let backupRunning = false;
+    let backupSeq = 0;
+    const backupState = () => {
+      const n = ++backupSeq;
+      return api.backupDestinations().then((list) => {
+        if (n !== backupSeq) return;
+        this.backupWarn = staleLine(list);
+        backupRunning = list.some((d) => d.running);
+        if (!backupRunning) this.backupLine = "";
+        this.renderSidebarFooter();
+      }).catch((e) => {
+        if (n !== backupSeq) return;
+        // Stato illeggibile: lo si dice, invece di tacere l'avviso.
+        console.error("stato della copia di sicurezza", e);
+        this.backupWarn = t("bk.stateFailed");
+        this.renderSidebarFooter();
+      });
+    };
     api.onBackupProgress((p) => {
-      if (!backupRunning) return;
+      if (!backupRunning) { void backupState(); return; }
       this.backupLine = progressLine(p);
-      this.renderSidebarFooter();
-    }).catch(noop);
-    const backupState = () => api.backupDestinations().then((list) => {
-      this.backupWarn = staleLine(list);
-      backupRunning = list.some((d) => d.running);
-      if (!backupRunning) this.backupLine = "";
       this.renderSidebarFooter();
     }).catch(noop);
     api.onBackupStatus(() => void backupState()).catch(noop);
@@ -619,7 +632,8 @@ class App {
       h("div", {}, t("footer.items", { count: s.assets, size: formatBytes(s.stored_bytes) })),
       saved > 0 ? h("div", { class: "muted" }, t("footer.saved", { size: formatBytes(saved), pct: Math.round((100 * saved) / s.orig_bytes) })) : "",
       this.facesLine ? h("div", { class: "muted" }, this.facesLine) : "",
-      h("div", { class: "muted", role: "status", "aria-live": "polite" }, this.backupLine),
+      // Niente regione live: il testo cambia ogni mezzo secondo durante un giro.
+      this.backupLine ? h("div", { class: "muted" }, this.backupLine) : "",
       this.backupWarn ? h("button", { class: "link danger-text", onclick: () => void backupDialog() }, this.backupWarn) : "",
       h("div", { class: "row footer-links" },
         h("button", { class: "link", title: this.info.path, onclick: () => this.switchLibrary() }, t("footer.switchLibrary")),

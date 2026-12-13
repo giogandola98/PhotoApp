@@ -5,14 +5,17 @@
 //! User-Agent che identifica l'app, niente ricerche a ogni tasto premuto.
 
 use crate::{e, R};
+use photocore::tr;
 use serde::Serialize;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const ENDPOINT: &str = "https://nominatim.openstreetmap.org/search";
 /// Risposta massima accettata (5 risultati stanno in pochi KB).
 const MAX_BODY: usize = 256 * 1024;
 const MAX_QUERY: usize = 200;
+/// Oltre questa coda le ricerche si rifiutano invece di accumularsi.
+const MAX_WAIT: Duration = Duration::from_secs(5);
 
 /// Ultima richiesta inviata: tra due richieste passa almeno un secondo.
 static LAST: Mutex<Option<Instant>> = Mutex::new(None);
@@ -51,17 +54,30 @@ pub async fn geocode(query: String) -> R<Vec<Place>> {
         let mut last = LAST.lock().unwrap_or_else(|p| p.into_inner());
         let now = Instant::now();
         let next = last.map_or(now, |t| (t + Duration::from_secs(1)).max(now));
+        if next - now > MAX_WAIT {
+            return Err(tr!(GeocodeBusy).to_string());
+        }
         *last = Some(next);
         next - now
     };
     if !wait.is_zero() {
         let _ = tauri::async_runtime::spawn_blocking(move || std::thread::sleep(wait)).await;
     }
-    let client = reqwest::Client::builder()
-        .user_agent(concat!("PhotoApp/", env!("CARGO_PKG_VERSION")))
-        .timeout(Duration::from_secs(15))
-        .build()
-        .map_err(e)?;
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    let client = match CLIENT.get() {
+        Some(c) => c,
+        None => {
+            // Niente redirect e solo HTTPS: la richiesta non va altrove.
+            let c = reqwest::Client::builder()
+                .user_agent(concat!("PhotoApp/", env!("CARGO_PKG_VERSION")))
+                .timeout(Duration::from_secs(15))
+                .redirect(reqwest::redirect::Policy::none())
+                .https_only(true)
+                .build()
+                .map_err(e)?;
+            CLIENT.get_or_init(|| c)
+        }
+    };
     let lang = photocore::i18n::lang().code();
     let url = tauri::Url::parse_with_params(
         ENDPOINT,
@@ -77,17 +93,17 @@ pub async fn geocode(query: String) -> R<Vec<Place>> {
         .get(url)
         .send()
         .await
-        .map_err(e)?
+        .map_err(|x| e(x.without_url()))?
         .error_for_status()
-        .map_err(e)?;
+        .map_err(|x| e(x.without_url()))?;
     let mut body = Vec::new();
-    while let Some(chunk) = resp.chunk().await.map_err(e)? {
+    while let Some(chunk) = resp.chunk().await.map_err(|x| e(x.without_url()))? {
         body.extend_from_slice(&chunk);
         if body.len() > MAX_BODY {
-            return Err(e(anyhow::anyhow!("risposta troppo grande")));
+            return Err(tr!(GeocodeBadAnswer).to_string());
         }
     }
-    parse(&body).map_err(e)
+    parse(&body).map_err(|_| tr!(GeocodeBadAnswer).to_string())
 }
 
 #[cfg(test)]
@@ -107,5 +123,13 @@ mod tests {
         assert_eq!(p[0].name, "Colosseo, Roma");
         assert!((p[0].lat - 41.8902).abs() < 1e-9);
         assert!(parse(b"{}").is_err());
+        // Coordinate non numeriche "speciali" e nomi lunghi.
+        let long = "x".repeat(400);
+        let body = format!(
+            r#"[{{"lat":"NaN","lon":"1","display_name":"a"}},{{"lat":"inf","lon":"1","display_name":"b"}},{{"lat":"1","lon":"2","display_name":"{long}"}}]"#
+        );
+        let p = parse(body.as_bytes()).unwrap();
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0].name.chars().count(), 300);
     }
 }
