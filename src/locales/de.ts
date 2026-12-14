@@ -452,7 +452,7 @@ export const de: Dict = {
   "bk.takeOverMsg": "Die Sicherung in „{name}“ wurde zuletzt von einem anderen Computer oder einer anderen Kopie dieser Mediathek aktualisiert. Übernehmen? PhotoApp prüft, was schon vorhanden ist, und macht dort weiter.",
   "bk.takeOver": "Übernehmen",
   "bk.deletesQ": { one: "{count} Original ist nicht mehr in der Mediathek", other: "{count} Originale sind nicht mehr in der Mediathek" },
-  "bk.deletesMsg": "Das sind viele auf einmal, deshalb hat PhotoApp sie nicht zum Entfernen aus der Sicherung vorgemerkt. Wenn du sie absichtlich gelöscht hast, bestätige: Sie verlassen die Sicherung in 30 Tagen.",
+  "bk.deletesMsg": "Das sind viele auf einmal, deshalb hat PhotoApp sie nicht zum Entfernen aus der Sicherung vorgemerkt. Wenn du sie absichtlich gelöscht hast, bestätige: Sie verlassen die Sicherung frühestens in 30 Tagen, wenn keine aufbewahrte Katalogkopie sie mehr enthält.",
   "bk.deletesOk": "Löschungen bestätigen",
   "bk.errNotEmpty": "Der Ordner enthält bereits andere Dateien. Wähle einen leeren Ordner oder die Festplatte selbst.",
   "bk.errOtherLibrary": "Dieser Ordner enthält die Sicherung einer anderen Mediathek.",

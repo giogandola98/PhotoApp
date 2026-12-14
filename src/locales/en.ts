@@ -478,7 +478,7 @@ export const en = {
   "bk.takeOverMsg": "The backup in “{name}” was last updated by another computer or another copy of this library. Take it over? PhotoApp will check what is already there and continue from it.",
   "bk.takeOver": "Take Over",
   "bk.deletesQ": { one: "{count} original is no longer in the library", other: "{count} originals are no longer in the library" },
-  "bk.deletesMsg": "That’s a lot at once, so PhotoApp hasn’t scheduled them for removal from the backup. If you deleted them on purpose, confirm: they will leave the backup 30 days from now.",
+  "bk.deletesMsg": "That’s a lot at once, so PhotoApp hasn’t scheduled them for removal from the backup. If you deleted them on purpose, confirm: they will leave the backup in 30 days at the earliest, once no kept copy of the catalog includes them.",
   "bk.deletesOk": "Confirm Deletions",
   "bk.errNotEmpty": "The folder already contains other files. Choose an empty folder or the disk itself.",
   "bk.errOtherLibrary": "This folder holds the backup of another library.",
