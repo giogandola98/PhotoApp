@@ -513,6 +513,7 @@ export const pt: Dict = {
   "bk.errSecretMissing": "A senha deste destino não está no chaveiro do sistema. Remova o destino e adicione-o novamente.",
   "bk.errWrongPassword": "Senha incorreta",
   "bk.errNoSpace": "Espaço livre insuficiente na pasta escolhida",
+  "bk.errNotEncrypted": "Esta cópia não está cifrada, embora devesse estar: alguém com acesso ao destino pode tê-la substituído. Nada foi usado.",
   "rs.button": "Restaurar da cópia de segurança…",
   "rs.title": "Restaurar da cópia de segurança",
   "rs.chooseSource": "Onde está a cópia? A restauração cria uma nova fototeca numa pasta à sua escolha e nunca altera fototecas existentes. Uma pasta de cópia não criptografada já é uma fototeca: basta abri-la.",
@@ -529,6 +530,8 @@ export const pt: Dict = {
   "rs.summaryWhen": "Última cópia: {when}",
   "rs.summarySize": "{count} arquivos, {size} para baixar",
   "rs.incomplete": "A última cópia não copiou tudo: algumas fotos recentes podem estar faltando.",
+  "rs.encrypted": "Cópia cifrada: verificada com a sua chave.",
+  "rs.notEncrypted": "Cópia não cifrada: o conteúdo não pode ser autenticado.",
   "rs.targetMsg": "Escolha uma pasta vazia para a fototeca restaurada (num disco com espaço suficiente). Uma restauração interrompida continua se você escolher a mesma pasta novamente.",
   "rs.pickTarget": "Escolher pasta…",
   "rs.phaseCatalog": "Restaurando o catálogo…",
@@ -543,5 +546,6 @@ export const pt: Dict = {
   "rs.done": "Restauração concluída",
   "rs.doneCount": "{count} originais restaurados e verificados.",
   "rs.doneMissing": {"one": "{count} original não estava na cópia.", "other": "{count} originais não estavam na cópia."},
+  "rs.doneSkipped": {"one": "{count} cópia de trabalho ignorada (nome inválido neste sistema).", "other": "{count} cópias de trabalho ignoradas (nomes inválidos neste sistema)."},
   "rs.open": "Abrir a fototeca",
 };

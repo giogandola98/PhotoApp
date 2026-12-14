@@ -124,10 +124,10 @@ Restano fuori dai backup del catalogo, sono indicizzati per hash e quindi non si
 
 Restano fuori cache, log e indici.
 
-**B. Repository**: S3, FTP, FTPS, SFTP e qualsiasi destinazione cifrata:
+**B. Repository**: S3 e cartella cifrata (0.1.8), SFTP (0.1.9); FTP e FTPS fuori dal piano:
 - `photoapp-backup.json`: il manifesto;
 - `blobs/ab/<nome>`: i blob, cifrati se richiesto;
-- `catalog/<utc>.db.zst[.age]`: gli snapshot del catalogo;
+- `catalog/library-<UTC>.db.zst[.age]`: gli snapshot del catalogo;
 - `index/<utc>.idx.zst[.age]`: hash, codec, dimensioni, hash dei byte caricati, registro delle eliminazioni.
 
 ### 2.2 Stato e configurazione
@@ -136,7 +136,7 @@ Restano fuori cache, log e indici.
 - **Lo specchio esclude `backup/`**, quindi una copia aperta come libreria non può fare backup di se stessa.
 
 ### 2.3 Motore
-Nuovo crate `crates/photobackup`, con API sincrona; S3 e SFTP usano internamente tokio. Trait `Remote` con `probe`, `stat`, `put_atomic`, `get`, `list`, `delete`, `rename`. Implementazioni: `fs`, `s3`, `ftp`, `sftp`, più un finto backend con iniezione di guasti per i test.
+Nuovo crate `crates/photobackup`, con API sincrona; S3 e SFTP usano internamente tokio. Trait `Remote` con `probe`, `stat`, `put_atomic`, `get`, `list`, `delete`, `rename`. Implementazioni: `fs` e `s3` (0.1.8), `sftp` (0.1.9), più un finto backend con iniezione di guasti per i test.
 
 Un giro di copia:
 1. **Verifica della destinazione**: il marcatore o manifesto deve avere l'id destinazione e il `library_id` attesi. Un percorso che semplicemente esiste non viene mai scritto. Se l'ultimo a scrivere non siamo noi, ci si ferma e si chiede se subentrare.
@@ -175,7 +175,7 @@ Ripresa e convivenza con gli altri lavori:
 
 ### 2.5 Propagazione delle eliminazioni
 - **Registro**: un blob che non è più nel catalogo riceve `missing_since`. Dopo 30 giorni viene cancellato dalla destinazione; se ricompare, il segno si toglie. Il registro sta anche nell'indice sulla destinazione.
-- **Protezione contro le cancellazioni di massa**: se un giro segnerebbe più del 5% dei blob, o più di 500, non segna nulla e chiede conferma esplicita.
+- **Protezione contro le cancellazioni di massa**: se un giro segnerebbe più del 5% dei blob (soglia con minimo 5 e massimo 500), non segna nulla e chiede conferma esplicita.
 - **Mai eliminazioni** in un giro con il catalogo non integro o con originali danneggiati.
 
 ### 2.6 Cartelle sincronizzate dal cloud
@@ -191,7 +191,7 @@ Ripresa e convivenza con gli altri lavori:
   - si sconsiglia di aprire la copia direttamente da lì.
 
 ### 2.7 Cifratura
-- **Facoltativa**, spenta di default, consigliata per le destinazioni remote.
+- **Accesa di default** sulle destinazioni remote (vedi 2.13); la cartella cifrata lo è sempre.
 - **Formato `age`**:
   - un'identità X25519 per destinazione;
   - l'identità sta nel manifesto, protetta con scrypt dalla password;
@@ -223,7 +223,7 @@ Ripresa e convivenza con gli altri lavori:
 | S3 | `rusty-s3` + `reqwest` già presente (rustls) | firma senza I/O, multipart, endpoint personalizzati |
 | FTP/FTPS | `suppaftp`, API sincrona, rustls | Rust puro |
 | SFTP | `russh` + `russh-sftp`, backend ring | Rust puro. Controllare `rsa` (RUSTSEC-2023-0071) con `cargo audit`; le chiavi host si fidano al primo uso e un cambio blocca |
-| Portachiavi | `keyring` v3, nativo su macOS e Windows, Secret Service su Linux | su Linux senza Secret Service: password per sessione, mai in chiaro su file |
+| Portachiavi | `keyring` v3, nativo su macOS e Windows, Secret Service su Linux | su Linux senza Secret Service la destinazione non si aggiunge (errore chiaro), mai un segreto in chiaro su file |
 | Cifratura | `age` | formato standard e rivisto |
 | Checksum | `md-5` | per `Content-MD5` |
 
@@ -232,9 +232,9 @@ Aumento stimato dell'app: circa 5–7 MB. Va misurato.
 ### 2.10 Interfaccia
 `src/backup.ts` contiene:
 - **elenco delle destinazioni** con il loro stato;
-- **procedura guidata**: tipo, connessione (con preset per AWS, B2, Wasabi, R2, MinIO), prova di connessione, cifratura e opzioni;
-- **azioni**: copia ora, pausa, verifica copia, ripristina, rimuovi (rimuovere una destinazione non cancella mai i dati remoti);
-- **pannello di avanzamento** tramite `Jobs`.
+- **procedura guidata**: tipo, connessione (con preset per AWS, B2, Wasabi, R2; MinIO tramite "altro", con indirizzi a percorso), prova di connessione, cifratura e opzioni;
+- **azioni**: copia ora, pausa, rimuovi (rimuovere una destinazione non cancella mai i dati remoti); il ripristino è una procedura a parte (0.1.8); "verifica copia" rimandata;
+- **avanzamento** dall'evento `backup-progress` nella barra laterale.
 
 ### 2.11 Rischi e come vengono evitati
 - **Originali corrotti**: verifica della sorgente prima di caricare; i blob sono immutabili.
@@ -242,7 +242,7 @@ Aumento stimato dell'app: circa 5–7 MB. Va misurato.
 - **Disco sbagliato**: serve il marcatore con gli id.
 - **Due Mac sulla stessa destinazione**: subentro solo esplicito.
 - **Copie parziali**: nomi temporanei, il manifesto come ultimo passo, il flag `complete`.
-- **File del cloud riscaricati**: in modalità cloud non si rilegge.
+- **File del cloud riscaricati**: in modalità cloud ogni file nuovo si rilegge una volta; i file già presenti si fidano della dimensione.
 - **Credenziali**: solo nel portachiavi, mai nei log.
 
 ### 2.12 Test
@@ -275,7 +275,7 @@ catalogo conservato più vecchio.
 - `Remote::put` riceve una sorgente di lunghezza nota e riapribile, per
   riprovare un PUT o una parte e calcolare `Content-MD5` prima dell'invio.
 - Verifica dichiarata dal backend: su S3 `Content-MD5` per PUT e parti più
-  `HEAD` (dimensione e `x-amz-meta-blake3`), senza riscaricare; rilettura
+  `HEAD` (dimensione ed ETag calcolato in locale), senza riscaricare; rilettura
   completa solo in "Verifica copia" e nel ripristino.
 - Il manifesto del repository ha un nome proprio
   (`photoapp-repository.json`), distinto dal marcatore dello specchio.
@@ -297,7 +297,7 @@ catalogo conservato più vecchio.
   con una scelta esplicita. I giri automatici cifrano con la sola chiave
   pubblica; la password serve solo per ripristino e verifica completa.
   Chiave di recupero = identità age completa, da reinserire per conferma.
-  Identità protetta anche in `keys/<id>.age`, separata dal manifesto.
+  Identità protetta anche in `keys/identity.age`, separata dal manifesto.
 - *Ripristino da una destinazione ostile*: catalogo aperto in sola lettura con
   `trusted_schema=OFF`, `integrity_check` e schema atteso (niente trigger,
   viste o tabelle virtuali sconosciute); nomi solo `[0-9a-f]{64}`; tetti alla
@@ -307,18 +307,38 @@ catalogo conservato più vecchio.
   avvisare se mancano; documentare una policy IAM senza `DeleteObject`;
   non sovrascrivere mai un oggetto esistente.
 - *Segreti*: passano solo dall'interfaccia a Rust e non tornano mai indietro
-  (le letture restituiscono `has_secret`); tipi che non si stampano e si
+  (`has_secret` nelle letture non ancora fatto); tipi che non si stampano e si
   azzerano; errori ripuliti da URL firmati, credenziali e query string prima
   di `last_error` e dei log, con un test dedicato. Niente redirect verso
   endpoint personalizzati.
-- *Linux senza Secret Service*: stato visibile "in attesa della password",
-  mai un file in chiaro.
+- *Linux senza Secret Service*: la destinazione non si aggiunge, con un
+  errore chiaro; mai un file in chiaro.
 - *SFTP (0.1.9)*: impronta della chiave del server mostrata e confermata al
   primo collegamento, cambio bloccante; eccezione per RUSTSEC-2023-0071
   motivata in `cargo audit` oppure `russh` senza RSA.
 
 **Rimandati.** Ripresa multipart dei file cifrati (per ora si ricomincia il
 file), compattazione automatica dell'indice, rilettura a campione programmata.
+
+**Rimandati dalla review della 0.1.8** (rischio medio o basso, da fare nelle
+prossime sottorelease):
+- adozione degli oggetti cifrati dopo uno stato perso: confrontarli con
+  l'indice autenticato invece di fidarsi della dimensione;
+- manifesto più recente illeggibile: ripiegare sul più recente valido;
+- impronta di `keys/identity.age` nella configurazione locale e nel
+  manifesto, controllata ogni giorno;
+- caricamenti multipart rimasti a metà dopo un arresto: annullarli
+  all'inizio del giro;
+- portachiavi: account con un identificativo d'installazione (librerie
+  duplicate condividono gli id delle destinazioni);
+- una libreria con un ripristino non finito (`.photoapp-restore/`) si
+  rifiuta o si segnala all'apertura;
+- testo "bucket protetto": Object Lock senza conservazione predefinita non
+  protegge; verificare anche la conservazione;
+- avviso se la chiave di recupero si salva in una cartella sincronizzata o
+  nella destinazione stessa;
+- prestazioni: caricamenti in parallelo, fsync raggruppati, indice in
+  streaming.
 
 ## 3. Funzione 2 — Menu Opzioni
 - **Menu nativo** su tutte le piattaforme:

@@ -32,6 +32,7 @@ const ERROR_KEYS = {
   secret_missing: "bk.errSecretMissing",
   wrong_password: "bk.errWrongPassword",
   no_space: "bk.errNoSpace",
+  not_encrypted: "bk.errNotEncrypted",
 } as const;
 
 /** Lunghezza minima della password della copia (come photobackup::crypto). */
@@ -151,7 +152,9 @@ function passwordFields(): { nodes: HTMLElement[]; read: () => { password: strin
 }
 
 /** Finestra con un modulo: `submit` restituisce un messaggio d'errore da
- * mostrare (la finestra resta aperta) o `null` se è andata. */
+ * mostrare (la finestra resta aperta) o `null` se è andata. Invio conferma;
+ * Esc e il clic fuori non chiudono durante l'operazione. Alla chiusura i
+ * campi password si svuotano. */
 function formDialog(title: string, message: string, body: HTMLElement[], submit: () => Promise<string | null>, ok = t("bk.add")): Promise<boolean> {
   const err = h("p", { class: "danger-text", role: "alert" });
   const okBtn = h("button", { class: "btn primary" }, ok);
@@ -174,7 +177,14 @@ function formDialog(title: string, message: string, body: HTMLElement[], submit:
     };
     okBtn.addEventListener("click", () => void go());
     cancelBtn.addEventListener("click", () => { if (!busy) close(false); });
-    return { title, message, cls: "wide", body: [...body, err], buttons: [cancelBtn, okBtn], cancel: false };
+    const first = body.map((b) => b.querySelector<HTMLElement>("input, select") ?? (b.matches("input, select") ? b : null)).find((x) => x) ?? undefined;
+    return {
+      title, message, cls: "wide", body: [...body, err], buttons: [cancelBtn, okBtn], cancel: false,
+      enter: () => { void go(); return undefined; },
+      focus: first,
+      escape: () => !busy,
+      onClose: () => { for (const b of body) for (const i of b.querySelectorAll<HTMLInputElement>("input[type=password]")) i.value = ""; },
+    };
   });
 }
 
@@ -205,7 +215,7 @@ async function addEncryptedFolder(render: (d: BackupDest[]) => void): Promise<vo
 const S3_PRESETS: Record<string, { endpoint: string; region: string; path: boolean }> = {
   aws: { endpoint: "https://s3.{region}.amazonaws.com", region: "eu-central-1", path: false },
   b2: { endpoint: "https://s3.{region}.backblazeb2.com", region: "eu-central-003", path: false },
-  r2: { endpoint: "https://ACCOUNT_ID.r2.cloudflarestorage.com", region: "auto", path: true },
+  r2: { endpoint: "", region: "auto", path: true },
   wasabi: { endpoint: "https://s3.{region}.wasabisys.com", region: "eu-central-1", path: false },
   other: { endpoint: "", region: "us-east-1", path: true },
 };
@@ -232,6 +242,8 @@ function s3Fields(): { nodes: HTMLElement[]; read: () => { cfg: S3Config; secret
   const fill = () => {
     const p = S3_PRESETS[service.value];
     if (!endpointTouched) endpoint.value = p.endpoint.replace("{region}", region.value.trim() || p.region);
+    // R2: l'indirizzo contiene l'identificativo dell'account, solo come esempio.
+    endpoint.placeholder = service.value === "r2" ? "https://<account-id>.r2.cloudflarestorage.com" : "";
   };
   service.addEventListener("change", () => {
     const p = S3_PRESETS[service.value];
@@ -295,12 +307,13 @@ async function addS3(render: (d: BackupDest[]) => void): Promise<void> {
       return "";
     }
     let added: BackupDest[];
+    const before = new Set((await api.backupDestinations().catch(() => [] as BackupDest[])).map((x) => x.id));
     try {
       added = await api.backupAddRemote(req);
       render(added);
     } catch (e) { return failText(e); }
     // Bucket senza protezione dalle eliminazioni: si avvisa (non blocca).
-    const d = added.find((x) => x.kind === "s3" && x.config.s3?.bucket === c.cfg.bucket && x.config.s3?.endpoint === c.cfg.endpoint);
+    const d = added.find((x) => x.kind === "s3" && !before.has(x.id));
     if (d && (await api.backupS3Protection(d.id).catch(() => null)) === false) {
       void dialog.alert(t("bk.s3UnprotectedQ"), t("bk.s3UnprotectedMsg"));
     }
@@ -334,10 +347,16 @@ function restoreFail(e: unknown): string {
  * libreria aperta). Restituisce il percorso della libreria ripristinata, o
  * `null` se non si è arrivati in fondo.
  */
+let wizardOpen = false;
+
 export async function restoreWizard(dests: BackupDest[] = []): Promise<string | null> {
+  // Una procedura alla volta (menu e pulsanti possono richiamarla).
+  if (wizardOpen) return null;
+  wizardOpen = true;
   try {
     return await restoreSteps(dests);
   } finally {
+    wizardOpen = false;
     // La chiave sbloccata non resta in memoria oltre la procedura.
     void api.backupRestoreForget().catch(() => {});
   }
@@ -395,11 +414,12 @@ async function restoreSteps(dests: BackupDest[]): Promise<string | null> {
       return null;
     } catch (e) { return restoreFail(e); }
   }, t("rs.next"));
-  if (!opened || !summary) return null;
-  const sum: RestoreSummary = summary;
+  const sum = summary as RestoreSummary | null;
+  if (!opened || !sum) return null;
 
   // 3. Cosa c'è, e dove metterlo.
   const lines = [
+    t(sum.encrypted ? "rs.encrypted" : "rs.notEncrypted"),
     t("rs.summaryWhen", { when: fmtFull(sum.updated_at) }),
     t("rs.summarySize", { count: fmtInt(sum.objects), size: formatBytes(sum.bytes) }),
   ];
@@ -421,16 +441,21 @@ async function restoreSteps(dests: BackupDest[]): Promise<string | null> {
   const line = h("p", { role: "status", "aria-live": "polite" }, t("rs.phaseCatalog"));
   const cancelBtn = h("button", { class: "btn" }, t("common.cancel"));
   let closeProgress: (v: null) => void = () => {};
+  const stop = () => {
+    if (cancelBtn.disabled) return;
+    cancelBtn.disabled = true;
+    line.textContent = t("rs.cancelling");
+    api.backupRestoreCancel().catch(() => {});
+  };
   const shown = dialog.custom<null>((close) => {
     closeProgress = close;
-    cancelBtn.addEventListener("click", () => {
-      cancelBtn.disabled = true;
-      line.textContent = t("rs.cancelling");
-      void api.backupRestoreCancel();
-    });
-    return { title: t("rs.title"), body: [line], buttons: [cancelBtn], cancel: null, enter: () => undefined };
+    cancelBtn.addEventListener("click", stop);
+    // Esc e il clic fuori annullano il ripristino: la finestra si chiude
+    // quando il ripristino si è davvero fermato.
+    return { title: t("rs.title"), body: [line], buttons: [cancelBtn], cancel: null, enter: () => undefined, escape: () => { stop(); return false; } };
   });
-  const un = api.onRestoreProgress((p) => { if (!cancelBtn.disabled) line.textContent = restoreLine(p); });
+  // L'ascolto parte prima del ripristino: nessun avanzamento perso.
+  const un = await api.onRestoreProgress((p) => { if (!cancelBtn.disabled) line.textContent = restoreLine(p); }).catch(() => null);
   let done: RestoreDone;
   try {
     done = await api.backupRestoreRun(folder);
@@ -440,7 +465,7 @@ async function restoreSteps(dests: BackupDest[]): Promise<string | null> {
     await dialog.alert(t("rs.failed"), restoreFail(e));
     return null;
   } finally {
-    un.then((f) => f()).catch(() => {});
+    un?.();
   }
   closeProgress(null);
   await shown;
@@ -458,6 +483,7 @@ async function restoreSteps(dests: BackupDest[]): Promise<string | null> {
   const report = [
     t("rs.doneCount", { count: fmtInt(r.originals) }),
     r.missing ? t("rs.doneMissing", { count: r.missing }) : "",
+    r.skipped ? t("rs.doneSkipped", { count: r.skipped }) : "",
   ].filter(Boolean).join(" ");
   const openIt = await dialog.confirm(t("rs.done"), `${report}\n${done.path}`, t("rs.open"));
   return openIt ? done.path : null;
@@ -470,6 +496,8 @@ export function setRestoreOpener(f: (path: string) => void): void { restoreOpene
 /** Opzioni → Copia di sicurezza… */
 export async function backupDialog(): Promise<void> {
   const list = h("ul", { class: "backup-list bk-list", "aria-label": t("bk.title") });
+  /** Destinazioni mostrate (per la procedura di ripristino). */
+  let current: BackupDest[] = [];
   const render = (dests: BackupDest[]) => {
     current = dests;
     // Il fuoco resta sullo stesso pulsante della stessa destinazione anche
@@ -517,7 +545,6 @@ export async function backupDialog(): Promise<void> {
   const shown = (d: BackupDest[]) => { ++seq; render(d); };
   const addEncBtn = h("button", { class: "btn", onclick: () => void addEncryptedFolder(shown) }, t("bk.addEncrypted"));
   const addS3Btn = h("button", { class: "btn", onclick: () => void addS3(shown) }, t("bk.addS3"));
-  let current: BackupDest[] = [];
   const restoreBtn = h("button", { class: "btn", onclick: async () => {
     const path = await restoreWizard(current);
     if (path) restoreOpener?.(path);

@@ -24,6 +24,9 @@ interface DialogSpec<T> {
   focus?: HTMLElement;
   /** Chiamata alla chiusura, prima di restituire il valore. */
   onClose?: () => void;
+  /** Esc o clic fuori: `false` lascia la finestra aperta (es. durante
+   * un'operazione, o per passare da un annullamento che va confermato). */
+  escape?: () => boolean;
 }
 
 /** Finestre aperte, l'ultima sopra: solo quella risponde ai tasti. */
@@ -64,12 +67,13 @@ function custom<T>(spec: DialogSpec<T> | ((close: (v: T) => void) => DialogSpec<
       h("div", { class: "dlg-buttons" }, ...buttons),
     );
     const back = h("div", { class: "dlg-back" }, box);
-    back.addEventListener("mousedown", (e) => { if (e.target === back) close(s.cancel); });
+    const dismiss = () => { if (s.escape?.() ?? true) close(s.cancel); };
+    back.addEventListener("mousedown", (e) => { if (e.target === back) dismiss(); });
     const key = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement;
       if (e.key === "Escape") {
         e.stopPropagation(); e.preventDefault();
-        close(s.cancel);
+        dismiss();
       } else if (e.key === "Enter" && !e.isComposing) {
         // Un pulsante con il focus si attiva da sé; nelle aree di testo Invio va a capo.
         // Un campo con `data-own-enter` (es. una ricerca) usa Invio da sé.

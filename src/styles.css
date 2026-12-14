@@ -195,7 +195,7 @@ input { font: inherit; }
 
 /* ---------- Dialoghi ---------- */
 .dlg-back { position: fixed; inset: 0; z-index: 200; background: rgba(0, 0, 0, 0.45); display: flex; align-items: flex-start; justify-content: center; padding-top: 18vh; animation: fade 0.12s ease-out; }
-.dlg { width: 400px; max-width: calc(100vw - 40px); background: var(--bg-elev); color: var(--fg); border: 1px solid var(--line); border-radius: 12px; padding: 18px 20px 16px; box-shadow: 0 20px 60px rgba(0, 0, 0, 0.45); display: grid; gap: 12px; }
+.dlg { width: 400px; max-width: calc(100vw - 40px); max-height: calc(82vh - 20px); overflow-y: auto; background: var(--bg-elev); color: var(--fg); border: 1px solid var(--line); border-radius: 12px; padding: 18px 20px 16px; box-shadow: 0 20px 60px rgba(0, 0, 0, 0.45); display: grid; gap: 12px; }
 .dlg h3 { margin: 0; font-size: 15px; }
 .dlg-msg { margin: 0; color: var(--muted); white-space: pre-wrap; user-select: text; -webkit-user-select: text; }
 .dlg-input { padding: 7px 10px; border-radius: 6px; border: 1px solid var(--line); background: var(--bg); color: var(--fg); outline: none; user-select: text; }

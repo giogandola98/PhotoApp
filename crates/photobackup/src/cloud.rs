@@ -39,7 +39,8 @@ fn by_name(path: &Path) -> bool {
             .iter()
             .any(|k| n == *k || n.starts_with(&format!("{k} -")) || n.starts_with(&format!("{k}-")))
     }) || {
-        // Windows: radici di OneDrive dalle variabili d'ambiente.
+        // Radici di OneDrive dalle variabili d'ambiente (di Windows: altrove
+        // mancano e il controllo non trova niente).
         ["OneDrive", "OneDriveConsumer", "OneDriveCommercial"]
             .iter()
             .filter_map(std::env::var_os)

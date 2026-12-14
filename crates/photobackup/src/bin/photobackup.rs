@@ -1,6 +1,7 @@
-//! CLI di servizio: `photobackup <libreria.photoapp> <cartella> [--take-over] [--confirm-deletes]`
-//! Esegue un giro di copia di sicurezza verso `<cartella>/<Nome>.photoapp`
-//! (aggiunge la destinazione se manca), come fa l'app.
+//! CLI di servizio: `photobackup <libreria.photoapp> <cartella> [--take-over] [--restart] [--confirm-deletes]`
+//! Esegue un giro di copia di sicurezza su cartella verso
+//! `<cartella>/<Nome>.photoapp` (aggiunge la destinazione se manca, con il
+//! percorso intero come nome, mentre l'app usa il nome della cartella).
 use photobackup::{engine::Outcome, FsRemote, Options, State};
 use photocore::Library;
 use std::path::PathBuf;
@@ -11,7 +12,7 @@ fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
         eprintln!(
-            "uso: photobackup <libreria.photoapp> <cartella> [--take-over] [--confirm-deletes]"
+            "uso: photobackup <libreria.photoapp> <cartella> [--take-over] [--restart] [--confirm-deletes]"
         );
         std::process::exit(2);
     }

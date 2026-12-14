@@ -1,7 +1,7 @@
 //! Segreti della copia di sicurezza nel portachiavi del sistema (Portachiavi
 //! di macOS, Gestione credenziali di Windows, Secret Service su Linux). Mai
 //! su file e mai verso l'interfaccia: i comandi li ricevono e li salvano, le
-//! letture servono solo ai giri.
+//! letture servono ai giri, al ripristino e al controllo del bucket S3.
 
 use photobackup::connect::{SecretKind, Secrets};
 use photobackup::secrecy::{ExposeSecret, SecretString};

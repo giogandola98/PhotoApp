@@ -538,6 +538,7 @@ export const en = {
   "bk.errSecretMissing": "The password of this destination is not in the system keychain. Remove the destination and add it again.",
   "bk.errWrongPassword": "Wrong password",
   "bk.errNoSpace": "Not enough free space in the chosen folder",
+  "bk.errNotEncrypted": "This backup is not encrypted, but encryption was expected: someone with access to the destination may have replaced it. Nothing was used.",
   "rs.button": "Restore from backup…",
   "rs.title": "Restore from backup",
   "rs.chooseSource": "Where is the backup? The restore creates a new library in a folder of your choice and never touches existing libraries. A backup folder that is not encrypted is already a library: just open it.",
@@ -554,6 +555,8 @@ export const en = {
   "rs.summaryWhen": "Last backup: {when}",
   "rs.summarySize": "{count} files, {size} to download",
   "rs.incomplete": "The last backup did not copy everything: some recent photos may be missing.",
+  "rs.encrypted": "Encrypted backup: checked with your key.",
+  "rs.notEncrypted": "Unencrypted backup: its contents cannot be authenticated.",
   "rs.targetMsg": "Choose an empty folder for the restored library (on a disk with enough space). An interrupted restore resumes if you choose the same folder again.",
   "rs.pickTarget": "Choose folder…",
   "rs.phaseCatalog": "Restoring the catalog…",
@@ -568,6 +571,7 @@ export const en = {
   "rs.done": "Restore completed",
   "rs.doneCount": "{count} originals restored and verified.",
   "rs.doneMissing": {"one": "{count} original was not in the backup.", "other": "{count} originals were not in the backup."},
+  "rs.doneSkipped": {"one": "{count} edited copy was skipped (name not valid on this system).", "other": "{count} edited copies were skipped (names not valid on this system)."},
   "rs.open": "Open library",
 } as const satisfies Record<string, Msg>;
 

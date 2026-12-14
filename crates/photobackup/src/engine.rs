@@ -218,6 +218,9 @@ pub enum BackupError {
     WrongPassword,
     /// Spazio insufficiente nella cartella del ripristino.
     NoSpace,
+    /// La copia sulla destinazione non è cifrata, ma lo si aspettava
+    /// (cifratura richiesta, o chiave fissata in locale).
+    NotEncrypted,
 }
 
 impl BackupError {
@@ -236,6 +239,7 @@ impl BackupError {
             BackupError::SecretMissing => "secret_missing",
             BackupError::WrongPassword => "wrong_password",
             BackupError::NoSpace => "no_space",
+            BackupError::NotEncrypted => "not_encrypted",
         }
     }
 }
@@ -540,7 +544,7 @@ fn snapshots_to_prune_as(names: &[String], now: i64, suffix: &str) -> Vec<String
 /// SMB: niente `< > " | ? *`, nessuna parte che finisce con punto o spazio,
 /// nessun nome riservato di Windows (CON, PRN, AUX, NUL, COM1-9, LPT1-9,
 /// anche con estensione).
-fn portable_name(name: &str) -> bool {
+pub(crate) fn portable_name(name: &str) -> bool {
     name.split('/').all(|p| {
         let base = p.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
         let reserved = matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL")
@@ -555,7 +559,7 @@ fn portable_name(name: &str) -> bool {
 
 /// L'errore dice che la destinazione rifiuta il nome (e non disco pieno,
 /// permessi o altro, che restano errori veri).
-fn is_name_refused(e: &anyhow::Error) -> bool {
+pub(crate) fn is_name_refused(e: &anyhow::Error) -> bool {
     e.chain()
         .filter_map(|c| c.downcast_ref::<std::io::Error>())
         .any(|io| {
@@ -1180,6 +1184,7 @@ fn run_inner(
         .filter(|(_, n, _, stamp)| done.get(n).and_then(|o| o.stamp.as_deref()) != Some(stamp.as_str()))
         .collect();
     let mut refused_names = 0;
+    let mut edits_written = 0u64;
     for (i, (rel, name, path, stamp)) in todo_edits.iter().enumerate() {
         if cancelled() {
             return Ok(Outcome::Cancelled(rep.clone()));
@@ -1194,6 +1199,7 @@ fn run_inner(
             Ok((n, h)) => {
                 state.mark_done(&dest.id, name, n, &h, Some(stamp), Some(rel))?;
                 rep.bytes += n;
+                edits_written += 1;
             }
             Err(e) if cancelled() => return Err(e),
             // Una copia di lavoro può sparire mentre si copia (l'editor la
@@ -1221,6 +1227,8 @@ fn run_inner(
 
     // 8. Chiusura: catalogo e marcatore per ultimi (solo se il catalogo è
     // stato copiato in questo giro).
+    let closed = snap.is_some();
+    let deleted_before = rep.deleted;
     if let Some(s) = &snap {
         on(&Progress {
             phase: Phase::Finish,
@@ -1278,6 +1286,19 @@ fn run_inner(
         }
     }
 
+    // Nel repository l'indice dice al ripristino dove sono le copie di
+    // lavoro, che si riscrivono sempre con lo stesso nome: un giro breve che
+    // ne ha copiate, o che ha eliminato qualcosa, scrive indice e manifesto
+    // nuovi (altrimenti l'indice avrebbe impronte vecchie).
+    if !closed && !layout.is_mirror() && (edits_written > 0 || rep.deleted > deleted_before) {
+        let (name, sent) = write_index(state, dest, layout, remote, cancel)?;
+        marker.index = Some(name);
+        marker.index_hash = Some(sent);
+        marker.complete = rep.is_complete();
+        marker.updated_at = now();
+        write_marker(&mut marker)?;
+    }
+
     // 10. Conservazione dei cataloghi nella copia.
     if wrote_snapshot {
         let dir = layout.snapshot_dir();
@@ -1286,7 +1307,14 @@ fn run_inner(
             .into_iter()
             .map(|(n, _)| n)
             .collect();
-        for n in snapshots_to_prune_as(&names, now(), layout.snapshot_suffix()) {
+        // Mai il catalogo a cui rimanda il manifesto appena scritto (un
+        // catalogo con una data più avanti nello stesso giorno, per
+        // l'orologio spostato o un altro computer, lo farebbe scegliere).
+        let current = marker.catalog.as_deref().and_then(|c| c.strip_prefix(&format!("{dir}/")));
+        for n in snapshots_to_prune_as(&names, now(), layout.snapshot_suffix())
+            .into_iter()
+            .filter(|n| Some(n.as_str()) != current)
+        {
             // La copia è già completa: un catalogo vecchio rimasto non la
             // rende fallita, ci si riprova al prossimo catalogo.
             if let Err(e) = remote.delete(&format!("{dir}/{n}")) {
@@ -2676,7 +2704,7 @@ mod tests {
     }
 
     fn restore_into(r: &dyn Remote, c: &crate::restore::Credential, target: &Path) -> crate::restore::Report {
-        let src = crate::restore::open(r, Some(c)).unwrap();
+        let src = crate::restore::open(r, Some(c), None).unwrap();
         crate::restore::restore(r, &src, target, &AtomicBool::new(false), &mut |_| {}).unwrap()
     }
 
@@ -2717,12 +2745,12 @@ mod tests {
         let wrong = crate::restore::Credential::Password(age::secrecy::SecretString::from(
             "un'altra password".to_string(),
         ));
-        assert_eq!(error_code(&crate::restore::open(&r, Some(&wrong)).err().unwrap()), "wrong_password");
-        assert_eq!(error_code(&crate::restore::open(&r, None).err().unwrap()), "wrong_password");
+        assert_eq!(error_code(&crate::restore::open(&r, Some(&wrong), None).err().unwrap()), "wrong_password");
+        assert_eq!(error_code(&crate::restore::open(&r, None, None).err().unwrap()), "wrong_password");
         let (_, other) = crate::crypto::Keys::generate();
         let other = crate::connect::recovery_file(&other, "x");
         let other = crate::restore::Credential::RecoveryKey(other);
-        assert_eq!(error_code(&crate::restore::open(&r, Some(&other)).err().unwrap()), "wrong_password");
+        assert_eq!(error_code(&crate::restore::open(&r, Some(&other), None).err().unwrap()), "wrong_password");
         // Con la password.
         let t1 = f._dir.path().join("R1");
         let rep = restore_into(&r, &password(), &t1);
@@ -2737,7 +2765,7 @@ mod tests {
         // Mai dentro una cartella con altri file, né sopra una libreria.
         let err = crate::restore::restore(
             &r,
-            &crate::restore::open(&r, Some(&password())).unwrap(),
+            &crate::restore::open(&r, Some(&password()), None).unwrap(),
             &t1,
             &AtomicBool::new(false),
             &mut |_| {},
@@ -2753,7 +2781,7 @@ mod tests {
         let (l, id) = encrypted();
         init(&f, &l, &id, &r);
         complete(go_as(&f, &l, &r, Options::default()).unwrap());
-        let src = crate::restore::open(&r, Some(&password())).unwrap();
+        let src = crate::restore::open(&r, Some(&password()), None).unwrap();
         let target = f._dir.path().join("R");
         // Annullato dopo il primo originale.
         let cancel = AtomicBool::new(false);
@@ -2792,13 +2820,38 @@ mod tests {
         let head = l.read_head(&r).unwrap().unwrap();
         let cat = head.catalog.unwrap();
         r.files.lock().unwrap().get_mut(&cat).unwrap()[300] ^= 1;
-        let src = crate::restore::open(&r, Some(&password())).unwrap();
+        let src = crate::restore::open(&r, Some(&password()), None).unwrap();
         let target = f._dir.path().join("R");
         assert!(crate::restore::restore(&r, &src, &target, &AtomicBool::new(false), &mut |_| {}).is_err());
         assert!(!target.join("library.db").exists());
         let idx = head.index.unwrap();
         r.files.lock().unwrap().get_mut(&idx).unwrap()[100] ^= 1;
-        assert!(crate::restore::open(&r, Some(&password())).is_err());
+        assert!(crate::restore::open(&r, Some(&password()), None).is_err());
+    }
+
+    #[test]
+    fn edits_changed_in_a_quick_run_are_in_the_restored_library() {
+        let f = fixture(2);
+        let r = FakeRemote::default();
+        let (l, id) = encrypted();
+        init(&f, &l, &id, &r);
+        let edits = f.lib.root.join("edits");
+        std::fs::create_dir_all(&edits).unwrap();
+        std::fs::write(edits.join("a.tif"), b"prima versione").unwrap();
+        complete(go_as(&f, &l, &r, Options::default()).unwrap());
+        // L'editor riscrive la copia di lavoro: il catalogo non cambia, il
+        // giro è breve.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(edits.join("a.tif"), b"seconda versione, piu lunga").unwrap();
+        std::fs::write(edits.join("b.tif"), b"nuova").unwrap();
+        let rep = complete(go_as(&f, &l, &r, Options::default()).unwrap());
+        assert!(rep.quick);
+        let target = f._dir.path().join("R");
+        let rep = restore_into(&r, &password(), &target);
+        assert!(rep.failed.is_empty(), "{:?}", rep.failed);
+        assert_eq!(rep.edits, 2);
+        assert_eq!(std::fs::read(target.join("edits").join("a.tif")).unwrap(), b"seconda versione, piu lunga");
+        assert_eq!(std::fs::read(target.join("edits").join("b.tif")).unwrap(), b"nuova");
     }
 
     #[test]
@@ -2815,7 +2868,12 @@ mod tests {
         )
         .unwrap();
         complete(go_as(&f, &l, &r, Options::default()).unwrap());
-        let src = crate::restore::open(&r, None).unwrap();
+        // Con una password, o con una chiave fissata in locale, una copia
+        // non cifrata si rifiuta (qualcuno può aver tolto la chiave).
+        assert_eq!(error_code(&crate::restore::open(&r, Some(&password()), None).err().unwrap()), "not_encrypted");
+        let (k, _) = crate::crypto::Keys::generate();
+        assert_eq!(error_code(&crate::restore::open(&r, None, Some(&k.recipient())).err().unwrap()), "not_encrypted");
+        let src = crate::restore::open(&r, None, None).unwrap();
         assert!(!src.summary().encrypted);
         let target = f._dir.path().join("R");
         crate::restore::restore(&r, &src, &target, &AtomicBool::new(false), &mut |_| {}).unwrap();

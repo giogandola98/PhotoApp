@@ -189,7 +189,7 @@ export interface RestoreFrom {
 /** Contenuto di una copia aperta (photobackup::restore::Summary). */
 export interface RestoreSummary { encrypted: boolean; updated_at: number; complete: boolean; objects: number; bytes: number }
 export interface RestoreProgress { phase: "catalog" | "originals" | "edits" | "verify"; done: number; total: number; bytes: number }
-export interface RestoreReport { originals: number; edits: number; bytes: number; missing: number; failed: string[]; cancelled: boolean }
+export interface RestoreReport { originals: number; edits: number; bytes: number; missing: number; failed: string[]; skipped: number; cancelled: boolean }
 export interface RestoreDone { path: string; report: RestoreReport }
 /** Destinazione della copia di sicurezza, con il suo stato (vedi src-tauri/src/backup.rs). */
 export interface BackupDest {
