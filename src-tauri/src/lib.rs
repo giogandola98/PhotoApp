@@ -869,10 +869,12 @@ async fn empty_trash(state: State<'_, AppState>) -> R<(usize, u64)> {
 const TRASH_DAYS: i64 = 30;
 
 /// Ferma l'analisi dei volti e gli altri lavori in sottofondo e aspetta che
-/// finiscano (cambio di libreria).
+/// finiscano (cambio di libreria), al massimo circa 12 secondi. Falso se un
+/// lavoro registrato è ancora in corso: il cambio di libreria non parte.
 /// Bloccante: va chiamata fuori dal runtime async. Se l'analisi non si
 /// ferma in tempo, sarà lei a ripartire sulla nuova libreria quando finisce
 /// (vedi `faces::start_scan`).
+#[must_use]
 fn stop_background(app: &AppHandle) -> bool {
     let state = app.state::<AppState>();
     state.faces_cancel.store(true, Ordering::SeqCst);

@@ -303,6 +303,15 @@ fn read_marker(remote: &dyn Remote) -> Result<Option<Marker>> {
     Ok(Some(m))
 }
 
+/// Una copia aperta come libreria (marcatore "staccata", anche accanto a
+/// quello vecchio non rinominato) non si tocca più.
+fn ensure_not_detached(remote: &dyn Remote) -> Result<()> {
+    if remote.stat(MARKER_DETACHED)?.is_some() {
+        return Err(BackupError::Detached.into());
+    }
+    Ok(())
+}
+
 fn write_marker(remote: &dyn Remote, m: &Marker) -> Result<()> {
     let data = serde_json::to_vec_pretty(m)?;
     let (_, sent) = remote.put(MARKER, &mut &data[..])?;
@@ -601,10 +610,6 @@ impl Batch {
     }
 }
 
-/// Controllo dei file sulla destinazione: gli originali creduti copiati che
-/// non ci sono più (o hanno un'altra dimensione) si dimenticano, così il
-/// giro li ricopia. Toglie anche i temporanei rimasti da scritture
-/// interrotte. Restituisce quanti originali vanno ricopiati.
 /// Segnaposto di iCloud Drive per un file tolto dal disco:
 /// `originals/ab/hash` → `originals/ab/.hash.icloud`.
 fn icloud_placeholder(name: &str) -> Option<String> {
@@ -612,6 +617,10 @@ fn icloud_placeholder(name: &str) -> Option<String> {
     Some(format!("{dir}/.{file}.icloud"))
 }
 
+/// Controllo dei file sulla destinazione: gli originali creduti copiati che
+/// non ci sono più (o hanno un'altra dimensione) si dimenticano, così il
+/// giro li ricopia. Toglie anche i temporanei rimasti da scritture
+/// interrotte. Restituisce quanti originali vanno ricopiati.
 fn check_destination(
     state: &State,
     dest: &Destination,
@@ -762,9 +771,7 @@ fn run_inner(
     // 1. La destinazione è nostra? Una copia aperta come libreria (marcatore
     // "staccata", anche accanto a quello vecchio non rinominato) non si
     // tocca più.
-    if remote.stat(MARKER_DETACHED)?.is_some() {
-        return Err(BackupError::Detached.into());
-    }
+    ensure_not_detached(remote)?;
     let marker = read_marker(remote)?;
     // Nostra: stesso `writer`, stessa destinazione, e numero del marcatore
     // uguale all'ultimo scritto da qui (o a quello prima, se l'ultima
@@ -856,9 +863,7 @@ fn run_inner(
     let write_marker = |m: &mut Marker| -> Result<()> {
         // La copia può essere stata aperta come libreria durante il giro:
         // da quel momento non si tocca più.
-        if remote.stat(MARKER_DETACHED)?.is_some() {
-            return Err(BackupError::Detached.into());
-        }
+        ensure_not_detached(remote)?;
         m.seq = m.seq.checked_add(1).context("numero del marcatore")?;
         state.set_marker_seq(&dest.id, m.seq)?;
         write_marker(remote, m)
@@ -1045,9 +1050,7 @@ fn run_inner(
             total: 0,
             bytes: rep.bytes,
         });
-        if remote.stat(MARKER_DETACHED)?.is_some() {
-            return Err(BackupError::Detached.into());
-        }
+        ensure_not_detached(remote)?;
         put_verified(remote, "library.db", &s.0, cancel)?;
         marker.complete = rep.is_complete();
         marker.updated_at = now();

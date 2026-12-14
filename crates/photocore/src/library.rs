@@ -288,8 +288,9 @@ impl Library {
         // Da qui l'istanza conta tra quelle in vita (vedi `LibraryLock::live`);
         // se l'apertura non riesce smette di contare quando `lock` si chiude.
         let lock = LibraryLock::acquire(&root)?;
-        // File preparati per condividere (copie di foto dell'utente): non
-        // restano oltre la sessione in cui sono stati condivisi.
+        // File preparati per condividere (copie di foto dell'utente): tolti
+        // alla prossima apertura della libreria; ogni condivisione toglie
+        // anche quelli di più di un'ora prima (vedi `share.rs` dell'app).
         match std::fs::remove_dir_all(root.join("cache").join("share")) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -830,6 +831,11 @@ impl Library {
                 Db::open_reader(&dir.join(n)).ok()?.library_id().ok()
             })
         });
+        if old_id.is_none() {
+            log::warn!(
+                "ripristino: identificativo della libreria non trovato, resta quello del backup: le copie di sicurezza potrebbero non riconoscerla"
+            );
+        }
         // Il backup, con il suo WAL e il suo indice se ne ha (copia grezza di
         // un catalogo danneggiato), si prepara accanto al catalogo prima di
         // fare altri backup: da qui non dipende più dal file scelto.
@@ -2529,10 +2535,10 @@ fn prepare_restored(src: &Path, tmp: &Path, old_gen: i64, library_id: Option<&st
         db.atomic(|| {
             db.refresh_trash_dates(chrono::Utc::now().timestamp())?;
             db.clear_pending_deletes()?;
-            match library_id {
-                Some(id) => db.meta_set("library_id", id),
-                None => Ok(()),
+            if let Some(id) = library_id {
+                db.meta_set("library_id", id)?;
             }
+            Ok(())
         })?;
         if let Err(e) = db.bump_cache_gen(old_gen) {
             log::warn!("ripristino: contatore delle cache non aggiornato: {e:#}");
@@ -3257,7 +3263,6 @@ struct ThumbSet {
 const FACE_CROP: u32 = 192;
 const FACE_QUALITY: u8 = 85;
 
-/// Estensione dai primi byte del contenuto (per recuperare file senza nome).
 /// Marcatore che la copia di sicurezza (specchio) lascia nella sua cartella.
 pub const BACKUP_MARKER: &str = "photoapp-backup.json";
 /// Lo stesso marcatore dopo che la copia è stata aperta come libreria.
@@ -3302,6 +3307,7 @@ fn detach_backup_mirror(root: &Path, db: &Db) -> Result<()> {
     Ok(())
 }
 
+/// Estensione dai primi byte del contenuto (per recuperare file senza nome).
 pub fn sniff_ext(b: &[u8]) -> Option<&'static str> {
     let at = |i: usize, sig: &[u8]| b.get(i..i + sig.len()) == Some(sig);
     if at(0, &[0xFF, 0xD8, 0xFF]) {

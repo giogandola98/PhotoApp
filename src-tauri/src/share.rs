@@ -56,16 +56,16 @@ fn prepare(lib: &photocore::Library, id: i64) -> anyhow::Result<PathBuf> {
     let a = lib.asset(id)?;
     let format = share_format(&a);
     let root = lib.root.join("cache").join("share");
-    // Via le condivisioni di più di un'ora fa: quelle recenti possono essere
-    // ancora in invio (AirDrop, Mail leggono il file dopo che il menu si è
-    // chiuso). `remove_dir_all` non segue un eventuale collegamento
-    // simbolico: toglie solo il collegamento.
     // Se `cache/share` stessa è un collegamento (a una cartella dell'utente)
     // non si entra: si toglie solo il collegamento e si ricrea la cartella.
     if std::fs::symlink_metadata(&root).is_ok_and(|m| m.file_type().is_symlink()) {
         // Su Windows un collegamento a cartella si toglie con `remove_dir`.
         std::fs::remove_file(&root).or_else(|_| std::fs::remove_dir(&root))?;
     }
+    // Via le condivisioni di più di un'ora fa: quelle recenti possono essere
+    // ancora in invio (AirDrop, Mail leggono il file dopo che il menu si è
+    // chiuso). `remove_dir_all` non segue un eventuale collegamento
+    // simbolico: toglie solo il collegamento.
     if let Ok(rd) = std::fs::read_dir(&root) {
         for e in rd.flatten() {
             let old = e
