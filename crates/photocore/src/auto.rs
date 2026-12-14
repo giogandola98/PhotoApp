@@ -174,28 +174,37 @@ impl Sampler {
         Stats { hist, n, chroma: chroma / n.max(1) as f32 }
     }
 
-    /// Bilanciamento del bianco. Prima la dominante media dei toni medi; se
-    /// è molto forte la scena è colorata di suo (tramonto, luci di una sala)
-    /// e non si tocca. Poi la stima si rifà sulle sole zone che, tolta la
-    /// dominante, risultano neutre (grigi, bianchi non bruciati), se ce ne
-    /// sono abbastanza.
+    /// Bilanciamento del bianco, prudente. La dominante media dei toni medi
+    /// deve essere moderata (altrimenti la scena è colorata di suo: tramonto,
+    /// luci di una sala); poi si misura solo sui punti chiari che sono già
+    /// quasi grigi così come sono (non dopo una correzione presa dalla media,
+    /// che renderebbe "neutra" una scena tutta di un colore). Senza abbastanza
+    /// punti così (prato, fogliame, mare) non si corregge niente, e la
+    /// correzione cala fino a zero man mano che la dominante si avvicina al
+    /// limite dei punti "quasi grigi" (muri crema, pelle chiara, nuvole
+    /// azzurrine non vanno spinti al massimo).
     fn white_balance(&self) -> (f32, f32) {
-        let lin = |p: &[u8; 3]| p.map(|c| self.lut[c as usize] as f64);
-        let mean = |gain: [f64; 3], neutral_only: bool| {
+        // Scarto tra i canali, in lineare, sopra cui un punto non è "quasi grigio".
+        const NEUTRAL: f64 = 0.15;
+        // Scarto della dominante stimata fino a cui la correzione è piena.
+        const FULL: f64 = 0.08;
+        let spread = |c: [f64; 3]| {
+            let (hi, lo) = (c[0].max(c[1]).max(c[2]), c[0].min(c[1]).min(c[2]));
+            if hi > 0.0 { (hi - lo) / hi } else { 1.0 }
+        };
+        let mean = |neutral_only: bool| {
             let (mut sum, mut n) = ([0.0f64; 3], 0usize);
             for p in &self.px {
                 let mx = p[0].max(p[1]).max(p[2]);
-                if !(25..=245).contains(&mx) {
+                // Per i punti grigi solo toni chiari: nelle ombre il rumore
+                // e la compressione falsano il colore.
+                let lo = if neutral_only { 60 } else { 25 };
+                if mx < lo || mx > 245 {
                     continue;
                 }
-                let c = lin(p);
-                if neutral_only {
-                    let g = [c[0] * gain[0], c[1] * gain[1], c[2] * gain[2]];
-                    let (hi, lo) = (g[0].max(g[1]).max(g[2]), g[0].min(g[1]).min(g[2]));
-                    // In lineare: "quasi grigio" vuol dire canali entro il 30%.
-                    if hi <= 0.0 || (hi - lo) > hi * 0.30 {
-                        continue;
-                    }
+                let c = p.map(|c| self.lut[c as usize] as f64);
+                if neutral_only && spread(c) > NEUTRAL {
+                    continue;
                 }
                 for i in 0..3 {
                     sum[i] += c[i];
@@ -204,7 +213,7 @@ impl Sampler {
             }
             (sum, n)
         };
-        let ([r, g, b], n) = mean([1.0; 3], false);
+        let ([r, g, b], n) = mean(false);
         if n < self.px.len() / 20 || r <= 0.0 || g <= 0.0 || b <= 0.0 {
             return (0.0, 0.0);
         }
@@ -212,21 +221,20 @@ impl Sampler {
         if !ok(r / g) || !ok(b / g) {
             return (0.0, 0.0);
         }
-        // La dominante si misura solo sui punti che sono già quasi grigi così
-        // come sono (non dopo una correzione presa dalla media, che renderebbe
-        // "neutra" una scena tutta di un colore). Senza abbastanza punti così
-        // (prato, fogliame, mare) non si corregge niente.
-        let (r, g, b) = match mean([1.0; 3], true) {
+        let (r, g, b) = match mean(true) {
             ([r, g, b], n) if n >= self.px.len() / 50 && r > 0.0 && g > 0.0 && b > 0.0 => (r, g, b),
             _ => return (0.0, 0.0),
         };
+        // Piena fino a FULL, poi giù in modo continuo fino a zero a NEUTRAL:
+        // niente salto alla soglia.
+        let k = ((NEUTRAL - spread([r, g, b])) / (NEUTRAL - FULL)).clamp(0.0, 1.0);
         // Guadagni dell'editor: rosso 1+0.25·T, blu 1−0.25·T, verde 1−0.2·N.
         let t = 4.0 * (b - r) / (r + b);
         let m = (r * (1.0 + 0.25 * t) + b * (1.0 - 0.25 * t)) / 2.0;
         let tn = 5.0 * (1.0 - m / g);
         // Correzione parziale e limitata: il colore della luce resta un po'.
-        let temp = (t * 100.0 * 0.7).clamp(-25.0, 25.0) as f32;
-        let tint = (tn * 100.0 * 0.7).clamp(-20.0, 20.0) as f32;
+        let temp = (t * 100.0 * 0.7 * k).clamp(-20.0, 20.0) as f32;
+        let tint = (tn * 100.0 * 0.7 * k).clamp(-15.0, 15.0) as f32;
         (temp.round(), tint.round())
     }
 }
@@ -373,11 +381,18 @@ mod tests {
     #[test]
     fn a_blue_cast_is_warmed_a_neutral_photo_is_left_alone() {
         // Dominante leggera (fotocamera con bilanciamento un po' sbagliato).
-        let blue = auto(&scene(0.9, [0.92, 0.97, 1.06]));
-        assert!(blue.temp > 5.0, "{blue:?}");
+        let blue = auto(&scene(0.9, [0.985, 1.0, 1.015]));
+        assert!(blue.temp > 4.0, "{blue:?}");
+        // Vicino al limite dei punti quasi grigi: correzione quasi nulla,
+        // non massima (niente salto alla soglia).
+        let near = auto(&scene(0.9, [0.97, 1.0, 1.03]));
+        assert!(near.temp.abs() < blue.temp.abs(), "{near:?} {blue:?}");
         // Dominante forte: luce colorata voluta, resta.
         let strong = auto(&scene(0.9, [0.8, 0.95, 1.15]));
         assert_eq!(strong.temp, 0.0, "{strong:?}");
+        // Muro crema uniforme: non si spinge verso il blu.
+        let cream = auto(&RgbImage::from_fn(100, 100, |x, _| Rgb([225, 215, 200 + (x % 3) as u8])));
+        assert!(cream.temp.abs() <= 3.0 && cream.tint.abs() <= 3.0, "{cream:?}");
         let neutral = auto(&scene(0.9, [1.0, 1.0, 1.0]));
         assert!(neutral.temp.abs() <= 6.0 && neutral.tint.abs() <= 6.0, "{neutral:?}");
     }
@@ -401,7 +416,7 @@ mod tests {
 
     #[test]
     fn running_it_again_on_the_result_changes_little() {
-        let img = scene(0.6, [0.95, 1.0, 1.05]);
+        let img = scene(0.6, [0.985, 1.0, 1.015]);
         let a = auto(&img);
         let out = apply(&DynamicImage::ImageRgb8(img), &a.adjustments());
         let again = auto(&out);
