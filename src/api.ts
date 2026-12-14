@@ -303,15 +303,19 @@ function withLib<T extends LibraryInfo | null>(i: T): T {
   if (i) media.setLibrary(i.path, i.cache_gen ?? 0);
   return i;
 }
+/** Revisione del modo di generare miniature e volti (vedi `media`). */
+const THUMB_REV = 2;
 const base = isWindows ? "http://media.localhost/" : "media://localhost/";
 export const media = {
   // `l` distingue le librerie (gli id ripartono da 1 in ognuna) e `v` la
-  // versione: la cache del webview non mostra mai contenuti vecchi.
+  // versione: la cache del webview non mostra mai contenuti vecchi. `c`
+  // cambia quando cambia il modo di generare miniature e volti (in 0.1.6:
+  // miniature con regolazioni e volti a righe verdi delle versioni 0.1.4–0.1.5).
   /** `small`: miniatura da 256 px per celle piccole. */
-  thumb: (id: number, ver = 0, small = false, retry = 0) => `${base}thumb/${id}?l=${libToken}&v=${ver}${small ? "&s=1" : ""}${retry ? `&r=${retry}` : ""}`,
+  thumb: (id: number, ver = 0, small = false, retry = 0) => `${base}thumb/${id}?l=${libToken}&c=${THUMB_REV}&v=${ver}${small ? "&s=1" : ""}${retry ? `&r=${retry}` : ""}`,
   view: (id: number, ver = "") => `${base}view/${id}?l=${libToken}&v=${ver.slice(0, 12)}`,
   video: (id: number) => `${base}video/${id}?l=${libToken}`,
-  face: (id: number) => `${base}face/${id}?l=${libToken}`,
+  face: (id: number) => `${base}face/${id}?l=${libToken}&c=${THUMB_REV}`,
   /**
    * Cresce a ogni cambio di libreria o di generazione della cache: chi tiene
    * immagini già caricate (griglia, mappa, persone) le richiede di nuovo.

@@ -413,7 +413,8 @@ pub const THUMB_QUALITY: u8 = 80;
 /// Qualità delle anteprime grandi del visualizzatore.
 pub const PREVIEW_QUALITY: u8 = 90;
 
-/// JPEG progressivo: vedi il test `optimized_huffman_shrinks_thumbnails`.
+/// JPEG progressivo: vedi il test `optimized_huffman_shrinks_thumbnails`
+/// (che confronta anche le tabelle di Huffman ottimizzate, non più in uso).
 const PROGRESSIVE: bool = false;
 
 /// Codifica JPEG con crominanza 4:2:0 (come le fotocamere e i browser): a
@@ -425,9 +426,10 @@ pub fn encode_jpeg(img: &DynamicImage, quality: u8) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(w as usize * h as usize / 4);
     let mut enc = Encoder::new(&mut out, quality.clamp(1, 100));
     enc.set_sampling_factor(SamplingFactor::R_4_2_0);
-    // Tabelle di Huffman calcolate sull'immagine: stessi pixel, file più
-    // piccoli (vedi il test `optimized_huffman_shrinks_thumbnails`).
-    enc.set_optimized_huffman_tables(true);
+    // Tabelle di Huffman standard: con quelle ottimizzate di `jpeg-encoder`
+    // il decodificatore di `image` (zune-jpeg) restituisce righe verdi al
+    // posto della foto (vedi il test `cache_jpeg_decodes_with_image`).
+    enc.set_optimized_huffman_tables(false);
     enc.set_progressive(PROGRESSIVE);
     let converted;
     let (data, color): (&[u8], ColorType) = match img {
@@ -442,6 +444,27 @@ pub fn encode_jpeg(img: &DynamicImage, quality: u8) -> Result<Vec<u8>> {
     enc.encode(data, w, h, color)
         .map_err(|e| anyhow!("jpeg: {e}"))?;
     Ok(out)
+}
+
+/// Apre un JPEG della cache (miniature, anteprime) scritto dall'app.
+/// Usa `jpeg-decoder`: le cache create dalla 0.1.4 alla 0.1.6 hanno tabelle
+/// di Huffman ottimizzate che il decodificatore di `image` legge male.
+/// Per gli altri formati di pixel si ripiega su `image`.
+pub fn open_cached(path: &Path) -> Result<DynamicImage> {
+    let file = std::io::BufReader::new(std::fs::File::open(path)?);
+    let mut dec = jpeg_decoder::Decoder::new(file);
+    let px = dec.decode()?;
+    let info = dec.info().context("jpeg")?;
+    let (w, h) = (info.width as u32, info.height as u32);
+    Ok(match info.pixel_format {
+        jpeg_decoder::PixelFormat::RGB24 => {
+            DynamicImage::ImageRgb8(image::RgbImage::from_raw(w, h, px).context("jpeg rgb")?)
+        }
+        jpeg_decoder::PixelFormat::L8 => {
+            DynamicImage::ImageLuma8(image::GrayImage::from_raw(w, h, px).context("jpeg luma")?)
+        }
+        _ => image::open(path)?,
+    })
 }
 
 /// Salva un JPEG in modo atomico (file temporaneo e rinomina): chi legge
@@ -579,12 +602,60 @@ mod tests {
             sums[1] < sums[0],
             "le tabelle ottimizzate devono ridurre le dimensioni"
         );
-        // Quella in uso non è più grande dell'alternativa scartata.
+        // In uso le tabelle standard: quelle ottimizzate rendono i file
+        // illeggibili per `image` (vedi `cache_jpeg_decodes_with_image`).
         let t = downscale(&imgs[0], THUMB_SIZE);
         assert_eq!(
             encode_jpeg(&t, THUMB_QUALITY).unwrap().len(),
-            encode_variant(&t, THUMB_QUALITY, true, PROGRESSIVE)
+            encode_variant(&t, THUMB_QUALITY, false, PROGRESSIVE)
         );
+    }
+
+    /// Differenza media per canale tra due immagini delle stesse dimensioni.
+    fn mean_diff(a: &image::RgbImage, b: &image::RgbImage) -> f64 {
+        assert_eq!(a.dimensions(), b.dimensions());
+        let sum: u64 = a
+            .as_raw()
+            .iter()
+            .zip(b.as_raw())
+            .map(|(x, y)| (*x as i32 - *y as i32).unsigned_abs() as u64)
+            .sum();
+        sum as f64 / a.as_raw().len() as f64
+    }
+
+    fn sky_like(w: u32, h: u32) -> image::RgbImage {
+        image::RgbImage::from_fn(w, h, |x, y| {
+            image::Rgb([(150 + (y / 4) % 40) as u8, (170 + (x / 7) % 30) as u8, 220])
+        })
+    }
+
+    #[test]
+    fn cache_jpeg_decodes_with_image() {
+        // Le miniature si rileggono per le regolazioni e i ritagli dei volti:
+        // con le tabelle di Huffman ottimizzate `image` dava righe verdi.
+        let src = sky_like(512, 341);
+        let bytes = encode_jpeg(&DynamicImage::ImageRgb8(src.clone()), THUMB_QUALITY).unwrap();
+        let got = image::load_from_memory(&bytes).unwrap().to_rgb8();
+        let d = mean_diff(&got, &src);
+        assert!(d < 8.0, "differenza media {d:.1}");
+    }
+
+    #[test]
+    fn open_cached_reads_old_optimized_thumbnails() {
+        // Miniatura come la scrivevano la 0.1.4 e la 0.1.5 (tabelle ottimizzate).
+        use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
+        let src = sky_like(512, 341);
+        let mut bytes = Vec::new();
+        let mut enc = Encoder::new(&mut bytes, THUMB_QUALITY);
+        enc.set_sampling_factor(SamplingFactor::R_4_2_0);
+        enc.set_optimized_huffman_tables(true);
+        enc.encode(src.as_raw(), 512, 341, ColorType::Rgb).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("t.jpg");
+        std::fs::write(&p, &bytes).unwrap();
+        let got = open_cached(&p).unwrap().to_rgb8();
+        let d = mean_diff(&got, &src);
+        assert!(d < 8.0, "differenza media {d:.1}");
     }
 
     #[test]
