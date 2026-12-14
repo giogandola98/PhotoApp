@@ -12,7 +12,7 @@ per pubblicare prima. Ogni sottorelease passa dalla full review obbligatoria
 | 0.1.7 | Correzione della copia su cartella: un originale eliminato resta finché un catalogo conservato lo cita (vedi 2.13) | — |
 | 0.1.8 | Copia di sicurezza remota su S3 (AWS, B2, R2, Wasabi, MinIO), cifratura accesa di default, portachiavi, ripristino guidato, cartella locale cifrata | 3a |
 | 0.1.9 | Correzione: le voci di menu che aprono un altro menu (es. "Aggiungi ad album" dal tasto destro sulla griglia) non facevano niente; menu usabili da tastiera; stessa posizione per più foto scelte (es. una raffica), anticipata dalla modifica di più foto della 0.1.13 | — |
-| 0.1.10 | Miglioramento automatico ("bacchetta magica") nell'editor, per RAW e JPEG: regolazioni calcolate dalla foto e modificabili, anche su più foto scelte | — |
+| 0.1.10 | Miglioramento automatico ("bacchetta magica") nell'editor, per RAW e JPEG: regolazioni calcolate dalla foto e modificabili, anche su più foto scelte (sezione 14) | — |
 | 0.1.11 | Copia di sicurezza su SFTP | 3b |
 | 0.1.12 | Immich: import una tantum, sincronizzazione continua, Immich come destinazione della copia (sezione 13) | 3c |
 | 0.1.13 | Modifica di più foto insieme con annulla; stelline e parole chiave (XMP) | 4, 5 |
@@ -640,3 +640,32 @@ cambiato).
 presente), tipi dell'API scritti a mano per la sola parte usata.
 
 Stima: 9 giorni.
+
+## 14. Funzione 11 — Miglioramento automatico, "bacchetta magica" (0.1.10)
+
+Fatto nella 0.1.10. Le regolazioni si calcolano dalla foto e finiscono nei
+normali cursori dell'editor, quindi restano modificabili e non distruttive;
+gli originali non si toccano mai.
+
+- **Calcolo** (`photocore::auto`): statistiche su circa 120 000 punti
+  dell'immagine di base (la miniatura di base se c'è, altrimenti la stessa
+  immagine da cui parte l'editor, ridotta), misurate con la stessa formula
+  dei cursori (`edits::pixel`, identica allo shader WebGL). Si misura solo la
+  parte che resta con rotazione, raddrizzamento e ritaglio.
+- **Bilanciamento del bianco**: media dei grigi sui toni medi, saltata se la
+  dominante è troppo forte per essere un errore (tramonti, luci colorate),
+  poi raffinata sui punti che dopo la correzione sono neutri.
+- **Esposizione**: cambia solo se la mediana è fuori da 0,36–0,6 (sotto si
+  porta a 0,45, sopra si scurisce fino a 0,6), con un limite per non bruciare
+  le luci; ±2 stop al massimo. Poi luci, ombre, bianchi, neri, contrasto e
+  vividezza da percentili e dispersione, con limiti prudenti.
+- **Nell'editor**: pulsante in cima al pannello; un secondo clic torna ai
+  valori di prima.
+- **Su più foto** (tasto destro sulla selezione): lavoro in sottofondo con
+  avanzamento e Stop; per ogni foto luce e colore sostituiscono quelli salvati,
+  ritaglio, rotazione e il resto restano. Si saltano video ed elementi nel
+  cestino; regolazioni salvate illeggibili non si sovrascrivono. La scrittura
+  è condizionata alla versione delle regolazioni (`adj_ver`): se l'editor
+  salva nel frattempo, il calcolo si rifà con quelle nuove.
+- Provato su foto vere non dell'utente (sfondi di macOS, anche scuriti o con
+  dominante blu) prima della release.

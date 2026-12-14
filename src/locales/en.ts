@@ -455,6 +455,7 @@ export const en = {
   "edit.flip": "Flip",
   "edit.revert": "Revert to Original",
   "edit.auto": "Auto Enhance",
+  "edit.autoWorking": "Working…",
   "edit.autoHint": "Light and color worked out from the photo, yours to change. Click again to go back to the previous values.",
   "edit.autoFailed": "Couldn’t work out the automatic enhancement",
   "edit.done": "Done",

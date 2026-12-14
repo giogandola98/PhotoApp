@@ -430,6 +430,7 @@ export const de: Dict = {
   "edit.flip": "Spiegeln",
   "edit.revert": "Original wiederherstellen",
   "edit.auto": "Automatisch verbessern",
+  "edit.autoWorking": "Wird berechnet …",
   "edit.autoHint": "Licht und Farbe aus dem Foto berechnet, frei änderbar. Ein weiterer Klick stellt die vorherigen Werte wieder her.",
   "edit.autoFailed": "Automatische Verbesserung kann nicht berechnet werden",
   "edit.done": "Fertig",

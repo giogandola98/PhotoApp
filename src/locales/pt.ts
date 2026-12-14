@@ -431,6 +431,7 @@ export const pt: Dict = {
   "edit.flip": "Espelhar",
   "edit.revert": "Reverter ao Original",
   "edit.auto": "Melhoria Automática",
+  "edit.autoWorking": "Calculando…",
   "edit.autoHint": "Luz e cor calculadas a partir da foto, para alterar como quiser. Outro clique volta aos valores anteriores.",
   "edit.autoFailed": "Não foi possível calcular a melhoria automática",
   "edit.done": "OK",

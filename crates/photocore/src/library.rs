@@ -1201,6 +1201,7 @@ impl Library {
                 Ok(false) => rep.skipped += 1,
                 Err(e) => {
                     rep.failed += 1;
+                    log::warn!("miglioramento automatico di {id}: {e:#}");
                     if rep.errors.len() < 100 {
                         let name = self.asset(id).map(|a| a.filename).unwrap_or_else(|_| id.to_string());
                         // Solo il messaggio principale: la catena può contenere percorsi interni.
@@ -1215,12 +1216,13 @@ impl Library {
 
     /// Un elemento di `auto_adjust_many`: vero se migliorato, falso se saltato.
     fn auto_one(&self, id: i64) -> Result<bool> {
-        let a = self.asset(id)?;
-        if Self::display(&a).2 == Kind::Video {
-            return Ok(false);
-        }
-        // Regolazioni cambiate durante il calcolo: si rifà, al massimo tre volte.
+        // Regolazioni cambiate durante il calcolo: si rifà, al massimo tre volte,
+        // rileggendo anche l'elemento (la sua immagine di base può cambiare).
         for _ in 0..3 {
+            let a = self.asset(id)?;
+            if Self::display(&a).2 == Kind::Video {
+                return Ok(false);
+            }
             let Some((saved, ver, trashed)) = self.db().adjustments_state(id)? else {
                 anyhow::bail!(tr!(AssetNotFound));
             };

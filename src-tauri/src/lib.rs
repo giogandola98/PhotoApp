@@ -978,7 +978,10 @@ async fn auto_adjust(
     let lib = state.lib()?;
     // La geometria attuale dell'editor (anche non ancora salvata): si misura
     // solo la parte della foto che resta visibile.
-    let geometry = geometry.as_deref().and_then(photocore::edits::Adjustments::parse);
+    let geometry = match geometry.as_deref() {
+        None => None,
+        Some(j) => Some(photocore::edits::Adjustments::parse(j).ok_or_else(|| tr!(AdjustmentsUnreadable).to_string())?),
+    };
     blocking(move || lib.auto_adjust(id, geometry.as_ref())).await
 }
 

@@ -430,6 +430,7 @@ export const es: Dict = {
   "edit.flip": "Voltear",
   "edit.revert": "Volver al original",
   "edit.auto": "Mejora automática",
+  "edit.autoWorking": "Calculando…",
   "edit.autoHint": "Luz y color calculados a partir de la foto, para cambiarlos a tu gusto. Otro clic recupera los valores anteriores.",
   "edit.autoFailed": "No se ha podido calcular la mejora automática",
   "edit.done": "OK",
