@@ -1448,10 +1448,10 @@ mod tests {
 
     #[test]
     fn portable_names() {
-        for ok in ["edits/12/IMG 1.tif", "edits/3/console.psd", "edits/1/COM10.tif", "edits/1/a.b.c"] {
+        for ok in ["edits/12/IMG 1.tif", "edits/3/console.psd", "edits/1/COM10.tif", "edits/1/a.b.c", "edits/1/COM0x"] {
             assert!(portable_name(ok), "{ok}");
         }
-        for bad in ["edits/1/a?.tif", "edits/1/x\"y.tif", "edits/1/fine.", "edits/1/fine ", "edits/1/NUL.tif", "edits/1/com3", "edits/1/Lpt1.txt", "edits/1/a*b"] {
+        for bad in ["edits/1/a?.tif", "edits/1/x\"y.tif", "edits/1/fine.", "edits/1/fine ", "edits/1/NUL.tif", "edits/1/com3", "edits/1/Lpt1.txt", "edits/1/a*b", "edits/1/CON.tar.gz", "edits/1/NUL.", "edits/1/AUX .tif"] {
             assert!(!portable_name(bad), "{bad}");
         }
         // Solo un nome rifiutato vale come "non copiabile": disco pieno o

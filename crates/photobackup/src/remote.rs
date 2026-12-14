@@ -567,4 +567,17 @@ mod tests {
         ));
         assert!(!mount.join("L.photoapp").exists());
     }
+
+    #[test]
+    fn fs_copy_folder_created_only_inside_an_existing_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        // La cartella che la contiene non c'è (disco non collegato): niente.
+        let r = FsRemote::new(dir.path().join("Disco/L.photoapp"));
+        assert!(r.put_batched("library.db", &mut &b"x"[..]).is_err());
+        assert!(!dir.path().join("Disco").exists());
+        // C'è: la cartella della copia nasce al primo file.
+        let r = FsRemote::new(dir.path().join("L.photoapp"));
+        r.put_batched("originals/ab/x", &mut &b"x"[..]).unwrap();
+        assert!(dir.path().join("L.photoapp/originals/ab/x").exists());
+    }
 }
