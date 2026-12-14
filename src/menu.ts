@@ -19,7 +19,30 @@ let opener: HTMLElement | null = null;
 // annidato subito).
 let fromItem = false;
 
-document.addEventListener("click", () => closeMenu(false));
+// Clic altrove: il fuoco torna all'elemento di prima solo se è ancora nel
+// menu (su macOS un clic su un pulsante non gli dà il fuoco).
+document.addEventListener("click", () => {
+  const m = document.querySelector(".menu");
+  closeMenu(!!m && m.contains(document.activeElement));
+});
+
+/**
+ * Dopo una voce scelta da tastiera, Invio o Spazio tenuti premuti non
+ * arrivano a nient'altro (menu annidato, dialogo, pulsante da cui era
+ * partito il menu) finché il tasto non si rilascia.
+ */
+function swallowRepeats() {
+  const key = (e: KeyboardEvent) => {
+    if (e.repeat && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); e.stopPropagation(); }
+  };
+  const done = (e: KeyboardEvent) => {
+    if (e.key !== "Enter" && e.key !== " ") return;
+    window.removeEventListener("keydown", key, true);
+    window.removeEventListener("keyup", done, true);
+  };
+  window.addEventListener("keydown", key, true);
+  window.addEventListener("keyup", done, true);
+}
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && document.querySelector(".menu")) { e.stopPropagation(); closeMenu(true); }
 }, true);
@@ -76,6 +99,7 @@ export function menu(e: MouseEvent, entries: MenuEntry[]) {
       ev.stopPropagation();
       if (nested && ev.detail > 0 && performance.now() < ready) return;
       m.remove();
+      if (ev.detail === 0) swallowRepeats();
       // Il fuoco torna subito all'elemento di prima: un dialogo aperto
       // dall'azione lo ricorda e ce lo riporta quando si chiude.
       if (opener?.isConnected) opener.focus({ preventScroll: true });

@@ -938,7 +938,8 @@ class App {
     let r: [number, number] | "remove" | null;
     try {
       const { pickLocation } = await import("./map");
-      r = await pickLocation(start?.[0] ?? null, start?.[1] ?? null);
+      // Con più elementi "Togli" c'è sempre: qualcuno oltre i primi 20 può avere una posizione.
+      r = await pickLocation(start?.[0] ?? null, start?.[1] ?? null, ids.length > 1 || start != null);
     } catch (e) { return dialog.alert(t("common.opFailed"), errorText(e)); }
     if (r === null) return;
     const [lat, lon] = r === "remove" ? [null, null] : r;
