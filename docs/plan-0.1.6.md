@@ -157,7 +157,7 @@ Un giro di copia:
 
 Ripresa e convivenza con gli altri lavori:
 - lo stato è per singolo blob, quindi la copia riprende da dove si era fermata;
-- S3 usa il multipart sopra i 64 MB, con ripresa delle parti;
+- S3 usa il multipart sopra i 16 MiB (una parte); la ripresa delle parti è rimandata;
 - FTP e SFTP ricominciano solo il file in corso;
 - lavora su uno snapshot, quindi convive con import, verifica ed export;
 - si ferma prima di un cambio libreria o di un ripristino;
@@ -194,7 +194,7 @@ Ripresa e convivenza con gli altri lavori:
 - **Accesa di default** sulle destinazioni remote (vedi 2.13); la cartella cifrata lo è sempre.
 - **Formato `age`**:
   - un'identità X25519 per destinazione;
-  - l'identità sta nel manifesto, protetta con scrypt dalla password;
+  - l'identità sta in `keys/identity.age`, protetta con scrypt dalla password, separata dal manifesto;
   - i backup automatici non chiedono la password;
   - i file si possono aprire anche con `age` o `rage`, senza PhotoApp.
 - **Nomi degli oggetti**: `keyed_blake3(name_key, hash)`, così da fuori non si capisce quali foto ci sono. Le dimensioni dei file restano visibili.
@@ -280,8 +280,8 @@ catalogo conservato più vecchio.
 - Il manifesto del repository ha un nome proprio
   (`photoapp-repository.json`), distinto dal marcatore dello specchio.
 - Tutto ciò che si scrive sulla destinazione è immutabile: blob, cataloghi,
-  indici e manifesti numerati (`manifest/<seq>.json`, vince il più alto; con
-  `If-None-Match: *` dove il servizio lo supporta).
+  indici e manifesti numerati (`manifest/<seq>.json`, vince il più alto;
+  `If-None-Match: *` dove il servizio lo supporta: da fare).
 - `state.db` passa a v2 con migrazioni a passi (`user_version`): tabella
   `multipart`, riferimento al portachiavi, chiave pubblica fissata.
 - `photobackup` usa `reqwest` bloccante o un runtime privato, mai dentro un
@@ -296,7 +296,8 @@ catalogo conservato più vecchio.
 - *Cifratura*: accesa di default sulle destinazioni remote, spegnibile solo
   con una scelta esplicita. I giri automatici cifrano con la sola chiave
   pubblica; la password serve solo per ripristino e verifica completa.
-  Chiave di recupero = identità age completa, da reinserire per conferma.
+  Chiave di recupero = identità age completa, salvata su file e riletta per
+  controllo (reinserirla per conferma: da fare).
   Identità protetta anche in `keys/identity.age`, separata dal manifesto.
 - *Ripristino da una destinazione ostile*: catalogo aperto in sola lettura con
   `trusted_schema=OFF`, `integrity_check` e schema atteso (niente trigger,

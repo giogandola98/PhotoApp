@@ -15,7 +15,7 @@
 //!   richiesto), con nomi che non dicono quale foto contengono;
 //! - `edits/<nome>`: le copie di lavoro;
 //! - `catalog/library-<UTC>.db.zst[.age]`: i cataloghi, compressi;
-//! - `index/<UTC>.idx.zst[.age]`: elenco degli oggetti (nome, contenuto,
+//! - `index/<millisecondi Unix, 15 cifre>.idx.zst[.age]`: elenco degli oggetti (nome, contenuto,
 //!   dimensione), per il ripristino delle copie di lavoro.
 
 use crate::crypto::Keys;
@@ -78,7 +78,6 @@ fn mac_input(m: &Marker) -> Result<Vec<u8>> {
     Ok(serde_json::to_vec(&m)?)
 }
 
-/// Legge un file piccolo (descrizione, manifesto) con un tetto alla dimensione.
 /// Scrittore in memoria con un tetto: oltre, errore.
 struct Capped {
     buf: Vec<u8>,
@@ -100,6 +99,7 @@ impl std::io::Write for Capped {
     }
 }
 
+/// Legge un file piccolo (descrizione, manifesto) con un tetto alla dimensione.
 fn get_small(remote: &dyn Remote, path: &str) -> Result<Option<Vec<u8>>> {
     match remote.stat(path)? {
         None => Ok(None),

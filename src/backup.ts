@@ -307,13 +307,14 @@ async function addS3(render: (d: BackupDest[]) => void): Promise<void> {
       return "";
     }
     let added: BackupDest[];
-    const before = new Set((await api.backupDestinations().catch(() => [] as BackupDest[])).map((x) => x.id));
+    // Elenco di prima, per riconoscere la nuova; se non si legge, niente avviso.
+    const before = await api.backupDestinations().then((l) => new Set(l.map((x) => x.id)), () => null);
     try {
       added = await api.backupAddRemote(req);
       render(added);
     } catch (e) { return failText(e); }
     // Bucket senza protezione dalle eliminazioni: si avvisa (non blocca).
-    const d = added.find((x) => x.kind === "s3" && !before.has(x.id));
+    const d = before ? added.find((x) => x.kind === "s3" && !before.has(x.id)) : undefined;
     if (d && (await api.backupS3Protection(d.id).catch(() => null)) === false) {
       void dialog.alert(t("bk.s3UnprotectedQ"), t("bk.s3UnprotectedMsg"));
     }
@@ -341,13 +342,15 @@ function restoreFail(e: unknown): string {
   return failText(e);
 }
 
+/** Procedura di ripristino aperta (una alla volta). */
+let wizardOpen = false;
+
 /**
  * Procedura guidata di ripristino da una copia di sicurezza cifrata o su
  * S3, in una cartella nuova. `dests`: destinazioni già configurate (con la
  * libreria aperta). Restituisce il percorso della libreria ripristinata, o
  * `null` se non si è arrivati in fondo.
  */
-let wizardOpen = false;
 
 export async function restoreWizard(dests: BackupDest[] = []): Promise<string | null> {
   // Una procedura alla volta (menu e pulsanti possono richiamarla).
@@ -445,7 +448,11 @@ async function restoreSteps(dests: BackupDest[]): Promise<string | null> {
     if (cancelBtn.disabled) return;
     cancelBtn.disabled = true;
     line.textContent = t("rs.cancelling");
-    api.backupRestoreCancel().catch(() => {});
+    // Se l'annullamento non arriva, il pulsante torna attivo.
+    api.backupRestoreCancel().catch((e) => {
+      cancelBtn.disabled = false;
+      line.textContent = errorText(e);
+    });
   };
   const shown = dialog.custom<null>((close) => {
     closeProgress = close;
