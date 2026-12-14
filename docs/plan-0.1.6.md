@@ -1,4 +1,4 @@
-# PhotoApp v0.1.6–0.1.14 — piano di implementazione
+# PhotoApp v0.1.6–0.1.15 — piano di implementazione
 
 ## Sottorelease (deciso dall'utente il 2026-12-13)
 
@@ -12,24 +12,29 @@ per pubblicare prima. Ogni sottorelease passa dalla full review obbligatoria
 | 0.1.7 | Correzione della copia su cartella: un originale eliminato resta finché un catalogo conservato lo cita (vedi 2.13) | — |
 | 0.1.8 | Copia di sicurezza remota su S3 (AWS, B2, R2, Wasabi, MinIO), cifratura accesa di default, portachiavi, ripristino guidato, cartella locale cifrata | 3a |
 | 0.1.9 | Copia di sicurezza su SFTP | 3b |
-| 0.1.10 | Modifica di più foto insieme con annulla; stelline e parole chiave (XMP); miglioramento automatico ("bacchetta magica") | 4, 5 |
-| 0.1.11 | Album smart; pipeline di analisi comune, doppioni e foto simili | 6, 7 |
-| 0.1.12 | Ricerca per contenuto (CLIP locale) | 8 |
-| 0.1.13 | Import diretto da iPhone e fotocamere | 9 |
-| 0.1.14 | Ricordi e viaggi; accessibilità (sezione 11) | 10 |
+| 0.1.10 | Immich: import una tantum, sincronizzazione continua, Immich come destinazione della copia (sezione 13) | 3c |
+| 0.1.11 | Modifica di più foto insieme con annulla; stelline e parole chiave (XMP); miglioramento automatico ("bacchetta magica") | 4, 5 |
+| 0.1.12 | Album smart; pipeline di analisi comune, doppioni e foto simili | 6, 7 |
+| 0.1.13 | Ricerca per contenuto (CLIP locale) | 8 |
+| 0.1.14 | Import diretto da iPhone e fotocamere | 9 |
+| 0.1.15 | Ricordi e viaggi; accessibilità (sezione 11) | 10 |
 
 Aggiornato il 2026-12-14 dopo la review del piano (architect, planner,
 security-reviewer): la vecchia 0.1.7 è divisa in S3 (0.1.8) e SFTP (0.1.9),
 la 0.1.7 è la correzione della copia su cartella e le release successive
 slittano di due posizioni. FTP/FTPS esce dal piano (eventualmente più avanti,
-solo FTPS o FTP con cifratura obbligatoria). Da collocare: import e
-sincronizzazione con un server **Immich** (richiesta dell'utente, forma da
-decidere).
+solo FTPS o FTP con cifratura obbligatoria).
+
+Aggiornato di nuovo il 2026-12-14: l'utente vuole **Immich** in tutte e tre le
+forme (import una tantum, sincronizzazione continua, Immich come destinazione
+della copia). Diventa la 0.1.10, subito dopo SFTP perché riusa il motore
+remoto, il portachiavi e la gestione dei segreti; le release successive
+slittano di una posizione.
 
 La migrazione v5 esce con la 0.1.6 e contiene già le colonne e le tabelle di
 tutte le release successive: resta congelata, le correzioni vanno in una v6.
 L'import da dispositivo su Windows (WPD), prima previsto per la 0.1.7, va
-dopo la 0.1.13.
+dopo la 0.1.14.
 
 Piano scritto con Fable il 2026-12-11 sul codice v0.1.4 + lavoro v0.1.5. Dimensioni di
 crate e modelli sono stime: vanno confermate negli spike indicati.
@@ -38,10 +43,10 @@ crate e modelli sono stime: vanno confermate negli spike indicati.
 
 | Domanda | Decisione |
 |---|---|
-| Forma del rilascio | Sottorelease 0.1.6–0.1.12 (vedi sopra); ognuna solo dopo la full review obbligatoria (vedi `CLAUDE.md`) |
+| Forma del rilascio | Sottorelease 0.1.6–0.1.15 (vedi sopra); ognuna solo dopo la full review obbligatoria (vedi `CLAUDE.md`) |
 | Backup solo con l'app aperta | Sì, con avvisi quando la copia è vecchia |
 | Rilettura di verifica per SFTP/FTPS | Attiva di default, con l'opzione "fidati del trasferimento (più veloce)"; FTP in chiaro sempre riletto |
-| Import da dispositivo su Windows (WPD) | Rinviato a dopo la 0.1.13. Nella 0.1.6: volumi con DCIM ovunque, iPhone diretto su macOS, gvfs su Linux |
+| Import da dispositivo su Windows (WPD) | Rinviato a dopo la 0.1.14. Nella 0.1.6: volumi con DCIM ovunque, iPhone diretto su macOS, gvfs su Linux |
 | XMP all'export | `dc:subject` = parole chiave vere; album come `Albums|<nome>` con opzione (attiva per Esporta libreria); preferiti come 5 stelle solo se rating 0 e opzione attiva |
 | Modello per la ricerca | CLIP ViT-B/32 + text tower multilingue (int8 se lo spike lo consente), su `tract`, con `candle` come ripiego |
 | Richieste del Portachiavi dopo ogni aggiornamento (firma ad-hoc) | Accettate e documentate |
@@ -453,7 +458,7 @@ Stima: 5 giorni.
   - **Flusso**: lista, selezione, staging sul volume della libreria, `import_items`, pulizia dello staging.
   - **Limiti**: niente "elimina dal dispositivo"; le foto che stanno solo su iCloud non sono raggiungibili, e va detto.
 - **Linux**: mount gvfs (`gphoto2:`, `mtp:`, `afc:`), senza garanzie.
-- **Windows WPD**: dopo la 0.1.13.
+- **Windows WPD**: dopo la 0.1.14.
 - **File**: `src-tauri/src/devices/`, `src/devices.ts`.
 
 Stima: 7,5 giorni.
@@ -498,6 +503,7 @@ Stima: 4 giorni.
 | 2 | Copia di sicurezza: motore, specchio, cartelle cloud, pianificazione, stato, attesa sulle eliminazioni, `photoctl backup` | 1 | 7 |
 | 3a | Copia di sicurezza: ristrutturazione del motore, S3, cifratura, portachiavi, ripristino, cartella cifrata | 2 | 16 |
 | 3b | Copia di sicurezza su SFTP | 3a | 3 |
+| 3c | Immich: import, sincronizzazione, destinazione | 3a | 9 |
 | 4 | Modifica di più foto e annulla | 1 | 5 |
 | 5 | Stelline e parole chiave | 1 | 5 |
 | 6 | Album smart | 1 (e 5 per stelline e parole chiave) | 4 |
@@ -508,6 +514,7 @@ Stima: 4 giorni.
 
 ### Lavori in parallelo dopo la fase 1, file separati
 - **B — Copia di sicurezza** (fasi 2–3): `crates/photobackup/**`, `src-tauri/src/backup.rs`, `src/backup.ts`.
+- **I — Immich** (3c, dopo 3a): `crates/photoimmich/**`, `src-tauri/src/immich.rs`, `src/immich.ts`; la parte di destinazione è un backend di `photobackup`.
 - **M — Metadati** (4 → 5 → 6): `photocore/src/{batch,undo,keywords,xmp,smart}.rs`, `export.rs`, `applephotos.rs`, `import.rs` (file XMP accanto alle foto), `src/{batch,keywords,smart}.ts`, `viewer.ts`, `grid.ts`.
 - **A — Analisi** (7 → 8): `photocore/src/{analysis,dupes,clip}.rs`, `faces.rs`, la parte di scansione di `library.rs`, `src-tauri/src/{faces,models,analysis}.rs`, `src/{duplicates,search}.ts`.
 - **D — Dispositivi** (9): `src-tauri/src/devices/**`, `src/devices.ts`.
@@ -520,3 +527,82 @@ Regole tra i lavori:
 - **Prove**: solo su copie di librerie di prova. Le build di sviluppo migrano a v5.
 
 Prima della pubblicazione: full review con tutti gli agenti (vedi `CLAUDE.md`).
+
+## 13. Funzione 10 — Immich (0.1.10)
+
+L'utente ha un server Immich e vuole le tre forme insieme. Si usa solo l'API
+pubblica di Immich (chiave API, mai la password dell'account) e si controlla la
+versione del server (`GET /api/server/version`): sotto la minima supportata si
+blocca con un messaggio chiaro, perché l'API cambia tra le versioni.
+
+**Connessione (comune alle tre forme).**
+- Indirizzo del server e chiave API; la chiave sta solo nel portachiavi, come
+  i segreti delle destinazioni (sezione 2.13), e non torna mai all'interfaccia.
+- HTTPS di default. HTTP solo per indirizzi di rete locale e con una scelta
+  esplicita; certificato autofirmato accettato solo fissandone l'impronta
+  (cambio bloccante, come per SFTP).
+- Nessun redirect verso un altro host; errori ripuliti da chiave e query
+  string prima dei log.
+- Permessi minimi della chiave API documentati per ogni forma (lettura per
+  l'import, caricamento per la destinazione).
+
+**1. Import una tantum** (menu Importa → "Da Immich…").
+- Elenco con `POST /api/search/metadata` a pagine; scelta di tutto, di uno o
+  più album o di un intervallo di date.
+- Scarica gli originali (`GET /api/assets/{id}/original`), mai le versioni
+  ricodificate; Live Photo ricomposte dal `livePhotoVideoId`.
+- Metadati di Immich riportati nel catalogo: preferiti, descrizione, data e
+  posizione modificate, album (creati se mancano). Archiviate → nascoste.
+- Ogni foto passa da `import_items` come un import da cartella: staging sul
+  volume della libreria, verifica delta, backup temporaneo del catalogo.
+- Doppioni saltati senza scaricarli: `source_map` con
+  `immich:<id server>:<id asset>` e confronto con lo SHA-1 che Immich
+  conserva per ogni asset.
+
+**2. Sincronizzazione continua** (Immich → PhotoApp).
+- Le foto caricate su Immich (per esempio dall'app del telefono) arrivano da
+  sole in PhotoApp: giro incrementale con `updatedAfter` all'apertura, ogni
+  15 minuti e quando il server torna raggiungibile, con lo stesso pianificatore
+  della copia di sicurezza.
+- Album scelti o tutta la libreria; le modifiche ai metadati fatte su Immich
+  si applicano solo se in PhotoApp quel campo non è stato toccato dopo
+  l'ultimo giro (altrimenti vince PhotoApp, senza chiedere).
+- **Le eliminazioni su Immich non eliminano mai nulla in PhotoApp**: al
+  massimo un elenco "eliminate su Immich" da rivedere a mano, che sposta nel
+  cestino solo su conferma. Gli originali non si toccano mai.
+- Stato (ultimo `updatedAt` visto, asset già importati) in un `immich/state.db`
+  separato dal catalogo, come `backup/state.db`: ricostruibile, nessuna
+  migrazione del catalogo (v5 resta congelata).
+
+**3. Immich come destinazione** (PhotoApp → Immich).
+- Nuovo backend della copia di sicurezza, ma con un layout proprio: Immich è
+  una libreria, non un archivio di blob, quindi niente cifratura e niente
+  ripristino completo del catalogo. Va detto chiaramente nella procedura
+  guidata: è una copia consultabile, non sostituisce la copia su cartella o S3.
+- Caricamento degli originali (`POST /api/assets`) con `deviceId` fisso della
+  libreria e `deviceAssetId` = hash BLAKE3 del blob; prima
+  `POST /api/assets/bulk-upload-check` con gli SHA-1 per saltare ciò che
+  Immich ha già (anche se arrivato dal telefono).
+- Verifica: lo SHA-1 restituito da Immich deve coincidere con quello locale.
+- Metadati (data, posizione, descrizione, preferito) con `PUT /api/assets/{id}`;
+  album creati e aggiornati; facoltativo: anche le versioni modificate come
+  JPEG in un album "PhotoApp – modificate".
+- Eliminazioni: stesse regole della sezione 2.5 (30 giorni, protezione contro
+  le cancellazioni di massa) e solo nel cestino di Immich, mai definitive.
+  Si eliminano solo asset caricati da PhotoApp (`deviceId` nostro).
+
+**Anello tra sincronizzazione e destinazione.** Con entrambe attive una foto
+non deve fare avanti e indietro: ciò che arriva da Immich ha già il suo
+`immich:` in `source_map` e non viene ricaricato; ciò che PhotoApp carica ha il
+nostro `deviceId` e la sincronizzazione lo salta.
+
+**Test.** Server Immich in container nella CI Linux (docker compose ufficiale,
+versione fissata): import, giri incrementali, ripresa dopo interruzione,
+eliminazioni non propagate, anello evitato, chiave API mai nei log. Finto
+server per i casi di errore (versione troppo vecchia, 401, redirect, TLS
+cambiato).
+
+**Crate.** Nuovo `crates/photoimmich` con client HTTP su `reqwest` (già
+presente), tipi dell'API scritti a mano per la sola parte usata.
+
+Stima: 9 giorni.
