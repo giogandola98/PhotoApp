@@ -512,6 +512,7 @@ export const fr: Dict = {
   "bk.errSecretMissing": "Le mot de passe de cette destination n’est pas dans le trousseau du système. Supprimez la destination et ajoutez-la à nouveau.",
   "bk.errWrongPassword": "Mot de passe incorrect",
   "bk.errNoSpace": "Espace libre insuffisant dans le dossier choisi",
+  "bk.errNotEncrypted": "Cette sauvegarde n’est pas chiffrée alors qu’elle devait l’être : quelqu’un ayant accès à la destination a pu la remplacer. Rien n’a été utilisé.",
   "rs.button": "Restaurer depuis une sauvegarde…",
   "rs.title": "Restauration depuis une sauvegarde",
   "rs.chooseSource": "Où se trouve la sauvegarde ? La restauration crée une nouvelle photothèque dans un dossier de votre choix et ne touche jamais aux photothèques existantes. Un dossier de sauvegarde non chiffré est déjà une photothèque : il suffit de l’ouvrir.",
@@ -528,6 +529,8 @@ export const fr: Dict = {
   "rs.summaryWhen": "Dernière sauvegarde : {when}",
   "rs.summarySize": "{count} fichiers, {size} à télécharger",
   "rs.incomplete": "La dernière sauvegarde n’a pas tout copié : certaines photos récentes peuvent manquer.",
+  "rs.encrypted": "Sauvegarde chiffrée : vérifiée avec votre clé.",
+  "rs.notEncrypted": "Sauvegarde non chiffrée : son contenu ne peut pas être authentifié.",
   "rs.targetMsg": "Choisissez un dossier vide pour la photothèque restaurée (sur un disque avec assez d’espace). Une restauration interrompue reprend si vous choisissez à nouveau le même dossier.",
   "rs.pickTarget": "Choisir le dossier…",
   "rs.phaseCatalog": "Restauration du catalogue…",
@@ -542,5 +545,6 @@ export const fr: Dict = {
   "rs.done": "Restauration terminée",
   "rs.doneCount": "{count} originaux restaurés et vérifiés.",
   "rs.doneMissing": {"one": "{count} original n’était pas dans la sauvegarde.", "other": "{count} originaux n’étaient pas dans la sauvegarde."},
+  "rs.doneSkipped": {"one": "{count} copie de travail ignorée (nom non valide sur ce système).", "other": "{count} copies de travail ignorées (noms non valides sur ce système)."},
   "rs.open": "Ouvrir la photothèque",
 };

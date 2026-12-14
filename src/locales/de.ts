@@ -512,6 +512,7 @@ export const de: Dict = {
   "bk.errSecretMissing": "Das Passwort dieses Ziels ist nicht im Schlüsselbund des Systems. Entferne das Ziel und füge es erneut hinzu.",
   "bk.errWrongPassword": "Falsches Passwort",
   "bk.errNoSpace": "Nicht genug freier Speicher im gewählten Ordner",
+  "bk.errNotEncrypted": "Diese Sicherung ist nicht verschlüsselt, obwohl sie es sein sollte: Jemand mit Zugriff auf das Ziel könnte sie ersetzt haben. Es wurde nichts verwendet.",
   "rs.button": "Aus Sicherung wiederherstellen …",
   "rs.title": "Wiederherstellung aus der Sicherung",
   "rs.chooseSource": "Wo ist die Sicherung? Die Wiederherstellung legt eine neue Mediathek in einem Ordner deiner Wahl an und verändert nie bestehende Mediatheken. Ein unverschlüsselter Sicherungsordner ist bereits eine Mediathek: einfach öffnen.",
@@ -528,6 +529,8 @@ export const de: Dict = {
   "rs.summaryWhen": "Letzte Sicherung: {when}",
   "rs.summarySize": "{count} Dateien, {size} herunterzuladen",
   "rs.incomplete": "Die letzte Sicherung hat nicht alles kopiert: Einige neue Fotos könnten fehlen.",
+  "rs.encrypted": "Verschlüsselte Sicherung: mit deinem Schlüssel geprüft.",
+  "rs.notEncrypted": "Unverschlüsselte Sicherung: Ihr Inhalt kann nicht authentifiziert werden.",
   "rs.targetMsg": "Wähle einen leeren Ordner für die wiederhergestellte Mediathek (auf einem Laufwerk mit genug Platz). Eine unterbrochene Wiederherstellung wird fortgesetzt, wenn du denselben Ordner erneut wählst.",
   "rs.pickTarget": "Ordner wählen …",
   "rs.phaseCatalog": "Katalog wird wiederhergestellt …",
@@ -542,5 +545,6 @@ export const de: Dict = {
   "rs.done": "Wiederherstellung abgeschlossen",
   "rs.doneCount": "{count} Originale wiederhergestellt und geprüft.",
   "rs.doneMissing": {"one": "{count} Original war nicht in der Sicherung.", "other": "{count} Originale waren nicht in der Sicherung."},
+  "rs.doneSkipped": {"one": "{count} Arbeitskopie übersprungen (Name auf diesem System ungültig).", "other": "{count} Arbeitskopien übersprungen (Namen auf diesem System ungültig)."},
   "rs.open": "Mediathek öffnen",
 };

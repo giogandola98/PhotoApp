@@ -1,6 +1,7 @@
 //! Registro dei lavori in sottofondo che non hanno un flag proprio in
-//! `AppState` (copia di sicurezza, analisi, import da dispositivo): uno per
-//! tipo alla volta, ognuno con il suo annullamento.
+//! `AppState`: oggi copia di sicurezza e ripristino (analisi e import da
+//! dispositivo previsti). Uno per tipo alla volta, ognuno con il suo
+//! annullamento.
 //!
 //! Regole comuni:
 //! - un lavoro si registra con [`JobRegistry::start`] e resta registrato
@@ -18,7 +19,7 @@ use std::time::{Duration, Instant};
 
 /// Tipi di lavoro. Uno solo per tipo alla volta.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[allow(dead_code)] // usati dalle funzioni della 0.1.6 man mano che arrivano
+#[allow(dead_code)] // Analysis e DeviceImport: previsti, non ancora avviati
 pub enum JobKind {
     /// Copia di sicurezza verso una destinazione.
     Backup,
@@ -57,7 +58,7 @@ pub struct JobGuard {
     cancel: Arc<AtomicBool>,
 }
 
-#[allow(dead_code)] // usati dalle funzioni della 0.1.6 man mano che arrivano
+#[allow(dead_code)] // `cancelled`: per i lavori previsti (vedi JobKind)
 impl JobGuard {
     /// Flag di annullamento da passare al lavoro.
     pub fn cancel_flag(&self) -> Arc<AtomicBool> {

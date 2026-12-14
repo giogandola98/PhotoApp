@@ -30,6 +30,28 @@ use std::time::Duration;
 pub const PART: usize = 16 << 20;
 /// Validità delle firme: ogni richiesta parte subito.
 const SIGN_FOR: Duration = Duration::from_secs(3600);
+/// Attesa massima di una risposta o di una lettura del corpo.
+const IO_TIMEOUT: Duration = Duration::from_secs(120);
+/// Invio di una parte (16 MiB): anche con una linea lenta (circa 0,25 Mbit/s).
+const PUT_TIMEOUT: Duration = Duration::from_secs(600);
+/// Controllo di raggiungibilità.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
+/// Pagina di un elenco (il massimo di S3).
+const LIST_PAGE: usize = 1000;
+/// Tetti alle risposte testuali: un servizio ostile o sbagliato non deve
+/// riempire la memoria.
+const ERROR_MAX: u64 = 64 << 10;
+const ANSWER_MAX: u64 = 16 << 20;
+
+/// Corpo testuale di una risposta, al massimo `cap` byte.
+fn text_capped(r: reqwest::blocking::Response, cap: u64) -> Result<String> {
+    let mut buf = Vec::new();
+    r.take(cap + 1).read_to_end(&mut buf).map_err(|e| anyhow::anyhow!("S3: {e}"))?;
+    if buf.len() as u64 > cap {
+        bail!("S3: risposta troppo grande");
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
 /// Tentativi per gli errori passeggeri (rete, 500, 503).
 const TRIES: u32 = 4;
 /// Pagine di elenco al massimo (1000 nomi l'una): oltre, la destinazione
@@ -183,7 +205,7 @@ impl S3Remote {
             "http" if cfg.allow_http => {
                 log::warn!("copia di sicurezza su S3 senza cifratura del trasporto (http)");
             }
-            _ => bail!("l'indirizzo S3 deve cominciare con https://"),
+            _ => bail!(photocore::tr!(BackupS3NeedsHttps)),
         }
         if !endpoint.username().is_empty() || endpoint.password().is_some() || endpoint.query().is_some() {
             bail!("l'indirizzo S3 non deve contenere credenziali o parametri");
@@ -205,9 +227,13 @@ impl S3Remote {
         let client = reqwest::blocking::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(30))
-            // Nessun limite al totale (un video grande da scaricare), ma una
-            // connessione che non risponde più si chiude.
-            .timeout(None)
+            // Nel client bloccante il limite vale per l'attesa della risposta
+            // e per ogni singola lettura del corpo, non per il totale: un
+            // video grande si scarica comunque, una connessione ferma si
+            // chiude. Gli invii di una parte hanno un limite più largo (vedi
+            // `PUT_TIMEOUT`).
+            .timeout(IO_TIMEOUT)
+            .tcp_keepalive(Duration::from_secs(30))
             .https_only(!cfg.allow_http)
             .build()
             .map_err(net_error)?;
@@ -232,8 +258,17 @@ impl S3Remote {
         build: &dyn Fn() -> reqwest::blocking::RequestBuilder,
         ok_404: bool,
     ) -> Result<Option<reqwest::blocking::Response>> {
+        self.send_tries(build, ok_404, TRIES)
+    }
+
+    fn send_tries(
+        &self,
+        build: &dyn Fn() -> reqwest::blocking::RequestBuilder,
+        ok_404: bool,
+        tries: u32,
+    ) -> Result<Option<reqwest::blocking::Response>> {
         let mut last = None;
-        for attempt in 0..TRIES {
+        for attempt in 0..tries {
             if attempt > 0 {
                 std::thread::sleep(Duration::from_millis(500 << attempt));
             }
@@ -243,7 +278,7 @@ impl S3Remote {
                 Ok(r) if ok_404 && r.status().as_u16() == 404 => return Ok(None),
                 Ok(r) => {
                     let status = r.status().as_u16();
-                    let body = r.text().unwrap_or_default();
+                    let body = text_capped(r, ERROR_MAX).unwrap_or_default();
                     S3Error {
                         status: Some(status),
                         code: error_code(&body),
@@ -271,6 +306,7 @@ impl S3Remote {
             &|| {
                 self.client
                     .put(url.clone())
+                    .timeout(PUT_TIMEOUT)
                     .header("content-md5", &md5)
                     .body(body.clone())
             },
@@ -287,7 +323,7 @@ impl S3Remote {
         let r = self
             .send(&|| self.client.post(url.clone()), false)?
             .context("S3")?;
-        let text = r.text().map_err(net_error)?;
+        let text = text_capped(r, ANSWER_MAX)?;
         // Letto a mano: alcuni servizi compatibili rispondono senza lo
         // spazio dei nomi XML che il parser di `rusty-s3` richiede.
         let id = xml_value(&text, "UploadId")
@@ -323,6 +359,7 @@ impl S3Remote {
                     &|| {
                         self.client
                             .put(url.clone())
+                            .timeout(PUT_TIMEOUT)
                             .header("content-md5", &md5)
                             .body(buf.clone())
                     },
@@ -364,7 +401,7 @@ impl S3Remote {
             .send(&|| self.client.post(url.clone()).body(body.clone()), false)?
             .context("S3")?;
         // Un errore può arrivare con stato 200 nel corpo della risposta.
-        let text = r.text().map_err(net_error)?;
+        let text = text_capped(r, ANSWER_MAX)?;
         if text.contains("<Error>") {
             bail!(S3Error {
                 status: Some(200),
@@ -419,7 +456,7 @@ impl S3Remote {
             let r = self
                 .send(&|| self.client.get(url.clone()), false)?
                 .context("S3")?;
-            let text = r.text().map_err(net_error)?;
+            let text = text_capped(r, ANSWER_MAX)?;
             let page = actions::ListObjectsV2::parse_response(&text)
                 .map_err(|_| anyhow::anyhow!("S3: elenco non valido"))?;
             for c in page.contents {
@@ -457,8 +494,9 @@ fn protected_from(versioning: Option<&str>, lock: Option<&str>) -> Option<bool> 
     if enabled(versioning, "Status") || enabled(lock, "ObjectLockEnabled") {
         return Some(true);
     }
-    // Versioning mai attivato o sospeso: la risposta c'è, senza "Enabled".
-    versioning.map(|_| false)
+    // Versioning mai attivato o sospeso, e Object Lock assente: entrambe le
+    // risposte ci sono, senza "Enabled". Se una manca non si sa.
+    versioning.and(lock).map(|_| false)
 }
 
 impl S3Remote {
@@ -471,7 +509,7 @@ impl S3Remote {
             let url = a.sign(SIGN_FOR);
             // Senza Object Lock configurato la risposta è 404.
             match self.send(&|| self.client.get(url.clone()), true) {
-                Ok(Some(r)) => r.text().ok(),
+                Ok(Some(r)) => text_capped(r, ERROR_MAX).ok(),
                 Ok(None) => Some(String::new()),
                 Err(e) => {
                     log::info!("S3: protezione del bucket non letta ({q}): {e}");
@@ -485,7 +523,15 @@ impl S3Remote {
 
 impl Remote for S3Remote {
     fn probe(&self) -> Result<()> {
-        match self.list_keys(&self.root, true, Some(1)) {
+        // Una sola richiesta, senza tentativi ripetuti: il controllo deve
+        // rispondere in pochi secondi (vedi il PROBE_TIMEOUT dell'app).
+        let mut a = actions::ListObjectsV2::new(&self.bucket, Some(&self.creds));
+        a.with_prefix(self.root.clone());
+        a.with_delimiter("/");
+        a.with_max_keys(1);
+        let url = a.sign(SIGN_FOR);
+        let res = self.send_tries(&|| self.client.get(url.clone()).timeout(PROBE_TIMEOUT), false, 1);
+        match res {
             Ok(_) => Ok(()),
             Err(e) if e.downcast_ref::<S3Error>().is_some_and(|s| s.status.is_none()) => {
                 log::info!("S3 non raggiungibile: {e}");
@@ -544,10 +590,11 @@ impl Remote for S3Remote {
     }
 
     fn is_empty(&self) -> Result<bool> {
-        Ok(self
-            .list_keys(&self.root, false, Some(1))?
-            .iter()
-            .all(|(n, _)| n.starts_with('.')))
+        // Una pagina intera: i nomi che cominciano con `.` vengono per primi
+        // nell'ordine di S3 e non devono nascondere il resto. Una pagina
+        // piena di soli nomi nascosti conta come non vuota.
+        let page = self.list_keys(&self.root, false, Some(LIST_PAGE))?;
+        Ok(page.len() < LIST_PAGE && page.iter().all(|(n, _)| n.starts_with('.')))
     }
 
     fn read_back(&self, path: &str) -> Result<(u64, String)> {
@@ -662,6 +709,17 @@ mod tests {
     }
 
     #[test]
+    fn s3_hidden_files_do_not_hide_other_objects() {
+        let Some(r) = test_remote("nascosti") else {
+            return;
+        };
+        r.put(".DS_Store", &mut &b"x"[..]).unwrap();
+        assert!(r.is_empty().unwrap());
+        r.put("foto.jpg", &mut &b"y"[..]).unwrap();
+        assert!(!r.is_empty().unwrap());
+    }
+
+    #[test]
     fn s3_bucket_protection_does_not_fail() {
         let Some(r) = test_remote("protezione") else {
             return;
@@ -722,7 +780,9 @@ mod tests {
         assert_eq!(protected_from(Some(off), Some(lock)), Some(true));
         assert_eq!(protected_from(Some(off), Some("")), Some(false));
         let suspended = "<VersioningConfiguration><Status>Suspended</Status></VersioningConfiguration>";
-        assert_eq!(protected_from(Some(suspended), None), Some(false));
+        assert_eq!(protected_from(Some(suspended), Some("")), Some(false));
+        // Object Lock non letto: non si sa.
+        assert_eq!(protected_from(Some(suspended), None), None);
         assert_eq!(protected_from(None, None), None);
     }
 

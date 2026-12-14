@@ -512,6 +512,7 @@ export const it: Dict = {
   "bk.errSecretMissing": "La password di questa destinazione non è nel portachiavi del sistema. Rimuovi la destinazione e aggiungila di nuovo.",
   "bk.errWrongPassword": "Password sbagliata",
   "bk.errNoSpace": "Spazio libero insufficiente nella cartella scelta",
+  "bk.errNotEncrypted": "Questa copia non è cifrata, ma ci si aspettava che lo fosse: qualcuno con accesso alla destinazione potrebbe averla sostituita. Non è stato usato niente.",
   "rs.button": "Ripristina da copia di sicurezza…",
   "rs.title": "Ripristino da copia di sicurezza",
   "rs.chooseSource": "Dove si trova la copia? Il ripristino crea una libreria nuova in una cartella a tua scelta e non tocca mai le librerie esistenti. Una cartella di copia non cifrata è già una libreria: basta aprirla.",
@@ -528,6 +529,8 @@ export const it: Dict = {
   "rs.summaryWhen": "Ultima copia: {when}",
   "rs.summarySize": "{count} file, {size} da scaricare",
   "rs.incomplete": "L’ultima copia non ha copiato tutto: alcune foto recenti potrebbero mancare.",
+  "rs.encrypted": "Copia cifrata: controllata con la tua chiave.",
+  "rs.notEncrypted": "Copia non cifrata: il contenuto non si può autenticare.",
   "rs.targetMsg": "Scegli una cartella vuota per la libreria ripristinata (su un disco con spazio sufficiente). Un ripristino interrotto riprende se scegli di nuovo la stessa cartella.",
   "rs.pickTarget": "Scegli la cartella…",
   "rs.phaseCatalog": "Ripristino del catalogo…",
@@ -542,5 +545,6 @@ export const it: Dict = {
   "rs.done": "Ripristino completato",
   "rs.doneCount": "{count} originali ripristinati e verificati.",
   "rs.doneMissing": {"one": "{count} originale non era nella copia.", "other": "{count} originali non erano nella copia."},
+  "rs.doneSkipped": {"one": "{count} copia di lavoro saltata (nome non valido su questo sistema).", "other": "{count} copie di lavoro saltate (nomi non validi su questo sistema)."},
   "rs.open": "Apri la libreria",
 };

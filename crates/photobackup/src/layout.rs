@@ -79,17 +79,44 @@ fn mac_input(m: &Marker) -> Result<Vec<u8>> {
 }
 
 /// Legge un file piccolo (descrizione, manifesto) con un tetto alla dimensione.
+/// Scrittore in memoria con un tetto: oltre, errore.
+struct Capped {
+    buf: Vec<u8>,
+    cap: u64,
+    over: bool,
+}
+
+impl std::io::Write for Capped {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        if (self.buf.len() + b.len()) as u64 > self.cap {
+            self.over = true;
+            return Err(std::io::Error::other("file troppo grande"));
+        }
+        self.buf.extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 fn get_small(remote: &dyn Remote, path: &str) -> Result<Option<Vec<u8>>> {
     match remote.stat(path)? {
         None => Ok(None),
         Some(n) if n > HEAD_MAX => Err(BackupError::BadMarker.into()),
         Some(_) => {
-            let mut buf = Vec::new();
-            remote.get(path, &mut buf)?;
-            if buf.len() as u64 > HEAD_MAX {
-                return Err(BackupError::BadMarker.into());
+            // Il tetto vale anche durante la lettura: la dimensione dichiarata
+            // può non essere quella che arriva.
+            let mut w = Capped {
+                buf: Vec::new(),
+                cap: HEAD_MAX,
+                over: false,
+            };
+            match remote.get(path, &mut w) {
+                Ok(_) => Ok(Some(w.buf)),
+                Err(_) if w.over => Err(BackupError::BadMarker.into()),
+                Err(e) => Err(e),
             }
-            Ok(Some(buf))
         }
     }
 }
@@ -250,7 +277,13 @@ impl Layout {
             }));
         };
         let raw = get_small(remote, &manifest_name(seq))?.ok_or(BackupError::BadMarker)?;
-        let m: Marker = serde_json::from_slice(&raw).map_err(|_| BackupError::BadMarker)?;
+        // Versione prima del MAC: un manifesto di un'app più recente (campi
+        // nuovi) è "troppo nuovo", non "alterato".
+        let v: serde_json::Value = serde_json::from_slice(&raw).map_err(|_| BackupError::BadMarker)?;
+        if v.get("format").and_then(|f| f.as_u64()).unwrap_or(0) > FORMAT as u64 {
+            return Err(BackupError::TooNew.into());
+        }
+        let m: Marker = serde_json::from_value(v).map_err(|_| BackupError::BadMarker)?;
         if let Some(k) = self.keys() {
             let ok = m
                 .mac
@@ -359,6 +392,16 @@ pub fn init_repository(
     if let Some((_, protected)) = keys {
         put_small(remote, IDENTITY, protected)?;
     }
+    // Senza la descrizione la chiave da sola renderebbe la destinazione "non
+    // vuota" per sempre: se la descrizione non arriva si toglie.
+    let undo = |e: anyhow::Error| {
+        if keys.is_some() {
+            if let Err(e2) = remote.delete(IDENTITY) {
+                log::warn!("chiave della copia non tolta dopo un errore: {e2:#}");
+            }
+        }
+        e
+    };
     let d = Descriptor {
         format: FORMAT,
         kind: "repository".into(),
@@ -369,7 +412,7 @@ pub fn init_repository(
         created_at: crate::state::now(),
         app_version: env!("CARGO_PKG_VERSION").into(),
     };
-    put_small(remote, REPOSITORY, &serde_json::to_vec_pretty(&d)?)
+    put_small(remote, REPOSITORY, &serde_json::to_vec_pretty(&d)?).map_err(undo)
 }
 
 /// Identità protetta dalla password, letta da un repository esistente.
@@ -432,5 +475,37 @@ mod tests {
         assert!(e.starts_with("edits/") && !e.contains("foto"));
         assert_eq!(parse_manifest_name("00000000000000000042.json"), Some(42));
         assert_eq!(parse_manifest_name("42.json"), None);
+    }
+
+    #[test]
+    fn a_failed_setup_leaves_the_destination_empty() {
+        use crate::remote::fake::FakeRemote;
+        use std::sync::atomic::Ordering;
+        let r = FakeRemote::default();
+        let (k, id) = Keys::generate();
+        let pw = age::secrecy::SecretString::from("una password lunga".to_string());
+        let protected = crate::crypto::protect_identity(&id, &pw).unwrap();
+        // La chiave arriva, la descrizione no.
+        r.fail_after_puts.store(1, Ordering::SeqCst);
+        assert!(init_repository(&r, "lib", "d", "w", Some((&k, &protected[..]))).is_err());
+        assert!(r.is_empty().unwrap());
+        // Si può riprovare.
+        r.fail_after_puts.store(0, Ordering::SeqCst);
+        init_repository(&r, "lib", "d", "w", Some((&k, &protected[..]))).unwrap();
+        assert!(describe(&r).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_manifest_from_a_newer_app_is_too_new_not_tampered() {
+        let r = crate::remote::fake::FakeRemote::default();
+        let (k, id) = Keys::generate();
+        let pw = age::secrecy::SecretString::from("una password lunga".to_string());
+        let protected = crate::crypto::protect_identity(&id, &pw).unwrap();
+        init_repository(&r, "lib", "d", "w", Some((&k, &protected[..]))).unwrap();
+        let l = Layout::Repository(Some(k));
+        let raw = br#"{"format": 999, "campo_nuovo": 1}"#;
+        r.put(&manifest_name(1), &mut &raw[..]).unwrap();
+        let e = l.read_head(&r).unwrap_err();
+        assert_eq!(crate::engine::error_code(&e), "too_new");
     }
 }

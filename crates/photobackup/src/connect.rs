@@ -58,7 +58,8 @@ fn path_of(d: &Destination) -> Result<PathBuf> {
     d.folder().context("destinazione senza cartella")
 }
 
-fn recipient_of(d: &Destination) -> Option<String> {
+/// Chiave pubblica fissata in locale per una destinazione cifrata.
+pub fn recipient_of(d: &Destination) -> Option<String> {
     d.config.get("recipient")?.as_str().map(str::to_string)
 }
 
@@ -94,6 +95,9 @@ pub fn open(d: &Destination, secrets: &dyn Secrets) -> Result<(Arc<dyn Remote>, 
 pub fn remote(d: &Destination, secrets: &dyn Secrets) -> Result<Arc<dyn Remote>> {
     match d.kind.as_str() {
         FOLDER | FOLDER_ENCRYPTED => Ok(Arc::new(FsRemote::new(path_of(d)?))),
+        // Solo il segreto S3: il ripristino non ha bisogno della chiave
+        // locale (che può mancare), sblocca con la password.
+        S3 => Ok(Arc::new(S3Remote::new(&s3_config(d)?, &secret(secrets, &d.id, SecretKind::S3)?)?)),
         _ => Ok(open(d, secrets)?.0),
     }
 }
@@ -126,15 +130,18 @@ pub fn prepare(
             if !encrypt {
                 return Ok(Setup::New(None));
             }
-            let pw = password.context("password mancante")?;
+            let pw = password.ok_or(BackupError::WrongPassword)?;
             let (keys, id) = Keys::generate();
             let protected = crypto::protect_identity(&id, pw)?;
             Ok(Setup::New(Some((keys, id, protected))))
         }
         Some((lib, _)) if lib != library_id => Err(BackupError::OtherLibrary.into()),
+        // Copia esistente non cifrata: mai al posto di una cifrata richiesta
+        // (la descrizione non è autenticata, chiunque può togliere la chiave).
+        Some((_, None)) if encrypt => Err(BackupError::NotEncrypted.into()),
         Some((_, None)) => Ok(Setup::Existing(None)),
         Some((_, Some(recipient))) => {
-            let pw = password.context("password mancante")?;
+            let pw = password.ok_or(BackupError::WrongPassword)?;
             let id = crypto::unlock_identity(&layout::read_identity(remote)?, pw)
                 .map_err(|_| BackupError::WrongPassword)?;
             if !crypto::identity_matches(&id, &recipient) {
@@ -196,6 +203,11 @@ mod tests {
         let r2 = FakeRemote::default();
         r2.files.lock().unwrap().insert("x".into(), vec![1]);
         assert_eq!(crate::engine::error_code(&prepare(&r2, "lib", true, None).err().unwrap()), "not_empty");
+        // Copia non cifrata: mai al posto di una cifrata richiesta.
+        let plain = FakeRemote::default();
+        crate::layout::init_repository(&plain, "lib", "d", "w", None).unwrap();
+        assert_eq!(crate::engine::error_code(&prepare(&plain, "lib", true, Some(&pw("una password lunga"))).err().unwrap()), "not_encrypted");
+        assert!(matches!(prepare(&plain, "lib", false, None).unwrap(), Setup::Existing(None)));
         // Ricollegata con la password: stesse chiavi.
         assert_eq!(
             crate::engine::error_code(&prepare(&r, "lib", true, Some(&pw("password sbagliata"))).err().unwrap()),
