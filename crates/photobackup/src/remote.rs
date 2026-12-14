@@ -377,6 +377,8 @@ pub mod fake {
         pub fail_after_puts: AtomicUsize,
         /// Le eliminazioni falliscono (file bloccato o in sola lettura).
         pub fail_deletes: AtomicBool,
+        /// `list` fallisce con la destinazione raggiungibile.
+        pub fail_list: AtomicBool,
         /// Dopo quante scritture la copia viene aperta come libreria
         /// (compare il marcatore "staccata"); 0 = mai.
         pub detach_after_puts: AtomicUsize,
@@ -464,6 +466,9 @@ pub mod fake {
         }
         fn list(&self, dir: &str) -> Result<Vec<(String, u64)>> {
             self.up()?;
+            if self.fail_list.load(Ordering::SeqCst) {
+                anyhow::bail!("elenco non riuscito");
+            }
             let prefix = if dir.is_empty() {
                 String::new()
             } else {

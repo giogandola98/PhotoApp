@@ -453,7 +453,7 @@ export const pt: Dict = {
   "bk.takeOverMsg": "A cópia em “{name}” foi atualizada por último por outro computador ou outra cópia desta fototeca. Assumir? O PhotoApp verificará o que já existe e continuará a partir daí.",
   "bk.takeOver": "Assumir",
   "bk.deletesQ": { one: "{count} original não está mais na fototeca", many: "{count} originais não estão mais na fototeca", other: "{count} originais não estão mais na fototeca" },
-  "bk.deletesMsg": "São muitos de uma vez, então o PhotoApp não os programou para sair da cópia. Se você os apagou de propósito, confirme: eles sairão da cópia daqui a 30 dias.",
+  "bk.deletesMsg": "São muitos de uma vez, então o PhotoApp não os programou para sair da cópia. Se você os apagou de propósito, confirme: eles sairão da cópia em no mínimo 30 dias, quando nenhuma cópia guardada do catálogo os incluir.",
   "bk.deletesOk": "Confirmar Exclusões",
   "bk.errNotEmpty": "A pasta já contém outros arquivos. Escolha uma pasta vazia ou o próprio disco.",
   "bk.errOtherLibrary": "Esta pasta contém a cópia de outra fototeca.",

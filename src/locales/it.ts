@@ -452,7 +452,7 @@ export const it: Dict = {
   "bk.takeOverMsg": "La copia in “{name}” è stata aggiornata l’ultima volta da un altro computer o da un’altra copia di questa libreria. Vuoi subentrare? PhotoApp controlla ciò che c’è già e continua da lì.",
   "bk.takeOver": "Subentra",
   "bk.deletesQ": { one: "{count} originale non è più nella libreria", other: "{count} originali non sono più nella libreria" },
-  "bk.deletesMsg": "Sono tanti in una volta, quindi PhotoApp non li ha messi in coda per l’eliminazione dalla copia. Se li hai eliminati di proposito, conferma: usciranno dalla copia fra 30 giorni.",
+  "bk.deletesMsg": "Sono tanti in una volta, quindi PhotoApp non li ha messi in coda per l’eliminazione dalla copia. Se li hai eliminati di proposito, conferma: usciranno dalla copia non prima di 30 giorni, quando nessuna copia conservata del catalogo li conterrà più.",
   "bk.deletesOk": "Conferma eliminazioni",
   "bk.errNotEmpty": "La cartella contiene già altri file. Scegli una cartella vuota o il disco stesso.",
   "bk.errOtherLibrary": "Questa cartella contiene la copia di un’altra libreria.",

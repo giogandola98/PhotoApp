@@ -452,7 +452,7 @@ export const es: Dict = {
   "bk.takeOverMsg": "La copia en «{name}» la actualizó por última vez otro ordenador u otra copia de esta fototeca. ¿Tomar el control? PhotoApp comprobará lo que ya hay y continuará desde ahí.",
   "bk.takeOver": "Tomar el control",
   "bk.deletesQ": { one: "{count} original ya no está en la fototeca", many: "{count} originales ya no están en la fototeca", other: "{count} originales ya no están en la fototeca" },
-  "bk.deletesMsg": "Son muchos de golpe, así que PhotoApp no los ha programado para quitarlos de la copia. Si los eliminaste a propósito, confírmalo: saldrán de la copia dentro de 30 días.",
+  "bk.deletesMsg": "Son muchos de golpe, así que PhotoApp no los ha programado para quitarlos de la copia. Si los eliminaste a propósito, confírmalo: saldrán de la copia dentro de 30 días como mínimo, cuando ninguna copia guardada del catálogo los contenga.",
   "bk.deletesOk": "Confirmar eliminaciones",
   "bk.errNotEmpty": "La carpeta ya contiene otros archivos. Elige una carpeta vacía o el propio disco.",
   "bk.errOtherLibrary": "Esta carpeta contiene la copia de otra fototeca.",

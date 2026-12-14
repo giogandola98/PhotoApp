@@ -381,7 +381,13 @@ fn snapshot_name(t: chrono::DateTime<chrono::Utc>) -> String {
     format!("library-{}.db", t.format("%Y%m%dT%H%M%SZ"))
 }
 
+/// Data di un catalogo conservato dal suo nome, anche quando iCloud Drive lo
+/// ha tolto dal disco e resta solo il segnaposto `.library-….db.icloud`.
 fn parse_snapshot_name(n: &str) -> Option<i64> {
+    let n = n
+        .strip_prefix('.')
+        .and_then(|p| p.strip_suffix(".icloud"))
+        .unwrap_or(n);
     let s = n.strip_prefix("library-")?.strip_suffix(".db")?;
     chrono::NaiveDateTime::parse_from_str(s, "%Y%m%dT%H%M%SZ")
         .ok()
@@ -900,11 +906,27 @@ fn run_inner(
             return Err(BackupError::LibraryChanged.into());
         }
 
+        // Gli originali citati da questo catalogo non sono spariti: il segno
+        // si toglie prima che il catalogo arrivi in `backups/`, così nessun
+        // catalogo conservato cita un originale ancora segnato da prima
+        // (anche se il giro poi si interrompe).
+        blobs = snapshot_blobs(&s.0)?;
+        done = state.objects(&dest.id)?;
+        let back: Vec<String> = blobs
+            .iter()
+            .map(|b| original_name(&b.hash))
+            .filter(|n| done.get(n).is_some_and(|o| o.missing_since.is_some()))
+            .collect();
+        state.set_missing(&dest.id, &back, None)?;
+
         // 5. Un catalogo al giorno in `backups/`, subito sulla destinazione.
         let newest = remote
             .list("backups")?
             .iter()
             .filter_map(|(n, _)| parse_snapshot_name(n))
+            // Un nome con una data futura (orologio sbagliato, file messo a
+            // mano) non deve fermare per sempre i cataloghi giornalieri.
+            .filter(|&t| t <= started.timestamp())
             .max();
         if newest.is_none_or(|t| started.timestamp() - t >= SNAPSHOT_EVERY_SECS) {
             let name = format!("backups/{}", snapshot_name(started));
@@ -913,9 +935,7 @@ fn run_inner(
         }
 
         // 6. Originali da copiare.
-        blobs = snapshot_blobs(&s.0)?;
         snap = Some(s);
-        done = state.objects(&dest.id)?;
         let todo: Vec<&Blob> = blobs
             .iter()
             .filter(|b| {
@@ -1283,37 +1303,57 @@ fn apply_deletes(
         .filter(|(n, _)| !is_live(n))
         .map(|(n, _)| n.clone())
         .collect();
+    let expired = |s: i64| t - s >= DELETE_AFTER_SECS;
+    let has_expired = done
+        .iter()
+        .any(|(n, o)| o.missing_since.is_some_and(expired) && !is_live(n));
+    // I cataloghi conservati in `backups/` possono citare file spariti dopo
+    // di loro: un ripristino di quel catalogo li cercherebbe. Si elencano
+    // solo quando servono (file da segnare o da eliminare); un elenco che non
+    // si legge ferma il giro, come al passo 5.
+    let snapshots: Vec<i64> = if newly.is_empty() && !has_expired {
+        Vec::new()
+    } else {
+        remote
+            .list("backups")?
+            .iter()
+            .filter_map(|(n, _)| parse_snapshot_name(n))
+            .collect()
+    };
     let limit = ((known as f64 * MASS_DELETE_FRACTION) as usize)
         .clamp(MASS_DELETE_MIN, MASS_DELETE_MAX);
     if newly.len() > limit && !opts.confirm_deletes {
         rep.held_deletes = newly.len() as u64;
         state.set_pending_deletes(&dest.id, newly.len() as u64)?;
     } else {
-        state.set_missing(&dest.id, &newly, Some(t))?;
+        // Il segno non è mai prima di un catalogo già presente, anche con
+        // l'orologio spostato o cataloghi scritti da un altro computer: ogni
+        // catalogo che può citare il file ha una data non successiva al segno.
+        let mark = snapshots.iter().copied().fold(t, i64::max);
+        state.set_missing(&dest.id, &newly, Some(mark))?;
         state.set_pending_deletes(&dest.id, 0)?;
     }
-    // I cataloghi conservati in `backups/` possono citare file spariti dopo
-    // di loro: un ripristino di quel catalogo li cercherebbe. Si elimina solo
-    // ciò che è sparito prima del catalogo conservato più vecchio, che quindi
-    // non lo cita (il catalogo si copia prima che il giro segni le assenze).
-    let oldest_snapshot = match remote.list("backups") {
-        Ok(names) => names
-            .iter()
-            .filter_map(|(n, _)| parse_snapshot_name(n))
-            .min(),
-        Err(e) if remote.probe().is_err() => return Err(e),
-        Err(e) => {
-            log::warn!("cataloghi della copia non elencati, eliminazioni rimandate: {e:#}");
-            return Ok(());
-        }
+    if !has_expired {
+        return Ok(());
+    }
+    // Si elimina solo ciò che è sparito prima del catalogo conservato più
+    // vecchio, che quindi non lo cita. Prudente anche sul catalogo di questo
+    // stesso giro, che ha la data d'inizio del giro: l'attesa reale va da 30
+    // giorni a circa 7 settimane (conservazione dei cataloghi). Il passo 5
+    // lascia sempre almeno un catalogo: se non ce n'è nessuno valido la
+    // destinazione è stata toccata da fuori, e non si elimina nulla.
+    let Some(oldest_snapshot) = snapshots.iter().copied().min() else {
+        log::warn!("nessun catalogo valido in backups/: eliminazioni rimandate");
+        return Ok(());
     };
     for (n, o) in done {
         if is_live(n) {
             continue;
         }
-        if o.missing_since.is_some_and(|s| {
-            t - s >= DELETE_AFTER_SECS && oldest_snapshot.is_none_or(|c| c > s)
-        }) {
+        if o
+            .missing_since
+            .is_some_and(|s| expired(s) && oldest_snapshot > s)
+        {
             // Un file che non si toglie (sola lettura, tenuto aperto da un
             // antivirus) non ferma il giro né lo rende fallito: le copie ci
             // sono tutte. Resta registrato e si riprova al prossimo giro.
@@ -1628,6 +1668,44 @@ mod tests {
         assert_eq!(rep.uploaded, 1);
     }
 
+    #[test]
+    fn snapshot_names_include_icloud_placeholders() {
+        let t = parse_snapshot_name("library-20261214T101500Z.db").unwrap();
+        assert_eq!(
+            parse_snapshot_name(".library-20261214T101500Z.db.icloud"),
+            Some(t)
+        );
+        assert_eq!(parse_snapshot_name(".library-20261214T101500Z.db"), None);
+        assert_eq!(parse_snapshot_name("library-rotto.db"), None);
+    }
+
+    /// Un catalogo con una data successiva all'orologio (orologio spostato,
+    /// catalogo di un altro computer) può citare il file: il segno di
+    /// sparizione non è mai prima di lui.
+    #[test]
+    fn missing_mark_is_never_before_an_existing_catalog() {
+        let f = fixture(3);
+        let r = FakeRemote::default();
+        complete(go(&f, &r, Options::default()).unwrap());
+        let ahead = now() + 90 * 86_400;
+        let name = format!(
+            "backups/{}",
+            snapshot_name(chrono::DateTime::from_timestamp(ahead, 0).unwrap())
+        );
+        r.put(&name, &mut &b"catalogo"[..]).unwrap();
+        let ids = f.lib.reader().library_ids().unwrap();
+        purge(&f, &ids[..1]);
+        complete(go(&f, &r, Options::default()).unwrap());
+        let marks: Vec<i64> = f
+            .state
+            .objects(&f.dest.id)
+            .unwrap()
+            .values()
+            .filter_map(|o| o.missing_since)
+            .collect();
+        assert_eq!(marks, vec![ahead]);
+    }
+
     /// Elimina definitivamente (passando dal cestino, come nell'app).
     fn purge(f: &Fixture, ids: &[i64]) {
         f.lib.db().trash(ids, Some(now())).unwrap();
@@ -1654,8 +1732,9 @@ mod tests {
             .map(|(n, _)| n.clone())
             .collect();
         assert_eq!(gone.len(), 1);
+        let missing = now() - DELETE_AFTER_SECS - 1;
         f.state
-            .set_missing(&f.dest.id, &gone, Some(now() - DELETE_AFTER_SECS - 1))
+            .set_missing(&f.dest.id, &gone, Some(missing))
             .unwrap();
         // Una copia scaduta che non si toglie non fa fallire il giro: resta
         // registrata e si riprova.
@@ -1673,7 +1752,6 @@ mod tests {
         r.fail_deletes.store(false, std::sync::atomic::Ordering::SeqCst);
         // Un catalogo conservato di prima della sparizione la cita ancora:
         // finché resta, la copia non si elimina.
-        let missing = now() - DELETE_AFTER_SECS - 1;
         let old = format!(
             "backups/{}",
             snapshot_name(chrono::DateTime::from_timestamp(missing - 86_400, 0).unwrap())
@@ -1683,6 +1761,25 @@ mod tests {
         assert_eq!(rep.deleted, 0);
         assert_eq!(r.names("originals/").len(), 30);
         r.delete(&old).unwrap();
+        // Elenco dei cataloghi illeggibile: il giro si ferma, niente si
+        // elimina; senza cataloghi validi si rimanda.
+        r.fail_list.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(go(&f, &r, Options::default()).is_err());
+        r.fail_list.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(r.names("originals/").len(), 30);
+        let kept = r.names("backups/");
+        for n in &kept {
+            r.delete(n).unwrap();
+        }
+        r.put("backups/library-rotto.db", &mut &b"x"[..]).unwrap();
+        let rep = complete(go(&f, &r, Options::default()).unwrap());
+        assert!(rep.quick, "catalogo invariato: giro breve, senza passo 5");
+        assert_eq!(rep.deleted, 0);
+        assert_eq!(r.names("originals/").len(), 30);
+        // Con un catalogo conservato più recente della sparizione si elimina.
+        r.delete("backups/library-rotto.db").unwrap();
+        let fresh = format!("backups/{}", snapshot_name(chrono::Utc::now()));
+        r.put(&fresh, &mut &b"catalogo"[..]).unwrap();
         let rep = complete(go(&f, &r, Options::default()).unwrap());
         assert_eq!(rep.deleted, 1);
         assert_eq!(r.names("originals/").len(), 29);

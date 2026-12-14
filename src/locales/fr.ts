@@ -452,7 +452,7 @@ export const fr: Dict = {
   "bk.takeOverMsg": "La sauvegarde dans « {name} » a été mise à jour en dernier par un autre ordinateur ou une autre copie de cette photothèque. La reprendre ? PhotoApp vérifiera ce qui s’y trouve et continuera à partir de là.",
   "bk.takeOver": "Reprendre",
   "bk.deletesQ": { one: "{count} original n’est plus dans la photothèque", many: "{count} originaux ne sont plus dans la photothèque", other: "{count} originaux ne sont plus dans la photothèque" },
-  "bk.deletesMsg": "C’est beaucoup d’un coup, donc PhotoApp ne les a pas programmés pour suppression de la sauvegarde. Si vous les avez supprimés volontairement, confirmez : ils quitteront la sauvegarde dans 30 jours.",
+  "bk.deletesMsg": "C’est beaucoup d’un coup, donc PhotoApp ne les a pas programmés pour suppression de la sauvegarde. Si vous les avez supprimés volontairement, confirmez : ils quitteront la sauvegarde au plus tôt dans 30 jours, quand aucune copie conservée du catalogue ne les contiendra plus.",
   "bk.deletesOk": "Confirmer les suppressions",
   "bk.errNotEmpty": "Le dossier contient déjà d’autres fichiers. Choisissez un dossier vide ou le disque lui-même.",
   "bk.errOtherLibrary": "Ce dossier contient la sauvegarde d’une autre photothèque.",
