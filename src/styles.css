@@ -183,6 +183,7 @@ input { font: inherit; }
 .side-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; }
 /* Bacchetta magica in cima ai cursori dell'editor. */
 .auto-btn { display: flex; align-items: center; justify-content: center; gap: 6px; width: 100%; margin: 4px 0 10px; }
+.auto-btn[aria-busy=true] { opacity: 0.6; cursor: progress; }
 .slider { display: grid; grid-template-columns: 1fr auto; gap: 2px 8px; margin-bottom: 8px; font-size: 12px; }
 .slider input { grid-column: 1 / -1; width: 100%; accent-color: var(--accent); }
 .slider .val { color: #98989d; font-variant-numeric: tabular-nums; }

@@ -970,9 +970,16 @@ async fn set_adjustments(state: State<'_, AppState>, id: i64, json: Option<Strin
 /// Regolazioni automatiche ("bacchetta magica") per l'editor: non salva,
 /// i valori vanno nei cursori.
 #[tauri::command]
-async fn auto_adjust(state: State<'_, AppState>, id: i64) -> R<photocore::auto::Auto> {
+async fn auto_adjust(
+    state: State<'_, AppState>,
+    id: i64,
+    geometry: Option<String>,
+) -> R<photocore::auto::Auto> {
     let lib = state.lib()?;
-    blocking(move || lib.auto_adjust(id)).await
+    // La geometria attuale dell'editor (anche non ancora salvata): si misura
+    // solo la parte della foto che resta visibile.
+    let geometry = geometry.as_deref().and_then(photocore::edits::Adjustments::parse);
+    blocking(move || lib.auto_adjust(id, geometry.as_ref())).await
 }
 
 /// Miglioramento automatico di più elementi, salvato per ognuno; avanzamento

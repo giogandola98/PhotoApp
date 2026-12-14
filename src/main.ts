@@ -960,7 +960,9 @@ class App {
    */
   private async enhanceSel(ids: number[]) {
     if (!ids.length) return;
-    const ok = await dialog.confirm(t("auto.q", { count: ids.length }), t("auto.msg"), t("auto.ok"));
+    // Le regolazioni di luce e colore fatte a mano si sostituiscono e non si
+    // recuperano: conferma come per un'azione che toglie qualcosa.
+    const ok = await dialog.confirm(t("auto.q", { count: ids.length }), t("auto.msg"), t("auto.ok"), true);
     if (!ok) return;
     const res = await this.jobs.run("enhance", {
       label: t("auto.running"),
@@ -973,10 +975,12 @@ class App {
     try { this.grid.update(await api.gridIds(ids)); } catch { await this.refresh(true); }
     if (!res) return;
     const r = res.value;
+    const head = r.cancelled ? t("auto.stopped", { count: r.done }) : t("auto.done", { count: r.done });
+    const skipped = r.skipped ? ` ${t("auto.skipped", { count: r.skipped })}` : "";
     if (r.failed) {
-      void dialog.alert(t("auto.withErrors"), t("auto.errorsMsg", { done: r.done, count: r.failed, ...fmtList(r.errors, 10, r.failed) }));
+      void dialog.alert(t("auto.withErrors"), `${head}.${skipped}\n\n${t("auto.errorsMsg", { count: r.failed, ...fmtList(r.errors, 10, r.failed) })}`);
     } else {
-      notice(r.cancelled ? t("auto.stopped", { count: r.done }) : t("auto.done", { count: r.done }));
+      notice(`${head}.${skipped}`);
     }
   }
 

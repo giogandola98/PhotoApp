@@ -48,8 +48,8 @@ export class Viewer {
   private adj: Adjustments = cloneAdj(DEFAULT_ADJ);
   /** Luce e colore di prima del miglioramento automatico: se c'è, è attivo e un clic lo toglie. */
   private autoPrev: Pick<Adjustments, (typeof AUTO_KEYS)[number]> | null = null;
-  /** Miglioramento automatico in calcolo. */
-  private autoBusy = false;
+  /** Elemento per cui il miglioramento automatico è in calcolo. */
+  private autoBusyId: number | null = null;
   /** Sotto-modalità ritaglio: si vede tutta la foto con il riquadro sopra. */
   private cropping = false;
   private cropRatio: number | "orig" = 0;
@@ -498,13 +498,17 @@ export class Viewer {
     // Modalità modifica.
     const panel = h("div", { class: "edit" });
     // Miglioramento automatico: valori nei cursori, da cambiare a piacere.
+    // Durante il calcolo resta raggiungibile (aria-disabled, non disabled),
+    // così il fuoco non si perde.
+    const busy = this.autoBusyId === a.id;
     panel.append(h("button", {
       class: `btn auto-btn${this.autoPrev ? " primary" : ""}`,
       "aria-pressed": String(!!this.autoPrev),
-      disabled: this.autoBusy,
+      "aria-disabled": busy ? "true" : null,
+      "aria-busy": busy ? "true" : null,
       title: t("edit.autoHint"),
       onclick: () => void this.toggleAuto(),
-    }, icon("wand", 15), t(this.autoBusy ? "edit.autoWorking" : "edit.auto")));
+    }, icon("wand", 15), t("edit.auto")));
     let group = "";
     for (const s of SLIDERS) {
       if (s.group !== group) { group = s.group; panel.append(h("h4", {}, t(s.group))); }
@@ -780,28 +784,40 @@ export class Viewer {
    */
   private async toggleAuto() {
     const a = this.cur;
-    if (!a || a.kind === "video" || this.autoBusy) return;
+    if (!a || a.kind === "video" || this.autoBusyId === a.id) return;
     if (this.autoPrev) {
       Object.assign(this.adj, this.autoPrev);
       this.autoPrev = null;
-    } else {
-      this.autoBusy = true;
-      this.renderSide();
-      let v: Awaited<ReturnType<typeof api.autoAdjust>>;
-      try {
-        v = await api.autoAdjust(a.id);
-      } catch (e) {
-        this.autoBusy = false;
-        this.renderSide();
-        return dialog.alert(t("edit.autoFailed"), errorText(e));
-      }
-      this.autoBusy = false;
-      // Nel frattempo si è passati a un'altra foto o si è usciti dall'editor.
-      if (this.cur !== a || this.mode !== "edit") { this.renderSide(); return; }
-      const prev: Record<string, number> = {};
-      for (const k of AUTO_KEYS) { prev[k] = this.adj[k]; this.adj[k] = v[k]; }
-      this.autoPrev = prev as NonNullable<typeof this.autoPrev>;
+      this.renderAutoSide();
+      return;
     }
+    this.autoBusyId = a.id;
+    this.renderAutoSide();
+    // Si misura solo la parte che resta con la geometria attuale (anche se
+    // non ancora salvata).
+    const { rot, flip, angle, crop } = this.adj;
+    let v: Awaited<ReturnType<typeof api.autoAdjust>>;
+    try {
+      v = await api.autoAdjust(a.id, JSON.stringify({ rot, flip, angle, crop }));
+    } catch (e) {
+      if (this.autoBusyId === a.id) this.autoBusyId = null;
+      if (this.cur !== a) return;
+      this.renderAutoSide();
+      await dialog.alert(t("edit.autoFailed"), errorText(e));
+      this.side.querySelector<HTMLElement>(".auto-btn")?.focus();
+      return;
+    }
+    if (this.autoBusyId === a.id) this.autoBusyId = null;
+    // Nel frattempo si è passati a un'altra foto o si è usciti dall'editor.
+    if (this.cur !== a || this.mode !== "edit") return;
+    const prev = {} as Record<(typeof AUTO_KEYS)[number], number>;
+    for (const k of AUTO_KEYS) { prev[k] = this.adj[k]; this.adj[k] = v[k]; }
+    this.autoPrev = prev;
+    this.renderAutoSide();
+  }
+
+  /** Ridisegna pannello e foto dopo la bacchetta, con il fuoco sul suo pulsante. */
+  private renderAutoSide() {
     this.renderSide();
     this.side.querySelector<HTMLElement>(".auto-btn")?.focus();
     this.drawGl();

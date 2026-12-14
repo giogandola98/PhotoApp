@@ -1953,6 +1953,29 @@ impl Db {
         Ok(())
     }
 
+    /// Regolazioni salvate, la loro versione e se l'elemento è nel cestino;
+    /// `None` se l'elemento non c'è.
+    pub fn adjustments_state(&self, id: i64) -> Result<Option<(Option<String>, i64, bool)>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT adjustments, adj_ver, trashed_at IS NOT NULL FROM assets WHERE id=?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?)
+    }
+
+    /// Salva le regolazioni solo se nel frattempo nessuno le ha cambiate
+    /// (stessa versione `ver`); falso se sono cambiate.
+    pub fn set_adjustments_if(&self, id: i64, json: &str, ver: i64) -> Result<bool> {
+        let n = self.conn.execute(
+            "UPDATE assets SET adjustments=?2, adj_ver=adj_ver+1 WHERE id=?1 AND adj_ver=?3",
+            params![id, json, ver],
+        )?;
+        Ok(n == 1)
+    }
+
     pub fn set_location(&self, ids: &[i64], lat: Option<f64>, lon: Option<f64>) -> Result<()> {
         // Entrambe le coordinate o nessuna, e solo valori veri sulla Terra:
         // una mezza posizione o un NaN non devono finire nel catalogo.

@@ -106,8 +106,8 @@ const EMPTY_TRASH_BATCH: usize = 500;
 /// Ogni quante anteprime nuove si controlla lo spazio della loro cache.
 const PREVIEW_TRIM_EVERY: usize = 200;
 
-/// Lato lungo dell'immagine su cui si calcola il miglioramento automatico:
-/// basta per le statistiche e tiene veloce anche una selezione grande.
+/// Lato lungo dell'immagine su cui si calcola il miglioramento automatico
+/// quando manca la miniatura di base: basta per le statistiche.
 const AUTO_SIZE: u32 = 768;
 
 /// Resoconto del miglioramento automatico di più elementi.
@@ -1145,63 +1145,105 @@ impl Library {
         }
     }
 
-    /// Salva (o toglie, con `None`) le regolazioni di un elemento. Togliendole
-    /// si eliminano anche le miniature che le riflettevano.
     /// Regolazioni automatiche ("bacchetta magica") per un elemento,
-    /// calcolate sulla stessa immagine da cui parte l'editor, senza le
-    /// regolazioni salvate. Non salva niente.
-    pub fn auto_adjust(&self, id: i64) -> Result<auto::Auto> {
+    /// calcolate sulla stessa immagine da cui parte l'editor, nella parte che
+    /// resta con la geometria `geometry` (rotazione, raddrizzamento,
+    /// ritaglio; luce e colore lì dentro non contano). Non salva niente.
+    pub fn auto_adjust(&self, id: i64, geometry: Option<&Adjustments>) -> Result<auto::Auto> {
         let a = self.asset(id)?;
         if Self::display(&a).2 == Kind::Video {
             anyhow::bail!(tr!(AutoNotForVideo));
         }
-        let img = self.render_display(&a, AUTO_SIZE)?;
-        Ok(auto::auto(&img.to_rgb8()))
+        self.auto_for(&a, geometry)
+    }
+
+    fn auto_for(&self, a: &AssetDetail, geometry: Option<&Adjustments>) -> Result<auto::Auto> {
+        // La miniatura di base (senza regolazioni) basta per le statistiche ed
+        // evita di decodificare di nuovo HEIC e RAW; se manca, l'immagine
+        // dell'editor ridotta.
+        let img = match open_cached_or_drop(&self.thumb_set(a).base_big) {
+            Some(img) => img,
+            None => self.render_display(a, AUTO_SIZE)?,
+        };
+        let visible = match geometry {
+            Some(g) => edits::apply(&img, &auto::geometry_only(g)),
+            None => img.to_rgb8(),
+        };
+        Ok(auto::auto(&visible))
     }
 
     /// Miglioramento automatico di più elementi: per ognuno luce e colore si
-    /// calcolano dalla sua foto e sostituiscono quelli salvati; ritaglio,
-    /// rotazione e il resto restano. I video si saltano. Ogni elemento si
-    /// salva da sé: un'interruzione lascia fatti quelli già fatti.
+    /// calcolano dalla parte visibile della sua foto e sostituiscono quelli
+    /// salvati; ritaglio, rotazione e il resto restano. Si saltano video ed
+    /// elementi nel cestino; regolazioni salvate illeggibili non si
+    /// sovrascrivono. Ogni elemento si salva da sé, e solo se nel frattempo
+    /// nessuno ha cambiato le sue regolazioni (es. un ritaglio salvato
+    /// dall'editor): in quel caso si rifà con quelle nuove.
     pub fn auto_adjust_many(
         &self,
         ids: &[i64],
         cancel: &AtomicBool,
         on_progress: &mut dyn FnMut(usize, usize),
     ) -> Result<AutoReport> {
-        let mut rep = AutoReport { total: ids.len(), ..Default::default() };
+        let mut seen = std::collections::HashSet::new();
+        let ids: Vec<i64> = ids.iter().copied().filter(|id| seen.insert(*id)).collect();
+        let total = ids.len();
+        let mut rep = AutoReport { total, ..Default::default() };
         for (i, &id) in ids.iter().enumerate() {
-            if cancel.load(Ordering::SeqCst) {
+            // Anche a libreria chiusa (uscita): niente scritture dopo.
+            if cancel.load(Ordering::SeqCst) || self.is_closed() {
                 rep.cancelled = true;
                 break;
             }
-            on_progress(i, ids.len());
-            let res = (|| -> Result<bool> {
-                let a = self.asset(id)?;
-                if Self::display(&a).2 == Kind::Video {
-                    return Ok(false);
-                }
-                let img = self.render_display(&a, AUTO_SIZE)?;
-                let json = auto::auto(&img.to_rgb8()).merge_into(a.adjustments.as_deref());
-                self.set_adjustments(id, Some(&json))?;
-                Ok(true)
-            })();
-            match res {
+            on_progress(i, total);
+            match self.auto_one(id) {
                 Ok(true) => rep.done += 1,
                 Ok(false) => rep.skipped += 1,
                 Err(e) => {
                     rep.failed += 1;
                     if rep.errors.len() < 100 {
                         let name = self.asset(id).map(|a| a.filename).unwrap_or_else(|_| id.to_string());
-                        rep.errors.push(format!("{name}: {e:#}"));
+                        // Solo il messaggio principale: la catena può contenere percorsi interni.
+                        rep.errors.push(format!("{name}: {e}"));
                     }
                 }
             }
         }
-        on_progress(rep.done + rep.skipped + rep.failed, ids.len());
+        on_progress(rep.done + rep.skipped + rep.failed, total);
         Ok(rep)
     }
 
+    /// Un elemento di `auto_adjust_many`: vero se migliorato, falso se saltato.
+    fn auto_one(&self, id: i64) -> Result<bool> {
+        let a = self.asset(id)?;
+        if Self::display(&a).2 == Kind::Video {
+            return Ok(false);
+        }
+        // Regolazioni cambiate durante il calcolo: si rifà, al massimo tre volte.
+        for _ in 0..3 {
+            let Some((saved, ver, trashed)) = self.db().adjustments_state(id)? else {
+                anyhow::bail!(tr!(AssetNotFound));
+            };
+            if trashed {
+                return Ok(false);
+            }
+            let geometry = match saved.as_deref() {
+                None => None,
+                Some(j) => Some(Adjustments::parse(j).ok_or_else(|| anyhow!(tr!(AdjustmentsUnreadable)))?),
+            };
+            let found = self.auto_for(&a, geometry.as_ref())?;
+            let json = found
+                .merge_into(saved.as_deref())
+                .ok_or_else(|| anyhow!(tr!(AdjustmentsUnreadable)))?;
+            if self.db().set_adjustments_if(id, &json, ver)? {
+                return Ok(true);
+            }
+        }
+        anyhow::bail!(tr!(AdjustmentsBusy))
+    }
+
+    /// Salva (o toglie, con `None`) le regolazioni di un elemento. Togliendole
+    /// si eliminano anche le miniature che le riflettevano.
     pub fn set_adjustments(&self, id: i64, json: Option<&str>) -> Result<()> {
         self.db().set_adjustments(id, json)?;
         if json.is_none() {

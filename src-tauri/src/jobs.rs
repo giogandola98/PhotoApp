@@ -1,7 +1,7 @@
 //! Registro dei lavori in sottofondo che non hanno un flag proprio in
 //! `AppState`: oggi copia di sicurezza, ripristino e miglioramento
-//! automatico di più foto (analisi e import da dispositivo previsti). Uno per tipo alla volta, ognuno con il suo
-//! annullamento.
+//! automatico di più foto (analisi e import da dispositivo previsti). Uno
+//! per tipo alla volta, ognuno con il suo annullamento.
 //!
 //! Regole comuni:
 //! - un lavoro si registra con [`JobRegistry::start`] e resta registrato

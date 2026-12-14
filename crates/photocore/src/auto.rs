@@ -14,49 +14,80 @@ use serde::Serialize;
 
 /// Regolazioni proposte: solo luce e colore. Geometria, ritaglio,
 /// saturazione e vignettatura restano quelle dell'utente.
+/// Ogni valore si scrive con al massimo due decimali (un f32 come 0.85
+/// diventerebbe 0.8500000238 nel JSON e nei cursori).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
 pub struct Auto {
+    #[serde(serialize_with = "round2")]
     pub exposure: f32,
+    #[serde(serialize_with = "round2")]
     pub contrast: f32,
+    #[serde(serialize_with = "round2")]
     pub highlights: f32,
+    #[serde(serialize_with = "round2")]
     pub shadows: f32,
+    #[serde(serialize_with = "round2")]
     pub whites: f32,
+    #[serde(serialize_with = "round2")]
     pub blacks: f32,
+    #[serde(serialize_with = "round2")]
     pub temp: f32,
+    #[serde(serialize_with = "round2")]
     pub tint: f32,
+    #[serde(serialize_with = "round2")]
     pub vibrance: f32,
+}
+
+fn round2<S: serde::Serializer>(v: &f32, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_f64((*v as f64 * 100.0).round() / 100.0)
 }
 
 impl Auto {
     fn adjustments(&self) -> Adjustments {
+        // Destrutturato: un campo nuovo in `Auto` non si dimentica qui.
+        let Auto { exposure, contrast, highlights, shadows, whites, blacks, temp, tint, vibrance } = *self;
         Adjustments {
-            exposure: self.exposure,
-            contrast: self.contrast,
-            highlights: self.highlights,
-            shadows: self.shadows,
-            whites: self.whites,
-            blacks: self.blacks,
-            temp: self.temp,
-            tint: self.tint,
-            vibrance: self.vibrance,
+            exposure,
+            contrast,
+            highlights,
+            shadows,
+            whites,
+            blacks,
+            temp,
+            tint,
+            vibrance,
             ..Default::default()
         }
     }
 
     /// Sostituisce luce e colore nelle regolazioni salvate (JSON dell'editor),
     /// lasciando com'è tutto il resto (ritaglio, rotazione, saturazione…).
-    pub fn merge_into(&self, json: Option<&str>) -> String {
-        let mut obj = json
-            .and_then(|j| serde_json::from_str::<serde_json::Value>(j).ok())
-            .and_then(|v| match v {
-                serde_json::Value::Object(m) => Some(m),
-                _ => None,
-            })
-            .unwrap_or_default();
-        if let Ok(serde_json::Value::Object(mine)) = serde_json::to_value(self) {
-            obj.extend(mine);
-        }
-        serde_json::Value::Object(obj).to_string()
+    /// `None` se quelle salvate non si leggono: non si sovrascrivono.
+    pub fn merge_into(&self, json: Option<&str>) -> Option<String> {
+        let mut obj = match json {
+            None => serde_json::Map::new(),
+            Some(j) => match serde_json::from_str::<serde_json::Value>(j).ok()? {
+                serde_json::Value::Object(m) => m,
+                _ => return None,
+            },
+        };
+        let serde_json::Value::Object(mine) = serde_json::to_value(self).ok()? else {
+            return None;
+        };
+        obj.extend(mine);
+        Some(serde_json::Value::Object(obj).to_string())
+    }
+}
+
+/// Solo la geometria di `a` (rotazione, ribaltamento, raddrizzamento,
+/// ritaglio), per misurare la parte della foto che resta visibile.
+pub fn geometry_only(a: &Adjustments) -> Adjustments {
+    Adjustments {
+        rot: a.rot,
+        flip: a.flip,
+        angle: a.angle,
+        crop: a.crop,
+        ..Default::default()
     }
 }
 
@@ -221,8 +252,9 @@ pub fn auto(img: &RgbImage) -> Auto {
     // Esposizione: la mediana verso la luminosità media, senza bruciare più
     // luci di quante ne siano già bruciate (al minimo l'1%).
     let with_ev = |ev: f32| Auto { exposure: ev, ..a }.adjustments();
-    let clipped0 = s.measure(&with_ev(0.0)).frac(0.97, true).max(0.01);
-    let m0 = s.measure(&with_ev(0.0)).pct(0.5);
+    let st0 = s.measure(&with_ev(0.0));
+    let clipped0 = st0.frac(0.97, true).max(0.01);
+    let m0 = st0.pct(0.5);
     let target = if m0 < MEDIAN_OK.0 {
         TARGET_MEDIAN
     } else if m0 > MEDIAN_OK.1 {
@@ -379,15 +411,22 @@ mod tests {
     #[test]
     fn merging_keeps_geometry_and_other_settings() {
         let a = Auto { exposure: 0.5, temp: 10.0, ..Default::default() };
-        let json = a.merge_into(Some(r#"{"rot":90,"crop":[0,0,0.5,1],"saturation":20,"exposure":-1}"#));
+        let json = a
+            .merge_into(Some(r#"{"rot":90,"crop":[0,0,0.5,1],"saturation":20,"exposure":-1}"#))
+            .unwrap();
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(v["rot"], 90);
         assert_eq!(v["saturation"], 20);
         assert_eq!(v["crop"][2], 0.5);
         assert_eq!(v["exposure"], 0.5);
+        // Due decimali, non il valore f32 allargato.
+        let j = Auto { exposure: 0.85, ..Default::default() }.merge_into(None).unwrap();
+        assert!(j.contains("\"exposure\":0.85"), "{j}");
         assert_eq!(v["temp"], 10.0);
-        // Regolazioni illeggibili: si parte da zero.
-        let json = a.merge_into(Some("non json"));
-        assert!(Adjustments::parse(&json).is_some());
+        // Nessuna regolazione: solo luce e colore.
+        assert!(Adjustments::parse(&a.merge_into(None).unwrap()).is_some());
+        // Regolazioni illeggibili: non si sovrascrivono.
+        assert_eq!(a.merge_into(Some("non json")), None);
+        assert_eq!(a.merge_into(Some("[1,2]")), None);
     }
 }

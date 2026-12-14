@@ -279,7 +279,7 @@ export const api = {
   export: (ids: number[], dest: string, options: ExportOptions) => invoke<ExportProgress>("export", { ids, dest, options }),
   cancelExport: () => invoke<void>("cancel_export"),
   /** Regolazioni automatiche per l'editor (non salvate). */
-  autoAdjust: (id: number) => invoke<AutoAdj>("auto_adjust", { id }),
+  autoAdjust: (id: number, geometry: string | null) => invoke<AutoAdj>("auto_adjust", { id, geometry }),
   /** Miglioramento automatico salvato per ogni elemento; avanzamento con `onAutoProgress`. */
   autoAdjustMany: (ids: number[]) => invoke<AutoReport>("auto_adjust_many", { ids }),
   cancelAutoAdjust: () => invoke<void>("cancel_auto_adjust"),

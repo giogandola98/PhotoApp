@@ -2761,14 +2761,23 @@ fn auto_enhance_many_items() {
         .unwrap();
 
     // Stop prima di cominciare: niente cambia.
+    let before: Vec<Option<String>> = ids.iter().map(|&id| lib.asset(id).unwrap().adjustments).collect();
     let stopped = lib
         .auto_adjust_many(&ids, &AtomicBool::new(true), &mut |_, _| {})
         .unwrap();
     assert!(stopped.cancelled && stopped.done == 0);
+    let now: Vec<Option<String>> = ids.iter().map(|&id| lib.asset(id).unwrap().adjustments).collect();
+    assert_eq!(before, now);
+    // Un video non si migliora.
+    let video = ids.iter().copied().find(|&id| lib.asset(id).unwrap().kind == "video").unwrap();
+    assert!(lib.auto_adjust(video, None).is_err());
 
+    // Id ripetuti contano una volta sola.
+    let mut twice = ids.clone();
+    twice.extend(&ids);
     let mut seen = Vec::new();
     let rep = lib
-        .auto_adjust_many(&ids, &AtomicBool::new(false), &mut |d, t| seen.push((d, t)))
+        .auto_adjust_many(&twice, &AtomicBool::new(false), &mut |d, t| seen.push((d, t)))
         .unwrap();
     assert_eq!((rep.done, rep.skipped, rep.failed), (2, 1, 0), "{rep:?}");
     assert_eq!(seen.last(), Some(&(3, 3)));
@@ -2786,9 +2795,29 @@ fn auto_enhance_many_items() {
             assert_eq!(adj.saturation, 15.0);
         }
     }
-    // Lo stesso calcolo per l'editor, senza salvare.
-    let one = lib.auto_adjust(photo).unwrap();
+    // Lo stesso calcolo per l'editor, senza salvare, anche sulla sola parte ritagliata.
+    let one = lib.auto_adjust(photo, None).unwrap();
     assert!(one.exposure > 0.3);
+    let geom = photocore::edits::Adjustments::parse(r#"{"crop":[0,0,0.5,0.5]}"#).unwrap();
+    assert!(lib.auto_adjust(photo, Some(&geom)).is_ok());
+    // Elemento nel cestino: saltato.
+    lib.db().trash(&[photo], Some(1)).unwrap();
+    let saved = lib.asset(photo).unwrap().adjustments;
+    let rep = lib.auto_adjust_many(&[photo], &AtomicBool::new(false), &mut |_, _| {}).unwrap();
+    assert_eq!((rep.done, rep.skipped), (0, 1));
+    assert_eq!(lib.asset(photo).unwrap().adjustments, saved);
+    lib.db().trash(&[photo], None).unwrap();
+    // Regolazioni salvate illeggibili: errore, non si sovrascrivono.
+    lib.set_adjustments(photo, Some("non json")).unwrap();
+    let rep = lib.auto_adjust_many(&[photo, 999_999], &AtomicBool::new(false), &mut |_, _| {}).unwrap();
+    assert_eq!((rep.done, rep.failed, rep.errors.len()), (0, 2, 2), "{rep:?}");
+    assert_eq!(lib.asset(photo).unwrap().adjustments.as_deref(), Some("non json"));
+    // Scrittura condizionata: con una versione vecchia non si scrive.
+    let db = lib.db();
+    let (_, ver, _) = db.adjustments_state(photo).unwrap().unwrap();
+    assert!(!db.set_adjustments_if(photo, "{}", ver - 1).unwrap());
+    assert!(db.set_adjustments_if(photo, "{}", ver).unwrap());
+    drop(db);
     let after: Vec<String> = ids.iter().map(|&id| lib.asset(id).unwrap().hash).collect();
-    assert_eq!(originals, after, "originali mai toccati");
+    assert_eq!(originals, after);
 }
