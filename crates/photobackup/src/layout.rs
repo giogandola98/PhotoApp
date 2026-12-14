@@ -1,0 +1,384 @@
+//! Come è organizzata una destinazione (vedi `docs/plan-0.1.6.md`, sezioni
+//! 2.1 e 2.13).
+//!
+//! **Specchio** (cartella non cifrata): una libreria apribile, vedi `engine`.
+//!
+//! **Repository** (S3, cartella cifrata): niente si sovrascrive mai.
+//! - `photoapp-repository.json`: descrizione, scritta una volta sola
+//!   (libreria, destinazione, chiave pubblica se cifrato);
+//! - `keys/<destinazione>.age`: l'identità protetta dalla password (solo se
+//!   cifrato; la scrive chi configura la destinazione);
+//! - `manifest/<numero>.json`: lo stato della copia, uno nuovo a ogni
+//!   scrittura, vince il numero più alto; autenticato con il MAC se cifrato,
+//!   e con l'impronta del catalogo e dell'indice a cui rimanda;
+//! - `blobs/ab/<nome>`: gli originali (i byte memorizzati, cifrati se
+//!   richiesto), con nomi che non dicono quale foto contengono;
+//! - `edits/<nome>`: le copie di lavoro;
+//! - `catalog/library-<UTC>.db.zst[.age]`: i cataloghi, compressi;
+//! - `index/<UTC>.idx.zst[.age]`: elenco degli oggetti (nome, contenuto,
+//!   dimensione), per il ripristino delle copie di lavoro.
+
+use crate::crypto::Keys;
+use crate::engine::{BackupError, Marker, FORMAT};
+use crate::remote::Remote;
+use anyhow::{bail, Result};
+use serde::{Deserialize, Serialize};
+use std::io::Read;
+
+pub const REPOSITORY: &str = "photoapp-repository.json";
+const MANIFEST_DIR: &str = "manifest";
+/// Manifesti tenuti sulla destinazione (gli altri si eliminano, se si può).
+const MANIFESTS_KEPT: usize = 5;
+/// Indici tenuti sulla destinazione.
+pub const INDEXES_KEPT: usize = 3;
+/// File di descrizione e manifesti si leggono da una destinazione non fidata.
+const HEAD_MAX: u64 = 64 * 1024;
+
+/// Formato della destinazione.
+#[derive(Debug)]
+pub enum Layout {
+    Mirror,
+    /// `None`: non cifrato, solo per scelta esplicita dell'utente.
+    Repository(Option<Keys>),
+}
+
+/// Descrizione di un repository: non cambia mai.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+struct Descriptor {
+    format: u32,
+    kind: String,
+    library_id: String,
+    destination_id: String,
+    /// Chi l'ha creato: vale come primo scrittore finché non c'è un manifesto.
+    writer: String,
+    /// Chiave pubblica age; assente se il repository non è cifrato.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recipient: Option<String>,
+    created_at: i64,
+    app_version: String,
+}
+
+fn manifest_name(seq: u64) -> String {
+    format!("{MANIFEST_DIR}/{seq:020}.json")
+}
+
+fn parse_manifest_name(n: &str) -> Option<u64> {
+    let s = n.strip_suffix(".json")?;
+    (s.len() == 20 && s.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| s.parse().ok())
+        .flatten()
+}
+
+/// Byte autenticati di un manifesto: tutto tranne il MAC.
+fn mac_input(m: &Marker) -> Result<Vec<u8>> {
+    let mut m = m.clone();
+    m.mac = None;
+    Ok(serde_json::to_vec(&m)?)
+}
+
+/// Legge un file piccolo (descrizione, manifesto) con un tetto alla dimensione.
+fn get_small(remote: &dyn Remote, path: &str) -> Result<Option<Vec<u8>>> {
+    match remote.stat(path)? {
+        None => Ok(None),
+        Some(n) if n > HEAD_MAX => Err(BackupError::BadMarker.into()),
+        Some(_) => {
+            let mut buf = Vec::new();
+            remote.get(path, &mut buf)?;
+            if buf.len() as u64 > HEAD_MAX {
+                return Err(BackupError::BadMarker.into());
+            }
+            Ok(Some(buf))
+        }
+    }
+}
+
+impl Layout {
+    pub fn is_mirror(&self) -> bool {
+        matches!(self, Layout::Mirror)
+    }
+
+    fn keys(&self) -> Option<&Keys> {
+        match self {
+            Layout::Repository(k) => k.as_ref(),
+            Layout::Mirror => None,
+        }
+    }
+
+    pub fn encrypted(&self) -> bool {
+        self.keys().is_some()
+    }
+
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Layout::Mirror => "mirror",
+            Layout::Repository(_) => "repository",
+        }
+    }
+
+    /// Cartella degli originali (`<radice>/ab/<nome>`).
+    pub fn blob_root(&self) -> &'static str {
+        match self {
+            Layout::Mirror => "originals",
+            Layout::Repository(_) => "blobs",
+        }
+    }
+
+    /// Nome sulla destinazione dell'originale con questo hash.
+    pub fn blob_name(&self, hash: &str) -> String {
+        let n = match self.keys() {
+            Some(k) => k.object_name(hash),
+            None => hash.to_string(),
+        };
+        format!("{}/{}/{n}", self.blob_root(), &n[..2])
+    }
+
+    /// Nome sulla destinazione della copia di lavoro `rel` (`edits/…`).
+    pub fn edit_name(&self, rel: &str) -> String {
+        match self.keys() {
+            Some(k) => format!("edits/{}", k.object_name(rel)),
+            None => rel.to_string(),
+        }
+    }
+
+    /// Cartella dei cataloghi conservati.
+    pub fn snapshot_dir(&self) -> &'static str {
+        match self {
+            Layout::Mirror => "backups",
+            Layout::Repository(_) => "catalog",
+        }
+    }
+
+    /// Estensione dei cataloghi conservati.
+    pub fn snapshot_suffix(&self) -> &'static str {
+        match self {
+            Layout::Mirror => ".db",
+            Layout::Repository(None) => ".db.zst",
+            Layout::Repository(Some(_)) => ".db.zst.age",
+        }
+    }
+
+    /// Estensione degli indici.
+    pub fn index_suffix(&self) -> &'static str {
+        if self.encrypted() {
+            ".idx.zst.age"
+        } else {
+            ".idx.zst"
+        }
+    }
+
+    /// Byte da inviare per un contenuto in chiaro: cifrati se serve.
+    pub fn wrap<'a>(&self, src: Box<dyn Read + 'a>) -> Result<Box<dyn Read + 'a>> {
+        match self.keys() {
+            Some(k) => Ok(Box::new(k.encrypt(src)?)),
+            None => Ok(src),
+        }
+    }
+
+    /// `sent` byte sulla destinazione sono plausibili per un contenuto in
+    /// chiaro di `plain` byte? Senza cifratura devono coincidere. Con age il
+    /// corpo è fissato (nonce, contenuto e 16 byte per ogni blocco da 64 KiB),
+    /// l'intestazione no: ha una voce di lunghezza casuale. Serve a
+    /// riconoscere un oggetto già caricato quando lo stato locale è perso.
+    pub fn plausible_sent_len(&self, plain: u64, sent: u64) -> bool {
+        if !self.encrypted() {
+            return sent == plain;
+        }
+        const BLOCK: u64 = 64 * 1024;
+        let body = 16 + plain + 16 * plain.div_ceil(BLOCK).max(1);
+        sent.checked_sub(body)
+            .is_some_and(|header| (AGE_HEADER_MIN..=AGE_HEADER_MAX).contains(&header))
+    }
+
+    /// Una copia aperta come libreria (marcatore "staccata", anche accanto a
+    /// quello vecchio non rinominato) non si tocca più. Solo lo specchio si
+    /// apre come libreria.
+    pub fn ensure_not_detached(&self, remote: &dyn Remote) -> Result<()> {
+        if self.is_mirror() {
+            crate::engine::ensure_not_detached(remote)?;
+        }
+        Ok(())
+    }
+
+    /// Stato della copia scritto sulla destinazione (marcatore dello
+    /// specchio, manifesto più recente del repository); `None` se la
+    /// destinazione non ne ha.
+    pub fn read_head(&self, remote: &dyn Remote) -> Result<Option<Marker>> {
+        if self.is_mirror() {
+            return crate::engine::read_marker(remote);
+        }
+        let Some(raw) = get_small(remote, REPOSITORY)? else {
+            return Ok(None);
+        };
+        let v: serde_json::Value =
+            serde_json::from_slice(&raw).map_err(|_| BackupError::BadMarker)?;
+        if v.get("format").and_then(|f| f.as_u64()).unwrap_or(0) > FORMAT as u64 {
+            return Err(BackupError::TooNew.into());
+        }
+        let d: Descriptor = serde_json::from_value(v).map_err(|_| BackupError::BadMarker)?;
+        if d.kind != "repository" {
+            return Err(BackupError::BadMarker.into());
+        }
+        // La chiave è quella fissata in locale alla configurazione, mai
+        // quella che dice la destinazione.
+        if d.recipient != self.keys().map(Keys::recipient) {
+            return Err(BackupError::KeyChanged.into());
+        }
+        let latest = remote
+            .list(MANIFEST_DIR)?
+            .into_iter()
+            .filter_map(|(n, _)| parse_manifest_name(&n))
+            .max();
+        let Some(seq) = latest else {
+            // Creato ma mai arrivato al primo manifesto.
+            return Ok(Some(Marker {
+                format: d.format,
+                kind: d.kind,
+                library_id: d.library_id,
+                destination_id: d.destination_id,
+                writer: d.writer,
+                complete: false,
+                updated_at: d.created_at,
+                app_version: d.app_version,
+                seq: 0,
+                catalog: None,
+                catalog_hash: None,
+                index: None,
+                index_hash: None,
+                mac: None,
+            }));
+        };
+        let raw = get_small(remote, &manifest_name(seq))?.ok_or(BackupError::BadMarker)?;
+        let m: Marker = serde_json::from_slice(&raw).map_err(|_| BackupError::BadMarker)?;
+        if let Some(k) = self.keys() {
+            let ok = m
+                .mac
+                .as_deref()
+                .is_some_and(|mac| mac_input(&m).is_ok_and(|b| k.check_mac(&b, mac)));
+            if !ok {
+                log::warn!("manifesto della copia non autentico: {}", manifest_name(seq));
+                return Err(BackupError::BadMarker.into());
+            }
+        }
+        if m.seq != seq
+            || m.kind != "repository"
+            || m.library_id != d.library_id
+            || m.destination_id != d.destination_id
+            || m.format > FORMAT
+        {
+            return Err(BackupError::BadMarker.into());
+        }
+        Ok(Some(m))
+    }
+
+    /// Scrive lo stato della copia: il marcatore dello specchio, o un nuovo
+    /// manifesto (e la descrizione, la prima volta) del repository.
+    pub fn write_head(&self, remote: &dyn Remote, m: &Marker) -> Result<()> {
+        if self.is_mirror() {
+            return crate::engine::write_marker(remote, m);
+        }
+        if remote.stat(REPOSITORY)?.is_none() {
+            let d = Descriptor {
+                format: FORMAT,
+                kind: "repository".into(),
+                library_id: m.library_id.clone(),
+                destination_id: m.destination_id.clone(),
+                writer: m.writer.clone(),
+                recipient: self.keys().map(Keys::recipient),
+                created_at: m.updated_at,
+                app_version: m.app_version.clone(),
+            };
+            put_small(remote, REPOSITORY, &serde_json::to_vec_pretty(&d)?)?;
+        }
+        let mut m = m.clone();
+        m.mac = match self.keys() {
+            Some(k) => Some(k.mac(&mac_input(&m)?)),
+            None => None,
+        };
+        put_small(remote, &manifest_name(m.seq), &serde_json::to_vec_pretty(&m)?)?;
+        // I manifesti vecchi non servono più: se non si eliminano (blocco
+        // degli oggetti sul bucket) restano, senza danni.
+        let mut seqs: Vec<u64> = remote
+            .list(MANIFEST_DIR)?
+            .into_iter()
+            .filter_map(|(n, _)| parse_manifest_name(&n))
+            .filter(|&s| s < m.seq)
+            .collect();
+        seqs.sort_unstable_by(|a, b| b.cmp(a));
+        for s in seqs.into_iter().skip(MANIFESTS_KEPT.saturating_sub(1)) {
+            if let Err(e) = remote.delete(&manifest_name(s)) {
+                log::info!("manifesto vecchio non eliminato ({s}): {e:#}");
+            }
+        }
+        Ok(())
+    }
+
+    /// Il catalogo a cui rimanda lo stato della copia c'è (senza, la copia
+    /// non si ripristina e il giro breve non si fa).
+    pub fn catalog_present(&self, remote: &dyn Remote, head: Option<&Marker>) -> Result<bool> {
+        match self {
+            Layout::Mirror => Ok(remote.stat("library.db")?.is_some()),
+            Layout::Repository(_) => match head.and_then(|m| m.catalog.as_deref()) {
+                Some(c) => Ok(remote.stat(c)?.is_some()),
+                None => Ok(false),
+            },
+        }
+    }
+}
+
+/// Scrive un file piccolo e lo rilegge.
+fn put_small(remote: &dyn Remote, path: &str, data: &[u8]) -> Result<()> {
+    let (n, sent) = remote.put(path, &mut &data[..])?;
+    if !remote.verify(path, n, &sent)? {
+        bail!("{}: {path}", photocore::tr!(BackupVerifyFailed));
+    }
+    Ok(())
+}
+
+/// Intestazione di un file age con un destinatario X25519: righe fisse
+/// (circa 200 byte) più la voce casuale ("grease"), al massimo qualche
+/// centinaio di byte.
+const AGE_HEADER_MIN: u64 = 150;
+const AGE_HEADER_MAX: u64 = 1024;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn real_encrypted_sizes_are_plausible() {
+        let (k, _) = Keys::generate();
+        let l = Layout::Repository(Some(k));
+        for n in [0u64, 1, 65_535, 65_536, 65_537, 131_072, 300_000] {
+            let data = vec![7u8; n as usize];
+            // Più volte: l'intestazione cambia lunghezza a ogni cifratura.
+            for _ in 0..20 {
+                let mut out = Vec::new();
+                l.wrap(Box::new(&data[..]))
+                    .unwrap()
+                    .read_to_end(&mut out)
+                    .unwrap();
+                let sent = out.len() as u64;
+                assert!(l.plausible_sent_len(n, sent), "{n} byte, inviati {sent}");
+                assert!(!l.plausible_sent_len(n + 65_536, sent));
+                assert!(!l.plausible_sent_len(n, sent + 2048));
+            }
+        }
+        assert!(Layout::Repository(None).plausible_sent_len(5, 5));
+        assert!(!Layout::Repository(None).plausible_sent_len(5, 6));
+    }
+
+    #[test]
+    fn names() {
+        let h = "ab".repeat(32);
+        assert_eq!(Layout::Mirror.blob_name(&h), format!("originals/ab/{h}"));
+        assert_eq!(Layout::Repository(None).blob_name(&h), format!("blobs/ab/{h}"));
+        let (k, _) = Keys::generate();
+        let l = Layout::Repository(Some(k));
+        let n = l.blob_name(&h);
+        assert!(n.starts_with("blobs/") && !n.contains(&h));
+        let e = l.edit_name("edits/12/foto.psd");
+        assert!(e.starts_with("edits/") && !e.contains("foto"));
+        assert_eq!(parse_manifest_name("00000000000000000042.json"), Some(42));
+        assert_eq!(parse_manifest_name("42.json"), None);
+    }
+}

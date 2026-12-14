@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 /// Versione dello schema di `state.db` (`PRAGMA user_version`): una
 /// versione più nuova, scritta da un'app più recente, non si apre.
-const STATE_VERSION: i64 = 1;
+const STATE_VERSION: i64 = 2;
 
 const SCHEMA: &str = r#"
 PRAGMA journal_mode = WAL;
@@ -47,6 +47,7 @@ CREATE TABLE IF NOT EXISTS objects (
     size          INTEGER NOT NULL,
     hash          TEXT NOT NULL,          -- BLAKE3 dei byte sulla destinazione
     stamp         TEXT,                   -- per riconoscere i cambi: copie di lavoro dimensione e data, originali formato e dimensione
+    -- (v2: colonna `plain`, vedi `migrate`)
     done_at       INTEGER NOT NULL,
     missing_since INTEGER,                -- non più nella libreria da allora
     PRIMARY KEY (dest_id, name)
@@ -118,6 +119,9 @@ pub struct Object {
     pub hash: String,
     pub stamp: Option<String>,
     pub missing_since: Option<i64>,
+    /// Hash dell'originale o percorso della copia di lavoro (`edits/…`);
+    /// `None` per gli oggetti registrati prima della v2.
+    pub plain: Option<String>,
 }
 
 /// Oggetto da registrare come copiato (vedi [`State::mark_done_many`]).
@@ -127,6 +131,8 @@ pub struct Done {
     pub size: u64,
     pub hash: String,
     pub stamp: Option<String>,
+    /// Vedi [`Object::plain`].
+    pub plain: Option<String>,
 }
 
 pub struct State {
@@ -151,6 +157,24 @@ fn new_id(conn: &Connection) -> Result<String> {
     Ok(conn.query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))?)
 }
 
+/// Porta lo schema all'ultima versione, un passo alla volta. In una
+/// transazione che prende subito il blocco: se l'app e il comando
+/// `photobackup` aprono insieme, il secondo trova la versione già aggiornata.
+fn migrate(conn: &Connection) -> Result<()> {
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    let v: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if v < 2 {
+        // Cosa contiene un oggetto: l'hash dell'originale o il percorso della
+        // copia di lavoro. Nel formato repository il nome non lo dice.
+        tx.execute_batch("ALTER TABLE objects ADD COLUMN plain TEXT;")?;
+    }
+    if v < STATE_VERSION {
+        tx.execute_batch(&format!("PRAGMA user_version = {STATE_VERSION};"))?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 impl State {
     pub fn open(library_root: &Path) -> Result<Self> {
         let path = state_path(library_root);
@@ -168,10 +192,10 @@ impl State {
         );
         conn.execute_batch(SCHEMA)?;
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
-        // Scritta solo la prima volta: ogni scrittura prende il blocco, e
-        // l'app e il comando `photobackup` possono aprire insieme.
+        // Solo se serve: ogni scrittura prende il blocco, e l'app e il
+        // comando `photobackup` possono aprire insieme.
         if v < STATE_VERSION {
-            conn.execute_batch(&format!("PRAGMA user_version = {STATE_VERSION};"))?;
+            migrate(&conn)?;
         }
         // Se l'app e il comando `photobackup` aprono insieme per la prima
         // volta, vince il primo identificativo scritto e lo leggono entrambi.
@@ -340,7 +364,7 @@ impl State {
 
     fn objects_where(&self, dest: &str, filter: &str) -> Result<HashMap<String, Object>> {
         let mut st = self.conn.prepare(&format!(
-            "SELECT name, size, hash, stamp, missing_since FROM objects WHERE dest_id=?1 {filter}"
+            "SELECT name, size, hash, stamp, missing_since, plain FROM objects WHERE dest_id=?1 {filter}"
         ))?;
         let v = st
             .query_map([dest], |r| {
@@ -351,6 +375,7 @@ impl State {
                         hash: r.get(2)?,
                         stamp: r.get(3)?,
                         missing_since: r.get(4)?,
+                        plain: r.get(5)?,
                     },
                 ))
             })?
@@ -366,6 +391,7 @@ impl State {
         size: u64,
         hash: &str,
         stamp: Option<&str>,
+        plain: Option<&str>,
     ) -> Result<()> {
         self.mark_done_many(
             dest,
@@ -374,6 +400,7 @@ impl State {
                 size,
                 hash: hash.to_string(),
                 stamp: stamp.map(str::to_string),
+                plain: plain.map(str::to_string),
             }],
         )
     }
@@ -383,13 +410,14 @@ impl State {
         let tx = self.conn.unchecked_transaction()?;
         {
             let mut st = tx.prepare_cached(
-                "INSERT INTO objects(dest_id, name, size, hash, stamp, done_at) VALUES (?1,?2,?3,?4,?5,?6)
+                "INSERT INTO objects(dest_id, name, size, hash, stamp, done_at, plain) VALUES (?1,?2,?3,?4,?5,?6,?7)
                  ON CONFLICT(dest_id, name) DO UPDATE SET size=excluded.size, hash=excluded.hash,
-                   stamp=excluded.stamp, done_at=excluded.done_at, missing_since=NULL",
+                   stamp=excluded.stamp, done_at=excluded.done_at, missing_since=NULL,
+                   plain=excluded.plain",
             )?;
             let t = now();
             for d in items {
-                st.execute(params![dest, d.name, d.size as i64, d.hash, d.stamp, t])?;
+                st.execute(params![dest, d.name, d.size as i64, d.hash, d.stamp, t, d.plain])?;
             }
         }
         tx.commit()?;
@@ -558,6 +586,32 @@ mod tests {
     }
 
     #[test]
+    fn a_version_1_state_is_migrated_and_keeps_its_objects() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = state_path(dir.path());
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        let c = Connection::open(&p).unwrap();
+        // Schema della v1 (senza `plain`) con un oggetto copiato.
+        c.execute_batch(SCHEMA).unwrap();
+        c.execute_batch(
+            "PRAGMA user_version = 1;
+             INSERT INTO destinations(id, kind, name, config, created_at) VALUES ('d','folder','D','{}',0);
+             INSERT INTO objects(dest_id, name, size, hash, done_at) VALUES ('d','originals/ab/x',3,'h',0);",
+        )
+        .unwrap();
+        drop(c);
+        let s = State::open(dir.path()).unwrap();
+        let o = &s.objects("d").unwrap()["originals/ab/x"];
+        assert_eq!((o.size, o.plain.as_deref()), (3, None));
+        s.mark_done("d", "blobs/cd/y", 4, "h2", None, Some("hash")).unwrap();
+        assert_eq!(s.objects("d").unwrap()["blobs/cd/y"].plain.as_deref(), Some("hash"));
+        drop(s);
+        // Riaprire non migra di nuovo.
+        let s = State::open(dir.path()).unwrap();
+        assert_eq!(s.object_count("d").unwrap(), 2);
+    }
+
+    #[test]
     fn destinations_and_objects_roundtrip() {
         let dir = tempfile::tempdir().unwrap();
         let s = State::open(dir.path()).unwrap();
@@ -572,7 +626,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(d.folder().unwrap(), PathBuf::from("/Volumes/X/L.photoapp"));
-        s.mark_done(&d.id, "originals/ab/x", 3, "h", None).unwrap();
+        s.mark_done(&d.id, "originals/ab/x", 3, "h", None, Some("x")).unwrap();
         s.set_missing(&d.id, &["originals/ab/x".into()], Some(5))
             .unwrap();
         assert_eq!(
@@ -580,7 +634,7 @@ mod tests {
             Some(5)
         );
         // Ricopiato: il segno di mancanza sparisce.
-        s.mark_done(&d.id, "originals/ab/x", 3, "h", None).unwrap();
+        s.mark_done(&d.id, "originals/ab/x", 3, "h", None, Some("x")).unwrap();
         assert_eq!(
             s.objects(&d.id).unwrap()["originals/ab/x"].missing_since,
             None
