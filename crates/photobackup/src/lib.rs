@@ -8,6 +8,7 @@ pub mod engine;
 pub mod layout;
 pub mod location;
 pub mod remote;
+pub mod restore;
 pub mod s3;
 pub mod state;
 
