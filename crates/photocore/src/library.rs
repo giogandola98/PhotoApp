@@ -149,6 +149,51 @@ fn catalog_key(root: &Path) -> PathBuf {
     root.canonicalize().unwrap_or_else(|_| root.to_path_buf())
 }
 
+/// Segno nella cache: miniature con regolazioni e ritagli dei volti rotti
+/// dalla 0.1.4 alla 0.1.6 già tolti.
+const THUMB_FIX_MARKER: &str = "cache/.thumbs-huffman-fix";
+
+/// Toglie, una volta sola, le miniature con regolazioni (`<hash>-<versione>.jpg`)
+/// e i ritagli dei volti fatti dalla 0.1.4 alla 0.1.6: erano ricavati da
+/// miniature lette male (righe verdi) e si rigenerano quando servono. Le
+/// miniature di base restano: il loro contenuto è corretto. Tocca solo la
+/// cache, mai originali o catalogo.
+fn drop_unreadable_thumb_derivatives(root: &Path) {
+    let marker = root.join(THUMB_FIX_MARKER);
+    if marker.exists() {
+        return;
+    }
+    let mut ok = true;
+    for cache in ["cache/thumbs", "cache/thumbs-s"] {
+        for sub in std::fs::read_dir(root.join(cache)).into_iter().flatten().flatten() {
+            for e in std::fs::read_dir(sub.path()).into_iter().flatten().flatten() {
+                let name = e.file_name();
+                let name = name.to_string_lossy();
+                if name.ends_with(".jpg") && name.contains('-') {
+                    if let Err(err) = std::fs::remove_file(e.path()) {
+                        log::warn!("miniatura con regolazioni non tolta: {err}");
+                        ok = false;
+                    }
+                }
+            }
+        }
+    }
+    match std::fs::remove_dir_all(root.join("cache/faces")) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            log::warn!("ritagli dei volti non tolti: {e}");
+            ok = false;
+        }
+    }
+    // Se qualcosa non si è tolto si riprova alla prossima apertura.
+    if ok {
+        if let Err(e) = std::fs::write(&marker, b"") {
+            log::warn!("segno della pulizia delle miniature non scritto: {e}");
+        }
+    }
+}
+
 /// Generazione attuale del catalogo di `root`.
 fn catalog_generation(root: &Path) -> u64 {
     let key = catalog_key(root);
@@ -189,6 +234,7 @@ impl Library {
         // che lo sostituisce da qui in poi la fa avanzare, e questa istanza
         // lo saprà (vedi `is_closed`).
         let generation = catalog_generation(&root);
+        drop_unreadable_thumb_derivatives(&root);
         let path = root.join("library.db");
         // Una copia di sicurezza ancora senza catalogo (primo giro non
         // finito) non si apre: diventerebbe una libreria vuota con gli
@@ -927,11 +973,11 @@ impl Library {
         // Manca solo la piccola (miniature fatte da versioni precedenti):
         // si ricava dalla normale.
         if small && thumbs::usable(&t.big) {
-            thumbs::save_small(&image::open(&t.big)?, &t.small)?;
+            thumbs::save_small(&thumbs::open_cached(&t.big)?, &t.small)?;
             return Ok(t.small);
         }
         let base = if thumbs::usable(&t.base_big) {
-            image::open(&t.base_big)?
+            thumbs::open_cached(&t.base_big)?
         } else {
             // Un file che non si riesce a decodificare (video rotto, formato
             // senza ffmpeg) non va ritentato a ogni scorrimento: ogni tentativo
@@ -1730,7 +1776,7 @@ impl Library {
         if !thumbs::usable(&thumb) {
             thumb = self.thumbnail(asset)?;
         }
-        let img = image::open(&thumb)?.into_rgb8();
+        let img = thumbs::open_cached(&thumb)?.into_rgb8();
         let crop = faces::crop_face(&img, rect, FACE_CROP);
         thumbs::save_jpeg(&image::DynamicImage::ImageRgb8(crop), &dest, FACE_QUALITY)?;
         Ok(dest)
@@ -3254,6 +3300,33 @@ pub fn sniff_ext(b: &[u8]) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thumb_fix_drops_only_adjusted_thumbs_and_faces_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let h = "ab".repeat(32);
+        let write = |rel: String| {
+            let p = root.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, b"x").unwrap();
+            p
+        };
+        let base = write(format!("cache/thumbs/ab/{h}.jpg"));
+        let base_s = write(format!("cache/thumbs-s/ab/{h}.jpg"));
+        let adj = write(format!("cache/thumbs/ab/{h}-0123456789.jpg"));
+        let adj_s = write(format!("cache/thumbs-s/ab/{h}-0123456789.jpg"));
+        let face = write("cache/faces/07/7.jpg".into());
+        let preview = write(format!("cache/previews/ab/{h}.jpg"));
+        drop_unreadable_thumb_derivatives(root);
+        assert!(base.exists() && base_s.exists() && preview.exists());
+        assert!(!adj.exists() && !adj_s.exists() && !face.exists());
+        assert!(root.join(THUMB_FIX_MARKER).exists());
+        // Dopo il segno non si tocca più nulla.
+        let adj2 = write(format!("cache/thumbs/ab/{h}-9876543210.jpg"));
+        drop_unreadable_thumb_derivatives(root);
+        assert!(adj2.exists());
+    }
 
     #[test]
     fn sniffs_videos_and_old_raws() {
