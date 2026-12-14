@@ -208,6 +208,14 @@ pub enum BackupError {
     /// La destinazione dichiara una chiave (o l'assenza di cifratura)
     /// diversa da quella fissata alla configurazione: non si scrive.
     KeyChanged,
+    /// Destinazione cifrata vuota (svuotata o mai preparata): va
+    /// configurata di nuovo, con la password.
+    NeedsSetup,
+    /// Un segreto della destinazione non è nel portachiavi (cancellato, o
+    /// portachiavi non disponibile).
+    SecretMissing,
+    /// Password della copia cifrata sbagliata.
+    WrongPassword,
 }
 
 impl BackupError {
@@ -222,6 +230,9 @@ impl BackupError {
             BackupError::Unreachable => "unreachable",
             BackupError::LibraryChanged => "library_changed",
             BackupError::KeyChanged => "key_changed",
+            BackupError::NeedsSetup => "needs_setup",
+            BackupError::SecretMissing => "secret_missing",
+            BackupError::WrongPassword => "wrong_password",
         }
     }
 }
@@ -2414,6 +2425,23 @@ mod tests {
         (Layout::Repository(Some(k)), id)
     }
 
+    /// Prepara la destinazione cifrata come fa la configurazione.
+    fn init(f: &Fixture, l: &Layout, id: &age::x25519::Identity, r: &dyn Remote) {
+        let Layout::Repository(Some(k)) = l else {
+            panic!("non cifrato")
+        };
+        let pw = age::secrecy::SecretString::from("una password lunga".to_string());
+        let protected = crate::crypto::protect_identity(id, &pw).unwrap();
+        crate::layout::init_repository(
+            r,
+            &f.lib.reader().library_id().unwrap(),
+            &f.dest.id,
+            &f.state.writer().unwrap(),
+            Some((k, &protected)),
+        )
+        .unwrap();
+    }
+
     fn decrypt_all(data: &[u8], id: &age::x25519::Identity) -> Vec<u8> {
         let mut out = Vec::new();
         crate::crypto::decrypt(Box::new(data), id)
@@ -2428,6 +2456,7 @@ mod tests {
         let f = fixture(3);
         let r = FakeRemote::default();
         let (l, id) = encrypted();
+        init(&f, &l, &id, &r);
         let rep = complete(go_as(&f, &l, &r, Options::default()).unwrap());
         assert_eq!((rep.uploaded, rep.remaining), (3, 0));
         assert!(r.has(crate::layout::REPOSITORY));
@@ -2470,10 +2499,21 @@ mod tests {
     }
 
     #[test]
+    fn an_encrypted_repository_is_never_created_without_its_key() {
+        let f = fixture(1);
+        let r = FakeRemote::default();
+        let (l, _) = encrypted();
+        let err = go_as(&f, &l, &r, Options::default()).unwrap_err();
+        assert_eq!(error_code(&err), "needs_setup");
+        assert!(r.names("").is_empty(), "niente scritto");
+    }
+
+    #[test]
     fn a_tampered_manifest_or_another_key_stops_the_run() {
         let f = fixture(2);
         let r = FakeRemote::default();
-        let (l, _) = encrypted();
+        let (l, id) = encrypted();
+        init(&f, &l, &id, &r);
         complete(go_as(&f, &l, &r, Options::default()).unwrap());
         // Chi scrive sulla destinazione senza la chiave non può far passare
         // un manifesto suo.
@@ -2499,7 +2539,8 @@ mod tests {
     fn repository_with_lost_state_adopts_without_uploading_again() {
         let f = fixture(3);
         let r = FakeRemote::default();
-        let (l, _) = encrypted();
+        let (l, id) = encrypted();
+        init(&f, &l, &id, &r);
         complete(go_as(&f, &l, &r, Options::default()).unwrap());
         // Stato locale perso: il manifesto è ancora nostro, gli oggetti si
         // riconoscono dal nome (che viene dalla chiave locale).
@@ -2520,7 +2561,8 @@ mod tests {
     fn repository_deletions_follow_the_same_rules() {
         let f = fixture(6);
         let r = FakeRemote::default();
-        let (l, _) = encrypted();
+        let (l, id) = encrypted();
+        init(&f, &l, &id, &r);
         complete(go_as(&f, &l, &r, Options::default()).unwrap());
         let ids = f.lib.reader().library_ids().unwrap();
         purge(&f, &ids[..1]);
@@ -2565,7 +2607,8 @@ mod tests {
         std::fs::create_dir_all(&out).unwrap();
         // Cartella cifrata.
         let r = FsRemote::new(out.join("cifrata"));
-        let (l, _) = encrypted();
+        let (l, id) = encrypted();
+        init(&f, &l, &id, &r);
         complete(go_as(&f, &l, &r, Options::default()).unwrap());
         assert!(out.join("cifrata").join(crate::layout::REPOSITORY).is_file());
         // Non cifrato (scelta esplicita): i blob sono i byte memorizzati.
@@ -2591,6 +2634,7 @@ mod tests {
         };
         let f = fixture(4);
         let (l, id) = encrypted();
+        init(&f, &l, &id, &r);
         let rep = complete(go_as(&f, &l, &r, Options::default()).unwrap());
         assert_eq!((rep.uploaded, rep.remaining), (4, 0));
         for h in hashes(&f) {

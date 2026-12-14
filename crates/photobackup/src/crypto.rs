@@ -161,7 +161,7 @@ pub fn parse_recovery_key(s: &str) -> Result<age::x25519::Identity> {
 /// Identità protetta dalla password, per `keys/<id>.age` sulla destinazione.
 pub fn protect_identity(id: &age::x25519::Identity, password: &SecretString) -> Result<Vec<u8>> {
     if password.expose_secret().chars().count() < MIN_PASSWORD_CHARS {
-        bail!("password troppo corta");
+        bail!(photocore::tr!(BackupPasswordShort, count = MIN_PASSWORD_CHARS));
     }
     let enc = age::Encryptor::with_user_passphrase(password.clone());
     let mut out = Vec::new();
