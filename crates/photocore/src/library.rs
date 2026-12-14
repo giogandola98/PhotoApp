@@ -3677,6 +3677,19 @@ mod tests {
         Library::restore_backup(&root, &name).unwrap();
         let after = Db::open_reader(&root.join("library.db")).unwrap().library_id().unwrap();
         assert_eq!(after, id);
+        // Backup con un identificativo diverso (es. di quando la libreria
+        // era una copia di sicurezza): vale quello attuale.
+        let lib = Library::open(&root).unwrap();
+        let path = lib.backup_catalog("manuale").unwrap();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        drop(lib);
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute("UPDATE meta SET value='altro' WHERE key='library_id'", [])
+            .unwrap();
+        Library::restore_backup(&root, &name).unwrap();
+        let after = Db::open_reader(&root.join("library.db")).unwrap().library_id().unwrap();
+        assert_eq!(after, id);
     }
 
     #[test]
