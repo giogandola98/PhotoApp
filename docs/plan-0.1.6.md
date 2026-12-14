@@ -1,4 +1,4 @@
-# PhotoApp v0.1.6–0.1.12 — piano di implementazione
+# PhotoApp v0.1.6–0.1.14 — piano di implementazione
 
 ## Sottorelease (deciso dall'utente il 2026-12-13)
 
@@ -9,17 +9,27 @@ per pubblicare prima. Ogni sottorelease passa dalla full review obbligatoria
 | Release | Contenuto | Fasi (sezione 12) |
 |---|---|---|
 | 0.1.6 | Catalogo v5, menu Opzioni nativo su tutte le piattaforme, `JobRegistry`; copia di sicurezza su cartella (disco esterno, NAS, cartella cloud) | 1, 2 |
-| 0.1.7 | Copia di sicurezza remota: S3, SFTP, FTP/FTPS, portachiavi, cifratura, ripristino guidato | 3 |
-| 0.1.8 | Modifica di più foto insieme con annulla; stelline e parole chiave (XMP) | 4, 5 |
-| 0.1.9 | Album smart; pipeline di analisi comune, doppioni e foto simili | 6, 7 |
-| 0.1.10 | Ricerca per contenuto (CLIP locale) | 8 |
-| 0.1.11 | Import diretto da iPhone e fotocamere | 9 |
-| 0.1.12 | Ricordi e viaggi; accessibilità (sezione 11) | 10 |
+| 0.1.7 | Correzione della copia su cartella: un originale eliminato resta finché un catalogo conservato lo cita (vedi 2.13) | — |
+| 0.1.8 | Copia di sicurezza remota su S3 (AWS, B2, R2, Wasabi, MinIO), cifratura accesa di default, portachiavi, ripristino guidato, cartella locale cifrata | 3a |
+| 0.1.9 | Copia di sicurezza su SFTP | 3b |
+| 0.1.10 | Modifica di più foto insieme con annulla; stelline e parole chiave (XMP); miglioramento automatico ("bacchetta magica") | 4, 5 |
+| 0.1.11 | Album smart; pipeline di analisi comune, doppioni e foto simili | 6, 7 |
+| 0.1.12 | Ricerca per contenuto (CLIP locale) | 8 |
+| 0.1.13 | Import diretto da iPhone e fotocamere | 9 |
+| 0.1.14 | Ricordi e viaggi; accessibilità (sezione 11) | 10 |
+
+Aggiornato il 2026-12-14 dopo la review del piano (architect, planner,
+security-reviewer): la vecchia 0.1.7 è divisa in S3 (0.1.8) e SFTP (0.1.9),
+la 0.1.7 è la correzione della copia su cartella e le release successive
+slittano di due posizioni. FTP/FTPS esce dal piano (eventualmente più avanti,
+solo FTPS o FTP con cifratura obbligatoria). Da collocare: import e
+sincronizzazione con un server **Immich** (richiesta dell'utente, forma da
+decidere).
 
 La migrazione v5 esce con la 0.1.6 e contiene già le colonne e le tabelle di
 tutte le release successive: resta congelata, le correzioni vanno in una v6.
 L'import da dispositivo su Windows (WPD), prima previsto per la 0.1.7, va
-dopo la 0.1.11.
+dopo la 0.1.13.
 
 Piano scritto con Fable il 2026-12-11 sul codice v0.1.4 + lavoro v0.1.5. Dimensioni di
 crate e modelli sono stime: vanno confermate negli spike indicati.
@@ -31,7 +41,7 @@ crate e modelli sono stime: vanno confermate negli spike indicati.
 | Forma del rilascio | Sottorelease 0.1.6–0.1.12 (vedi sopra); ognuna solo dopo la full review obbligatoria (vedi `CLAUDE.md`) |
 | Backup solo con l'app aperta | Sì, con avvisi quando la copia è vecchia |
 | Rilettura di verifica per SFTP/FTPS | Attiva di default, con l'opzione "fidati del trasferimento (più veloce)"; FTP in chiaro sempre riletto |
-| Import da dispositivo su Windows (WPD) | Rinviato alla 0.1.7. Nella 0.1.6: volumi con DCIM ovunque, iPhone diretto su macOS, gvfs su Linux |
+| Import da dispositivo su Windows (WPD) | Rinviato a dopo la 0.1.13. Nella 0.1.6: volumi con DCIM ovunque, iPhone diretto su macOS, gvfs su Linux |
 | XMP all'export | `dc:subject` = parole chiave vere; album come `Albums|<nome>` con opzione (attiva per Esporta libreria); preferiti come 5 stelle solo se rating 0 e opzione attiva |
 | Modello per la ricerca | CLIP ViT-B/32 + text tower multilingue (int8 se lo spike lo consente), su `tract`, con `candle` come ripiego |
 | Richieste del Portachiavi dopo ogni aggiornamento (firma ad-hoc) | Accettate e documentate |
@@ -241,6 +251,70 @@ Aumento stimato dell'app: circa 5–7 MB. Va misurato.
 
 Stima: circa 20 giorni.
 
+### 2.13 Correzioni dopo la review del piano (2026-12-14)
+
+Valgono sopra quanto scritto nelle sezioni 2.1–2.12, che erano basate sul
+codice della 0.1.4.
+
+**Copia su cartella (0.1.7).** Gli originali spariti si eliminavano dopo 30
+giorni, ma i cataloghi conservati in `backups/` restano fino a 7 settimane: un
+catalogo vecchio poteva citare originali già tolti dalla copia. Ora un
+originale si elimina solo dopo 30 giorni e solo se è sparito prima del
+catalogo conservato più vecchio.
+
+**Motore.**
+- Prima dei backend si ristruttura il motore attorno a un `Layout`
+  (specchio o repository: nomi, marcatore o manifesto, chiusura) e a una
+  trasformazione dei byte (nessuna, zstd, age). Hash in chiaro e hash dei
+  byte inviati restano distinti. I test dello specchio non devono cambiare.
+- `Remote::put` riceve una sorgente di lunghezza nota e riapribile, per
+  riprovare un PUT o una parte e calcolare `Content-MD5` prima dell'invio.
+- Verifica dichiarata dal backend: su S3 `Content-MD5` per PUT e parti più
+  `HEAD` (dimensione e `x-amz-meta-blake3`), senza riscaricare; rilettura
+  completa solo in "Verifica copia" e nel ripristino.
+- Il manifesto del repository ha un nome proprio
+  (`photoapp-repository.json`), distinto dal marcatore dello specchio.
+- Tutto ciò che si scrive sulla destinazione è immutabile: blob, cataloghi,
+  indici e manifesti numerati (`manifest/<seq>.json`, vince il più alto; con
+  `If-None-Match: *` dove il servizio lo supporta).
+- `state.db` passa a v2 con migrazioni a passi (`user_version`): tabella
+  `multipart`, riferimento al portachiavi, chiave pubblica fissata.
+- `photobackup` usa `reqwest` bloccante o un runtime privato, mai dentro un
+  comando Tauri asincrono.
+
+**Sicurezza.**
+- *Autenticità*: chiave pubblica age, `name_key` e parametri KDF si fissano in
+  locale alla configurazione e non si rileggono dal manifesto remoto; un
+  cambio blocca la copia. Manifesto e indici sono autenticati (MAC con una
+  chiave derivata dall'identità) e numerati, così un rollback si nota.
+  Parametri scrypt sotto una soglia minima sono rifiutati.
+- *Cifratura*: accesa di default sulle destinazioni remote, spegnibile solo
+  con una scelta esplicita. I giri automatici cifrano con la sola chiave
+  pubblica; la password serve solo per ripristino e verifica completa.
+  Chiave di recupero = identità age completa, da reinserire per conferma.
+  Identità protetta anche in `keys/<id>.age`, separata dal manifesto.
+- *Ripristino da una destinazione ostile*: catalogo aperto in sola lettura con
+  `trusted_schema=OFF`, `integrity_check` e schema atteso (niente trigger,
+  viste o tabelle virtuali sconosciute); nomi solo `[0-9a-f]{64}`; tetti alla
+  dimensione decompressa e confronto con l'indice; BLAKE3 di ogni blob.
+  Il ripristino copia sempre in una cartella nuova, anche dallo specchio.
+- *Destinazione compromessa*: rilevare versioning od Object Lock sul bucket e
+  avvisare se mancano; documentare una policy IAM senza `DeleteObject`;
+  non sovrascrivere mai un oggetto esistente.
+- *Segreti*: passano solo dall'interfaccia a Rust e non tornano mai indietro
+  (le letture restituiscono `has_secret`); tipi che non si stampano e si
+  azzerano; errori ripuliti da URL firmati, credenziali e query string prima
+  di `last_error` e dei log, con un test dedicato. Niente redirect verso
+  endpoint personalizzati.
+- *Linux senza Secret Service*: stato visibile "in attesa della password",
+  mai un file in chiaro.
+- *SFTP (0.1.9)*: impronta della chiave del server mostrata e confermata al
+  primo collegamento, cambio bloccante; eccezione per RUSTSEC-2023-0071
+  motivata in `cargo audit` oppure `russh` senza RSA.
+
+**Rimandati.** Ripresa multipart dei file cifrati (per ora si ricomincia il
+file), compattazione automatica dell'indice, rilettura a campione programmata.
+
 ## 3. Funzione 2 — Menu Opzioni
 - **Menu nativo** su tutte le piattaforme:
   - macOS: la struttura attuale più Opzioni;
@@ -379,7 +453,7 @@ Stima: 5 giorni.
   - **Flusso**: lista, selezione, staging sul volume della libreria, `import_items`, pulizia dello staging.
   - **Limiti**: niente "elimina dal dispositivo"; le foto che stanno solo su iCloud non sono raggiungibili, e va detto.
 - **Linux**: mount gvfs (`gphoto2:`, `mtp:`, `afc:`), senza garanzie.
-- **Windows WPD**: nella 0.1.7.
+- **Windows WPD**: dopo la 0.1.13.
 - **File**: `src-tauri/src/devices/`, `src/devices.ts`.
 
 Stima: 7,5 giorni.
@@ -422,7 +496,8 @@ Stima: 4 giorni.
 |---|---|---|---|
 | 1 | Menu Opzioni, punti di aggancio, v5, `JobRegistry`, `menu-action` | v0.1.5 | 3 |
 | 2 | Copia di sicurezza: motore, specchio, cartelle cloud, pianificazione, stato, attesa sulle eliminazioni, `photoctl backup` | 1 | 7 |
-| 3 | Copia di sicurezza: S3, SFTP, FTP/FTPS, portachiavi, cifratura, ripristino | 2 | 13 |
+| 3a | Copia di sicurezza: ristrutturazione del motore, S3, cifratura, portachiavi, ripristino, cartella cifrata | 2 | 16 |
+| 3b | Copia di sicurezza su SFTP | 3a | 3 |
 | 4 | Modifica di più foto e annulla | 1 | 5 |
 | 5 | Stelline e parole chiave | 1 | 5 |
 | 6 | Album smart | 1 (e 5 per stelline e parole chiave) | 4 |

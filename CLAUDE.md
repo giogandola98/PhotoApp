@@ -78,4 +78,4 @@ non è attivo, attivarlo con `/caveman`.
 - Compilare con `CARGO_INCREMENTAL=0`. Il disco della macchina di sviluppo è
   piccolo: niente copie del repo (usare `git worktree`) e pulire ciò che si genera.
 - Non provare mai sulla libreria reale dell'utente: usare librerie di prova.
-- Piano delle prossime versioni (sottorelease 0.1.6–0.1.12): `docs/plan-0.1.6.md`.
+- Piano delle prossime versioni (sottorelease 0.1.6–0.1.14): `docs/plan-0.1.6.md`.
