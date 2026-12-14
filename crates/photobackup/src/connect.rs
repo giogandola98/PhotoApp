@@ -68,6 +68,11 @@ pub fn s3_config(d: &Destination) -> Result<S3Config> {
         .context("configurazione S3 non valida")
 }
 
+/// Client S3 di una destinazione configurata (solo il segreto S3).
+fn s3_remote(d: &Destination, secrets: &dyn Secrets) -> Result<S3Remote> {
+    S3Remote::new(&s3_config(d)?, &secret(secrets, &d.id, SecretKind::S3)?)
+}
+
 /// Destinazione e formato di una destinazione configurata.
 pub fn open(d: &Destination, secrets: &dyn Secrets) -> Result<(Arc<dyn Remote>, Layout)> {
     let keys = |d: &Destination| -> Result<Option<Keys>> {
@@ -82,11 +87,7 @@ pub fn open(d: &Destination, secrets: &dyn Secrets) -> Result<(Arc<dyn Remote>, 
             let k = keys(d)?.context("cartella cifrata senza chiave")?;
             Ok((Arc::new(FsRemote::new(path_of(d)?)), Layout::Repository(Some(k))))
         }
-        S3 => {
-            let cfg = s3_config(d)?;
-            let remote = S3Remote::new(&cfg, &secret(secrets, &d.id, SecretKind::S3)?)?;
-            Ok((Arc::new(remote), Layout::Repository(keys(d)?)))
-        }
+        S3 => Ok((Arc::new(s3_remote(d, secrets)?), Layout::Repository(keys(d)?))),
         k => bail!("tipo di destinazione sconosciuto: {k}"),
     }
 }
@@ -97,7 +98,7 @@ pub fn remote(d: &Destination, secrets: &dyn Secrets) -> Result<Arc<dyn Remote>>
         FOLDER | FOLDER_ENCRYPTED => Ok(Arc::new(FsRemote::new(path_of(d)?))),
         // Solo il segreto S3: il ripristino non ha bisogno della chiave
         // locale (che può mancare), sblocca con la password.
-        S3 => Ok(Arc::new(S3Remote::new(&s3_config(d)?, &secret(secrets, &d.id, SecretKind::S3)?)?)),
+        S3 => Ok(Arc::new(s3_remote(d, secrets)?)),
         _ => Ok(open(d, secrets)?.0),
     }
 }

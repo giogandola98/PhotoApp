@@ -26,7 +26,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 /// Dimensione delle parti nei caricamenti grandi (fino a 10 000 parti:
-/// oggetti fino a 160 GB).
+/// oggetti fino a circa 156 GiB).
 pub const PART: usize = 16 << 20;
 /// Validità delle firme: ogni richiesta parte subito.
 const SIGN_FOR: Duration = Duration::from_secs(3600);
@@ -501,7 +501,10 @@ fn protected_from(versioning: Option<&str>, lock: Option<&str>) -> Option<bool> 
 
 impl S3Remote {
     /// Protezione del bucket dalle eliminazioni: con versioning od Object
-    /// Lock, chi ottiene le chiavi di accesso non può cancellare la copia.
+    /// Lock una cancellazione con le sole chiavi della copia si può
+    /// recuperare. Non è una garanzia: chi ha i permessi sulle versioni
+    /// cancella comunque, e Object Lock senza conservazione predefinita non
+    /// protegge (da controllare, vedi il piano).
     pub fn protection(&self) -> Option<bool> {
         let get = |q: &'static str| -> Option<String> {
             let mut a = actions::GetObject::new(&self.bucket, Some(&self.creds), "");

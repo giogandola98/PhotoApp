@@ -110,6 +110,11 @@ pub struct Report {
 struct WorkMarker {
     library_id: String,
     seq: u64,
+    /// Catalogo e copie di lavoro ancora da aggiornare a questo manifesto
+    /// (ripresa dopo altri giri della copia, non ancora finita): resta vero
+    /// anche se il ripristino si interrompe di nuovo.
+    #[serde(default)]
+    refresh: bool,
 }
 
 /// La chiave dal file di recupero (o la chiave da sola).
@@ -248,7 +253,7 @@ fn download(
     cancel: &AtomicBool,
 ) -> Result<File> {
     check_rel(name)?;
-    let (n, h) = {
+    let h = {
         let mut w = Hashing {
             inner: BufWriter::new(&mut file),
             hasher: blake3::Hasher::new(),
@@ -258,9 +263,8 @@ fn download(
         };
         remote.get(name, &mut w)?;
         w.flush()?;
-        (w.n, w.hasher.finalize().to_hex().to_string())
+        w.hasher.finalize().to_hex().to_string()
     };
-    let _ = n;
     if h != hash {
         bail!("{}: {name}", photocore::tr!(BackupVerifyFailed));
     }
@@ -346,7 +350,9 @@ fn prepare_target(target: &Path, marker: &WorkMarker) -> Result<Resume> {
         .ok()
         .and_then(|b| serde_json::from_slice::<WorkMarker>(&b).ok());
     let resume = match current {
-        Some(c) if c == *marker => return Ok(Resume::Same),
+        Some(c) if c.library_id == marker.library_id && c.seq == marker.seq => {
+            return Ok(if c.refresh { Resume::Newer } else { Resume::Same });
+        }
         Some(c) if c.library_id == marker.library_id => Resume::Newer,
         _ => {
             // Mai scrivere dentro una libreria o una cartella con altri file
@@ -362,8 +368,17 @@ fn prepare_target(target: &Path, marker: &WorkMarker) -> Result<Resume> {
         }
     };
     fs::create_dir_all(&work)?;
-    write_atomic(&work.join(WORK_MARKER), &mut serde_json::to_vec(marker)?.as_slice(), 1 << 20)?;
+    let m = WorkMarker {
+        refresh: resume == Resume::Newer,
+        ..marker.clone()
+    };
+    write_marker(&work, &m)?;
     Ok(resume)
+}
+
+fn write_marker(work: &Path, m: &WorkMarker) -> Result<()> {
+    write_atomic(&work.join(WORK_MARKER), &mut serde_json::to_vec(m)?.as_slice(), 1 << 20)?;
+    Ok(())
 }
 
 /// Oggetti di un catalogo che eseguono codice: trigger, viste e tabelle
@@ -511,6 +526,7 @@ pub fn restore(
         &WorkMarker {
             library_id: src.library_id.clone(),
             seq: src.head.seq,
+            refresh: false,
         },
     )?;
     let work = target.join(WORK_DIR);
@@ -634,6 +650,7 @@ pub fn restore(
     // 4. Copie di lavoro degli editor esterni. Su una ripresa dopo altri giri
     // si riscaricano tutte: possono essere cambiate.
     let total = edits.len() as u64;
+    let mut edits_failed = false;
     for (i, (e, dest)) in edits.iter().enumerate() {
         if cancelled() {
             rep.cancelled = true;
@@ -675,8 +692,24 @@ pub fn restore(
                 rep.cancelled = true;
                 return Ok(rep);
             }
-            Step::Failed => rep.failed.push(e.name.clone()),
+            Step::Failed => {
+                rep.failed.push(e.name.clone());
+                edits_failed = true;
+            }
         }
+    }
+
+    // Catalogo e copie di lavoro aggiornati: una ripresa non li riscarica
+    // (una copia di lavoro non scaricata può essere quella vecchia).
+    if resume == Resume::Newer && !edits_failed {
+        write_marker(
+            &work,
+            &WorkMarker {
+                library_id: src.library_id.clone(),
+                seq: src.head.seq,
+                refresh: false,
+            },
+        )?;
     }
 
     // 5. Verifica completa: ogni originale contro il suo hash.
@@ -786,6 +819,42 @@ mod tests {
     }
 
     #[test]
+    fn views_and_commented_virtual_tables_are_refused_and_negative_sizes_too() {
+        for sql in [
+            "create/**/virtual table x using fts5(a);",
+            "CREATE VIEW v AS SELECT 1;",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = dir.path().join("library.db");
+            drop(photocore::db::Db::open(&db).unwrap());
+            rusqlite::Connection::open(&db).unwrap().execute_batch(sql).unwrap();
+            assert!(check_catalog(&db, dir.path(), false).is_err(), "{sql}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("library.db");
+        drop(photocore::db::Db::open(&db).unwrap());
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute(
+                "INSERT INTO blobs (hash, codec, orig_size, stored_size) VALUES (?1, 'raw', 1, -1)",
+                ["ab".repeat(32)],
+            )
+            .unwrap();
+        assert!(catalog_blobs(&db).is_err());
+    }
+
+    #[test]
+    fn a_download_larger_than_expected_is_refused() {
+        use crate::remote::fake::FakeRemote;
+        let r = FakeRemote::default();
+        r.put("x", &mut &[7u8; 100][..]).unwrap();
+        let h = blake3::hash(&[7u8; 100]).to_hex().to_string();
+        let no = AtomicBool::new(false);
+        assert!(download(&r, "x", &h, 99, tempfile::tempfile().unwrap(), &no).is_err());
+        assert!(download(&r, "x", &h, 100, tempfile::tempfile().unwrap(), &no).is_ok());
+    }
+
+    #[test]
     fn a_folder_with_only_system_files_counts_as_empty() {
         let dir = tempfile::tempdir().unwrap();
         let t = dir.path().join("T");
@@ -795,19 +864,26 @@ mod tests {
         let m = WorkMarker {
             library_id: "lib".into(),
             seq: 3,
+            refresh: false,
         };
         assert_eq!(prepare_target(&t, &m).unwrap(), Resume::Same);
         // Stessa libreria, manifesto più nuovo: si riprende.
         let newer = WorkMarker {
             library_id: "lib".into(),
             seq: 7,
+            refresh: false,
         };
         assert_eq!(prepare_target(&t, &newer).unwrap(), Resume::Newer);
+        // Interrotto prima di aver aggiornato catalogo e copie di lavoro:
+        // la ripresa li aggiorna ancora.
+        assert_eq!(prepare_target(&t, &newer).unwrap(), Resume::Newer);
+        write_marker(&t.join(WORK_DIR), &newer).unwrap();
         assert_eq!(prepare_target(&t, &newer).unwrap(), Resume::Same);
         // Un'altra libreria no.
         let other = WorkMarker {
             library_id: "altra".into(),
             seq: 7,
+            refresh: false,
         };
         fs::write(t.join("library.db"), b"x").unwrap();
         assert_eq!(crate::engine::error_code(&prepare_target(&t, &other).unwrap_err()), "not_empty");

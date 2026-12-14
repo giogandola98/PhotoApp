@@ -19,7 +19,8 @@
 //!   non va a sostituire nulla) e si rilegge dopo averlo scritto; si
 //!   registra come copiato solo dopo che è durevole sulla destinazione;
 //! - un originale che non è più nella libreria si cancella dalla copia solo
-//!   dopo 30 giorni, mai finché il file è ancora sul disco locale, mai in un
+//!   dopo 30 giorni e se è sparito prima del catalogo conservato più vecchio
+//!   (vedi `apply_deletes`), mai finché il file è ancora sul disco locale, mai in un
 //!   giro con originali rovinati, e mai troppi in una volta senza conferma;
 //! - una volta al giorno si controlla che i file creduti copiati ci siano
 //!   ancora sulla destinazione (con la dimensione giusta).
@@ -251,14 +252,14 @@ impl std::fmt::Display for BackupError {
 }
 impl std::error::Error for BackupError {}
 
-/// Codice per l'interfaccia di un errore del giro: quello di
-/// [`BackupError`] se c'è, altrimenti il testo dell'errore.
 /// L'errore dice che la destinazione non risponde più (disco scollegato,
 /// rete caduta).
 pub fn is_unreachable(e: &anyhow::Error) -> bool {
     matches!(e.downcast_ref::<BackupError>(), Some(BackupError::Unreachable))
 }
 
+/// Codice per l'interfaccia di un errore del giro: quello di
+/// [`BackupError`] se c'è, altrimenti il testo dell'errore.
 pub fn error_code(e: &anyhow::Error) -> String {
     match e.downcast_ref::<BackupError>() {
         Some(b) => b.code().to_string(),
@@ -1185,6 +1186,14 @@ fn run_inner(
         .collect();
     let mut refused_names = 0;
     let mut edits_written = 0u64;
+    // Giro breve nel repository: le copie di lavoro segnate come fatte
+    // devono arrivare anche nell'indice. Se il giro si ferma prima, il
+    // segno del catalogo tolto fa sì che il prossimo giro sia completo (e
+    // scriva indice e manifesto); si rimette dopo il manifesto.
+    let had_edits = !todo_edits.is_empty();
+    if quick && !layout.is_mirror() && had_edits {
+        state.set_catalog_mark(&dest.id, None)?;
+    }
     for (i, (rel, name, path, stamp)) in todo_edits.iter().enumerate() {
         if cancelled() {
             return Ok(Outcome::Cancelled(rep.clone()));
@@ -1291,12 +1300,24 @@ fn run_inner(
     // ne ha copiate, o che ha eliminato qualcosa, scrive indice e manifesto
     // nuovi (altrimenti l'indice avrebbe impronte vecchie).
     if !closed && !layout.is_mirror() && (edits_written > 0 || rep.deleted > deleted_before) {
-        let (name, sent) = write_index(state, dest, layout, remote, cancel)?;
-        marker.index = Some(name);
-        marker.index_hash = Some(sent);
-        marker.complete = rep.is_complete();
-        marker.updated_at = now();
-        write_marker(&mut marker)?;
+        let res = (|| -> Result<()> {
+            let (name, sent) = write_index(state, dest, layout, remote, cancel)?;
+            marker.index = Some(name);
+            marker.index_hash = Some(sent);
+            marker.complete = rep.is_complete();
+            marker.updated_at = now();
+            write_marker(&mut marker)
+        })();
+        if let Err(e) = res {
+            // Il prossimo giro è completo e riscrive l'indice.
+            if let Err(e2) = state.set_catalog_mark(&dest.id, None) {
+                log::warn!("segno del catalogo non azzerato: {e2:#}");
+            }
+            return Err(e);
+        }
+    }
+    if quick && !layout.is_mirror() && had_edits && marker.complete {
+        state.set_catalog_mark(&dest.id, Some(mark.as_str()))?;
     }
 
     // 10. Conservazione dei cataloghi nella copia.
@@ -2751,6 +2772,14 @@ mod tests {
         let other = crate::connect::recovery_file(&other, "x");
         let other = crate::restore::Credential::RecoveryKey(other);
         assert_eq!(error_code(&crate::restore::open(&r, Some(&other), None).err().unwrap()), "wrong_password");
+        // Destinazione configurata: la copia deve dichiarare la chiave fissata.
+        let (stranger, _) = crate::crypto::Keys::generate();
+        assert_eq!(
+            error_code(&crate::restore::open(&r, Some(&password()), Some(&stranger.recipient())).err().unwrap()),
+            "key_changed"
+        );
+        let Layout::Repository(Some(k)) = &l else { unreachable!() };
+        assert!(crate::restore::open(&r, Some(&password()), Some(&k.recipient())).is_ok());
         // Con la password.
         let t1 = f._dir.path().join("R1");
         let rep = restore_into(&r, &password(), &t1);
@@ -2852,6 +2881,73 @@ mod tests {
         assert_eq!(rep.edits, 2);
         assert_eq!(std::fs::read(target.join("edits").join("a.tif")).unwrap(), b"seconda versione, piu lunga");
         assert_eq!(std::fs::read(target.join("edits").join("b.tif")).unwrap(), b"nuova");
+    }
+
+    #[test]
+    fn a_quick_run_that_cannot_write_the_index_makes_the_next_run_full() {
+        use std::sync::atomic::Ordering;
+        let f = fixture(2);
+        let r = FakeRemote::default();
+        let (l, id) = encrypted();
+        init(&f, &l, &id, &r);
+        let edits = f.lib.root.join("edits");
+        std::fs::create_dir_all(&edits).unwrap();
+        std::fs::write(edits.join("a.tif"), b"prima").unwrap();
+        complete(go_as(&f, &l, &r, Options::default()).unwrap());
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(edits.join("a.tif"), b"seconda versione").unwrap();
+        // La copia di lavoro arriva, l'indice no.
+        r.fail_after_puts.store(r.puts.load(Ordering::SeqCst) + 1, Ordering::SeqCst);
+        assert!(go_as(&f, &l, &r, Options::default()).is_err());
+        r.fail_after_puts.store(0, Ordering::SeqCst);
+        let rep = complete(go_as(&f, &l, &r, Options::default()).unwrap());
+        assert!(!rep.quick, "dopo un indice non scritto il giro è completo");
+        let target = f._dir.path().join("R");
+        let rep = restore_into(&r, &password(), &target);
+        assert!(rep.failed.is_empty(), "{:?}", rep.failed);
+        assert_eq!(std::fs::read(target.join("edits").join("a.tif")).unwrap(), b"seconda versione");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_never_deletes_an_original_it_cannot_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = fixture(2);
+        let r = FakeRemote::default();
+        let (l, id) = encrypted();
+        init(&f, &l, &id, &r);
+        complete(go_as(&f, &l, &r, Options::default()).unwrap());
+        let target = f._dir.path().join("R");
+        let src = crate::restore::open(&r, Some(&password()), None).unwrap();
+        // Primo tentativo annullato dopo il catalogo e gli originali: la
+        // ripresa trova i file al loro posto e li verifica.
+        let cancel = AtomicBool::new(false);
+        let rep = crate::restore::restore(&r, &src, &target, &cancel, &mut |p| {
+            if p.phase == crate::restore::Phase::Verify {
+                cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        })
+        .unwrap();
+        assert!(rep.cancelled);
+        let h = hashes(&f).remove(0);
+        let path = target.join("originals").join(&h[..2]).join(&h);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&path).is_ok() {
+            // Eseguito come root: i permessi non fermano la lettura.
+            return;
+        }
+        let rep = crate::restore::restore(&r, &src, &target, &AtomicBool::new(false), &mut |_| {}).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(rep.failed, vec![h.clone()]);
+        assert!(path.exists(), "un file illeggibile non si cancella");
+        // Byte sbagliati invece sì: al tentativo dopo si riscarica.
+        std::fs::write(&path, vec![0u8; std::fs::metadata(&path).unwrap().len() as usize]).unwrap();
+        let rep = crate::restore::restore(&r, &src, &target, &AtomicBool::new(false), &mut |_| {}).unwrap();
+        assert_eq!(rep.failed, vec![h.clone()]);
+        assert!(!path.exists());
+        let rep = crate::restore::restore(&r, &src, &target, &AtomicBool::new(false), &mut |_| {}).unwrap();
+        assert!(rep.failed.is_empty());
+        assert_restored(&f, &target);
     }
 
     #[test]
