@@ -554,9 +554,11 @@ async fn open_library(
         let p = p.clone();
         let app = app.clone();
         move || {
-            let lib = Library::open(&p)?;
+            // Prima di aprire: la libreria da aprire può essere la copia di
+            // sicurezza su cui un giro sta scrivendo (aprirla la stacca e il
+            // giro sostituirebbe il catalogo sotto la nuova libreria).
             stop_background(&app);
-            anyhow::Ok(lib)
+            Library::open(&p)
         }
     })
     .await

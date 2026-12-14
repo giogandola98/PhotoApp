@@ -77,6 +77,10 @@ class App {
   private backupLine = "";
   /** Copia di sicurezza troppo vecchia: avviso nella barra laterale. */
   private backupWarn = "";
+  /** Rilegge lo stato della copia di sicurezza (impostata in `start`). */
+  private refreshBackup: () => void = () => {};
+  /** Libreria per cui lo stato della copia è stato letto. */
+  private backupFor: string | null = null;
   private appleP?: Promise<string | null>;
 
   async start() {
@@ -123,12 +127,14 @@ class App {
         this.renderSidebarFooter();
       }).catch((e) => {
         if (n !== backupSeq) return;
-        // Stato illeggibile: lo si dice, invece di tacere l'avviso.
-        console.error("stato della copia di sicurezza", e);
-        this.backupWarn = t("bk.stateFailed");
+        // Nessuna libreria aperta: niente da dire sulla copia.
+        // Altrimenti stato illeggibile: lo si dice, invece di tacere l'avviso.
+        if (this.info) console.error("stato della copia di sicurezza", e);
+        this.backupWarn = this.info ? t("bk.stateFailed") : "";
         this.renderSidebarFooter();
       });
     };
+    this.refreshBackup = () => void backupState();
     api.onBackupProgress((p) => {
       if (!backupRunning) { void backupState(); return; }
       this.backupLine = progressLine(p);
@@ -411,6 +417,15 @@ class App {
   /** Nuove informazioni sulla libreria: statistiche e, se la cache è cambiata, immagini. */
   private setInfo(i: LibraryInfo | null) {
     this.info = i;
+    // Un'altra libreria (o la prima aperta): il suo stato della copia, non
+    // quello della precedente.
+    const path = i?.path ?? null;
+    if (path !== this.backupFor) {
+      this.backupFor = path;
+      this.backupWarn = "";
+      this.backupLine = "";
+      this.refreshBackup();
+    }
     this.renderSidebarFooter();
     // api.libraryInfo() ha già aggiornato il token delle immagini: la griglia le richiede.
     if (this.epochSeen !== -1 && this.epochSeen !== media.epoch) this.grid.render();

@@ -191,6 +191,25 @@ impl State {
         self.meta("writer")?.context("writer")
     }
 
+    /// Numero dell'ultimo marcatore scritto da qui su `dest` (0 se mai).
+    /// Una copia della cartella della libreria ha lo stesso `writer`: questo
+    /// numero, che il marcatore porta con sé e cresce a ogni scrittura, è ciò
+    /// che la tradisce quando l'altra copia scrive sulla stessa destinazione.
+    pub fn marker_seq(&self, dest: &str) -> Result<u64> {
+        Ok(self
+            .meta(&format!("seq:{dest}"))?
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0))
+    }
+
+    pub fn set_marker_seq(&self, dest: &str, seq: u64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO meta(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![format!("seq:{dest}"), seq.to_string()],
+        )?;
+        Ok(())
+    }
+
     pub fn add_destination(
         &self,
         kind: &str,

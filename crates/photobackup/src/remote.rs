@@ -88,6 +88,9 @@ pub struct FsRemote {
     root: PathBuf,
     /// Cartelle con file scritti da `put_batched` dopo l'ultima barriera.
     dirty: Mutex<HashSet<PathBuf>>,
+    /// La cartella della copia c'era (o è stata creata) durante questo giro:
+    /// se poi sparisce, il disco è stato scollegato e non va ricreata.
+    root_seen: std::sync::atomic::AtomicBool,
 }
 
 /// Prefisso dei file temporanei: comincia con ".tmp" così chi apre la copia
@@ -135,12 +138,39 @@ impl FsRemote {
         Self {
             root: root.into(),
             dirty: Mutex::new(HashSet::new()),
+            root_seen: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// La cartella della copia c'è, o la si crea (non ricorsivamente) se la
+    /// cartella che la contiene esiste. Se c'era ed è sparita a metà giro
+    /// (disco o NAS scollegato, punto di montaggio vuoto) non si ricrea:
+    /// tutto il resto finirebbe sul disco di sistema.
+    fn ensure_root(&self) -> Result<()> {
+        use std::sync::atomic::Ordering;
+        if self.root.is_dir() {
+            self.root_seen.store(true, Ordering::Relaxed);
+            return Ok(());
+        }
+        let parent_ok = self.root.parent().is_some_and(|p| p.is_dir());
+        if self.root_seen.load(Ordering::Relaxed) || !parent_ok {
+            log::info!("{} sparita durante il giro", self.root.display());
+            return Err(crate::engine::BackupError::Unreachable.into());
+        }
+        match fs::create_dir(&self.root) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.into()),
+        }
+        self.root_seen.store(true, Ordering::Relaxed);
+        Ok(())
     }
 
     fn write(&self, path: &str, src: &mut dyn Read, batched: bool) -> Result<(u64, String)> {
         let dest = self.path(path)?;
         let dir = dest.parent().context("cartella")?;
+        // Solo sotto una cartella della copia che esiste già: vedi `ensure_root`.
+        self.ensure_root()?;
         fs::create_dir_all(dir)?;
         let mut tmp = tempfile::Builder::new()
             .prefix(TEMP_PREFIX)
@@ -345,6 +375,8 @@ pub mod fake {
         pub corrupt_put_at: AtomicUsize,
         /// Dopo quante scritture riuscite le altre falliscono (0 = mai).
         pub fail_after_puts: AtomicUsize,
+        /// Le eliminazioni falliscono (file bloccato o in sola lettura).
+        pub fail_deletes: AtomicBool,
         pub puts: AtomicUsize,
         pub deletes: AtomicUsize,
         pub barriers: AtomicUsize,
@@ -441,6 +473,9 @@ pub mod fake {
         }
         fn delete(&self, path: &str) -> Result<()> {
             self.up()?;
+            if self.fail_deletes.load(Ordering::SeqCst) {
+                anyhow::bail!("accesso negato");
+            }
             self.files.lock().unwrap().remove(path);
             self.deletes.fetch_add(1, Ordering::SeqCst);
             Ok(())
@@ -505,5 +540,22 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let r = FsRemote::new(dir.path().join("Disco/L.photoapp"));
         assert!(r.probe().is_err());
+    }
+
+    #[test]
+    fn fs_copy_folder_not_recreated_if_it_vanishes_mid_run() {
+        // Disco scollegato a metà giro: resta il punto di montaggio vuoto.
+        let dir = tempfile::tempdir().unwrap();
+        let mount = dir.path().join("nas");
+        fs::create_dir_all(&mount).unwrap();
+        let r = FsRemote::new(mount.join("L.photoapp"));
+        r.put("originals/ab/x", &mut &b"ciao"[..]).unwrap();
+        fs::remove_dir_all(mount.join("L.photoapp")).unwrap();
+        let err = r.put("originals/cd/y", &mut &b"ciao"[..]).unwrap_err();
+        assert!(matches!(
+            err.downcast_ref::<crate::engine::BackupError>(),
+            Some(crate::engine::BackupError::Unreachable)
+        ));
+        assert!(!mount.join("L.photoapp").exists());
     }
 }
