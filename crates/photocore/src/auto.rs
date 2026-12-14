@@ -6,7 +6,8 @@
 //!
 //! I valori restano prudenti: una scena volutamente scura (notte) o chiara
 //! (neve) non si porta del tutto alla luminosità media, e il bilanciamento
-//! del bianco si corregge solo se nella foto ci sono abbastanza zone neutre.
+//! del bianco si corregge solo se nella foto ci sono abbastanza zone quasi
+//! grigie e la dominante è leggera (una luce colorata forte è voluta).
 
 use crate::edits::{pixel, to_lin, Adjustments, Params};
 use image::RgbImage;
@@ -191,8 +192,8 @@ impl Sampler {
                 if neutral_only {
                     let g = [c[0] * gain[0], c[1] * gain[1], c[2] * gain[2]];
                     let (hi, lo) = (g[0].max(g[1]).max(g[2]), g[0].min(g[1]).min(g[2]));
-                    // In lineare: "neutro" vuol dire canali entro il 35%.
-                    if hi <= 0.0 || (hi - lo) > hi * 0.35 {
+                    // In lineare: "quasi grigio" vuol dire canali entro il 30%.
+                    if hi <= 0.0 || (hi - lo) > hi * 0.30 {
                         continue;
                     }
                 }
@@ -211,9 +212,13 @@ impl Sampler {
         if !ok(r / g) || !ok(b / g) {
             return (0.0, 0.0);
         }
-        let (r, g, b) = match mean([g / r, 1.0, g / b], true) {
+        // La dominante si misura solo sui punti che sono già quasi grigi così
+        // come sono (non dopo una correzione presa dalla media, che renderebbe
+        // "neutra" una scena tutta di un colore). Senza abbastanza punti così
+        // (prato, fogliame, mare) non si corregge niente.
+        let (r, g, b) = match mean([1.0; 3], true) {
             ([r, g, b], n) if n >= self.px.len() / 50 && r > 0.0 && g > 0.0 && b > 0.0 => (r, g, b),
-            _ => (r, g, b),
+            _ => return (0.0, 0.0),
         };
         // Guadagni dell'editor: rosso 1+0.25·T, blu 1−0.25·T, verde 1−0.2·N.
         let t = 4.0 * (b - r) / (r + b);
@@ -367,8 +372,12 @@ mod tests {
 
     #[test]
     fn a_blue_cast_is_warmed_a_neutral_photo_is_left_alone() {
-        let blue = auto(&scene(0.9, [0.85, 0.95, 1.1]));
+        // Dominante leggera (fotocamera con bilanciamento un po' sbagliato).
+        let blue = auto(&scene(0.9, [0.92, 0.97, 1.06]));
         assert!(blue.temp > 5.0, "{blue:?}");
+        // Dominante forte: luce colorata voluta, resta.
+        let strong = auto(&scene(0.9, [0.8, 0.95, 1.15]));
+        assert_eq!(strong.temp, 0.0, "{strong:?}");
         let neutral = auto(&scene(0.9, [1.0, 1.0, 1.0]));
         assert!(neutral.temp.abs() <= 6.0 && neutral.tint.abs() <= 6.0, "{neutral:?}");
     }
@@ -377,6 +386,15 @@ mod tests {
     fn a_strongly_colored_scene_keeps_its_color() {
         // Tramonto: tutto arancione, nessuna zona neutra.
         let img = RgbImage::from_fn(100, 100, |x, _| Rgb([200, 90 + (x % 40) as u8, 20]));
+        let a = auto(&img);
+        assert_eq!((a.temp, a.tint), (0.0, 0.0), "{a:?}");
+    }
+
+    #[test]
+    fn foliage_without_grays_is_not_turned_magenta() {
+        // Prato o fogliame: verde in tutti i toni, dentro i limiti 0,55–1,8
+        // ma senza nessun punto grigio. Non è una dominante da togliere.
+        let img = scene(0.9, [0.7, 1.0, 0.6]);
         let a = auto(&img);
         assert_eq!((a.temp, a.tint), (0.0, 0.0), "{a:?}");
     }

@@ -652,9 +652,11 @@ gli originali non si toccano mai.
   immagine da cui parte l'editor, ridotta), misurate con la stessa formula
   dei cursori (`edits::pixel`, identica allo shader WebGL). Si misura solo la
   parte che resta con rotazione, raddrizzamento e ritaglio.
-- **Bilanciamento del bianco**: media dei grigi sui toni medi, saltata se la
-  dominante è troppo forte per essere un errore (tramonti, luci colorate),
-  poi raffinata sui punti che dopo la correzione sono neutri.
+- **Bilanciamento del bianco**: dominante misurata solo sui punti già quasi
+  grigi così come sono (canali entro il 30% in lineare); senza abbastanza
+  punti così (prato, fogliame, mare, tramonti) non si corregge niente. Si
+  corregge quindi solo una dominante leggera, e in parte: una luce colorata
+  forte è voluta e resta.
 - **Esposizione**: cambia solo se la mediana è fuori da 0,36–0,6 (sotto si
   porta a 0,45, sopra si scurisce fino a 0,6), con un limite per non bruciare
   le luci; ±2 stop al massimo. Poi luci, ombre, bianchi, neri, contrasto e
