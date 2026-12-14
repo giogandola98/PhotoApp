@@ -7,6 +7,7 @@ pub mod engine;
 pub mod layout;
 pub mod location;
 pub mod remote;
+pub mod s3;
 pub mod state;
 
 pub use engine::{error_code, run, run_with, BackupError, Options, Outcome, Progress, Report};
