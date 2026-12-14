@@ -13,5 +13,8 @@ pub mod state;
 
 pub use engine::{error_code, run, run_with, BackupError, Options, Outcome, Progress, Report};
 pub use layout::Layout;
+/// Tipi dei segreti e delle chiavi, per chi chiama.
+pub use age;
+pub use age::secrecy;
 pub use remote::{FsRemote, Remote};
 pub use state::{Destination, RunEnd, State};

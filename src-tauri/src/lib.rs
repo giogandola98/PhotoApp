@@ -5,6 +5,7 @@ mod editors;
 mod faces;
 mod geocode;
 mod jobs;
+mod keychain;
 mod media;
 mod menu;
 mod share;
@@ -1700,6 +1701,7 @@ pub fn run() {
             faces::set_face_person,
             backup::backup_destinations,
             backup::backup_add_folder,
+            backup::backup_add_remote,
             backup::backup_remove,
             backup::backup_set_enabled,
             backup::backup_set_cloud,

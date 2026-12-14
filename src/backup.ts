@@ -1,8 +1,10 @@
 // Copia di sicurezza: elenco delle destinazioni con il loro stato, aggiunta
-// di una cartella o di un disco, azioni (copia ora, sospendi, rimuovi) e
-// conferme richieste dal motore (subentro, eliminazioni sospese).
+// di una cartella o di un disco, di una cartella cifrata o di un bucket S3,
+// azioni (copia ora, sospendi, rimuovi) e conferme richieste dal motore
+// (subentro, eliminazioni sospese). Password e chiavi vanno solo verso Rust,
+// che le tiene nel portachiavi del sistema: nessun comando le restituisce.
 import { open } from "@tauri-apps/plugin-dialog";
-import { api, h, fmtInt, type BackupDest, type BackupProgress } from "./api";
+import { api, h, fmtInt, type BackupDest, type BackupProgress, type NewRemote, type S3Config } from "./api";
 import { dialog } from "./dialog";
 import { errorText } from "./errors";
 import { locale, t } from "./i18n";
@@ -25,7 +27,14 @@ const ERROR_KEYS = {
   library_changed: "bk.errLibraryChanged",
   damaged: "bk.errDamaged",
   incomplete: "bk.errIncomplete",
+  key_changed: "bk.errKeyChanged",
+  needs_setup: "bk.errNeedsSetup",
+  secret_missing: "bk.errSecretMissing",
+  wrong_password: "bk.errWrongPassword",
 } as const;
+
+/** Lunghezza minima della password della copia (come photobackup::crypto). */
+const MIN_PASSWORD = 10;
 
 function errorLine(e: string): string {
   // hasOwnProperty e non Object.hasOwn: WebKit di macOS 11-12 non aggiornati.
@@ -101,13 +110,179 @@ function destRow(d: BackupDest, refresh: (p: Promise<BackupDest[]>, reload?: boo
       if (await dialog.confirm(t("bk.removeQ"), t("bk.removeMsg", { name: d.name }), t("common.remove"), true)) refresh(api.backupRemove(d.id));
     }),
   );
+  const s3 = d.config.s3;
+  const where = d.config.path ?? (s3 ? `${s3.bucket}${s3.prefix ? `/${s3.prefix}` : ""} – ${s3.endpoint}` : "");
   return h("li", { class: "bk-dest", "data-dest": d.id },
-    h("div", { class: "bk-name" }, d.name),
-    d.config.path ? h("div", { class: "muted bk-path" }, d.config.path) : "",
+    h("div", { class: "bk-name" }, d.name, d.config.recipient ? h("span", { class: "muted" }, ` · ${t("bk.encrypted")}`) : ""),
+    where ? h("div", { class: "muted bk-path" }, where) : "",
     ...lines.map((l) => h("div", { class: "muted" }, l)),
-    h("label", { class: "check" }, cloud, t("bk.cloud")),
+    // Solo le cartelle possono stare in una cartella sincronizzata dal cloud.
+    d.kind === "s3" ? "" : h("label", { class: "check" }, cloud, t("bk.cloud")),
     h("div", { class: "row bk-actions" }, ...actions),
   );
+}
+
+/** Campo con etichetta per le finestre. */
+function field(label: string, input: HTMLElement): HTMLElement {
+  return h("label", { class: "field" }, label, input);
+}
+
+/** Campi della password di una copia cifrata (due volte e la conferma di
+ * aver capito); `read` restituisce la password o un messaggio d'errore. */
+function passwordFields(): { nodes: HTMLElement[]; read: () => { password: string } | { error: string } } {
+  const pw = h("input", { class: "dlg-input", type: "password", autocomplete: "new-password", spellcheck: false });
+  const pw2 = h("input", { class: "dlg-input", type: "password", autocomplete: "new-password", spellcheck: false });
+  const ack = h("input", { type: "checkbox" });
+  return {
+    nodes: [
+      field(t("bk.password", { count: MIN_PASSWORD }), pw),
+      field(t("bk.password2"), pw2),
+      h("label", { class: "check" }, ack, t("bk.passwordAck")),
+    ],
+    read: () => {
+      // Lunghezza in caratteri come in Rust (non in unità UTF-16).
+      if ([...pw.value].length < MIN_PASSWORD) return { error: t("bk.passwordShort", { count: MIN_PASSWORD }) };
+      if (pw.value !== pw2.value) return { error: t("bk.passwordMismatch") };
+      if (!ack.checked) return { error: t("bk.passwordAckNeeded") };
+      return { password: pw.value };
+    },
+  };
+}
+
+/** Finestra con un modulo: `submit` restituisce un messaggio d'errore da
+ * mostrare (la finestra resta aperta) o `null` se è andata. */
+function formDialog(title: string, message: string, body: HTMLElement[], submit: () => Promise<string | null>): Promise<boolean> {
+  const err = h("p", { class: "danger-text", role: "alert" });
+  const okBtn = h("button", { class: "btn primary" }, t("bk.add"));
+  const cancelBtn = h("button", { class: "btn" }, t("common.cancel"));
+  return dialog.custom<boolean>((close) => {
+    let busy = false;
+    const go = async () => {
+      if (busy) return;
+      busy = true;
+      okBtn.disabled = cancelBtn.disabled = true;
+      err.textContent = t("bk.adding");
+      try {
+        const e = await submit();
+        if (e === null) return close(true);
+        err.textContent = e;
+      } finally {
+        busy = false;
+        okBtn.disabled = cancelBtn.disabled = false;
+      }
+    };
+    okBtn.addEventListener("click", () => void go());
+    cancelBtn.addEventListener("click", () => { if (!busy) close(false); });
+    return { title, message, cls: "wide", body: [...body, err], buttons: [cancelBtn, okBtn], cancel: false };
+  });
+}
+
+/** Errore di un comando come testo per la finestra. */
+function failText(e: unknown): string {
+  const s = errorText(e);
+  return Object.prototype.hasOwnProperty.call(ERROR_KEYS, s) ? errorLine(s) : s;
+}
+
+/** Opzioni → Copia di sicurezza → cartella cifrata. */
+async function addEncryptedFolder(render: (d: BackupDest[]) => void): Promise<void> {
+  let sel: string | string[] | null;
+  try { sel = await open({ directory: true, title: t("bk.pickFolder") }); } catch (e) { return dialog.alert(t("bk.addFailed"), errorText(e)); }
+  if (typeof sel !== "string") return;
+  const path = sel;
+  const pw = passwordFields();
+  await formDialog(t("bk.encTitle"), t("bk.encMsg"), pw.nodes, async () => {
+    const r = pw.read();
+    if ("error" in r) return r.error;
+    try {
+      render(await api.backupAddRemote({ kind: "folder-encrypted", path, encrypt: true, password: r.password }));
+      return null;
+    } catch (e) { return failText(e); }
+  });
+}
+
+/** Servizi S3 noti: indirizzo (con `{region}`), regione predefinita, stile degli indirizzi. */
+const S3_PRESETS: Record<string, { endpoint: string; region: string; path: boolean }> = {
+  aws: { endpoint: "https://s3.{region}.amazonaws.com", region: "eu-central-1", path: false },
+  b2: { endpoint: "https://s3.{region}.backblazeb2.com", region: "eu-central-003", path: false },
+  r2: { endpoint: "https://ACCOUNT_ID.r2.cloudflarestorage.com", region: "auto", path: true },
+  wasabi: { endpoint: "https://s3.{region}.wasabisys.com", region: "eu-central-1", path: false },
+  other: { endpoint: "", region: "us-east-1", path: true },
+};
+
+/** Opzioni → Copia di sicurezza → S3. */
+async function addS3(render: (d: BackupDest[]) => void): Promise<void> {
+  const inp = (attrs: Record<string, unknown> = {}) => h("input", { class: "dlg-input", spellcheck: false, autocomplete: "off", ...attrs });
+  const service = h("select", { class: "dlg-input" },
+    h("option", { value: "aws" }, "Amazon S3"),
+    h("option", { value: "b2" }, "Backblaze B2"),
+    h("option", { value: "r2" }, "Cloudflare R2"),
+    h("option", { value: "wasabi" }, "Wasabi"),
+    h("option", { value: "other" }, t("bk.s3Other")));
+  const endpoint = inp();
+  const region = inp();
+  const bucket = inp();
+  const prefix = inp({ value: "PhotoApp" });
+  const key = inp();
+  const secret = inp({ type: "password" });
+  const pathStyle = h("input", { type: "checkbox" });
+  const http = h("input", { type: "checkbox" });
+  const encrypt = h("input", { type: "checkbox", checked: true });
+  const pw = passwordFields();
+  const pwBox = h("div", { class: "field-group" }, ...pw.nodes);
+  // L'indirizzo segue la regione finché l'utente non lo cambia a mano.
+  let endpointTouched = false;
+  const fill = () => {
+    const p = S3_PRESETS[service.value];
+    if (!endpointTouched) endpoint.value = p.endpoint.replace("{region}", region.value.trim() || p.region);
+  };
+  service.addEventListener("change", () => {
+    const p = S3_PRESETS[service.value];
+    region.value = p.region;
+    pathStyle.checked = p.path;
+    endpointTouched = false;
+    fill();
+  });
+  region.addEventListener("input", fill);
+  endpoint.addEventListener("input", () => { endpointTouched = true; });
+  encrypt.addEventListener("change", () => { pwBox.hidden = !encrypt.checked; });
+  region.value = S3_PRESETS.aws.region;
+  fill();
+  await formDialog(t("bk.s3Title"), t("bk.s3Msg"), [
+    field(t("bk.s3Service"), service),
+    field(t("bk.s3Endpoint"), endpoint),
+    field(t("bk.s3Region"), region),
+    field(t("bk.s3Bucket"), bucket),
+    field(t("bk.s3Prefix"), prefix),
+    field(t("bk.s3Key"), key),
+    field(t("bk.s3Secret"), secret),
+    h("label", { class: "check" }, pathStyle, t("bk.s3PathStyle")),
+    h("label", { class: "check" }, http, t("bk.s3Http")),
+    h("label", { class: "check" }, encrypt, t("bk.encrypt")),
+    pwBox,
+  ], async () => {
+    const cfg: S3Config = {
+      endpoint: endpoint.value.trim(),
+      region: region.value.trim(),
+      bucket: bucket.value.trim(),
+      prefix: prefix.value.trim(),
+      path_style: pathStyle.checked,
+      access_key: key.value.trim(),
+      allow_http: http.checked,
+    };
+    if (!cfg.endpoint || !cfg.region || !cfg.bucket || !cfg.access_key || !secret.value) return t("bk.s3Missing");
+    const req: NewRemote = { kind: "s3", s3: cfg, s3Secret: secret.value, encrypt: encrypt.checked };
+    if (encrypt.checked) {
+      const r = pw.read();
+      if ("error" in r) return r.error;
+      req.password = r.password;
+    } else if (!(await dialog.confirm(t("bk.noEncryptQ"), t("bk.noEncryptMsg"), t("bk.noEncryptOk"), true))) {
+      return "";
+    }
+    try {
+      render(await api.backupAddRemote(req));
+      return null;
+    } catch (e) { return failText(e); }
+  });
 }
 
 /** Opzioni → Copia di sicurezza… */
@@ -155,11 +330,15 @@ export async function backupDialog(): Promise<void> {
     try { render(await api.backupAddFolder(sel)); } catch (e) { void dialog.alert(t("bk.addFailed"), errorText(e)); }
   };
   const addBtn = h("button", { class: "btn", onclick: () => void add() }, t("bk.addFolder"));
+  // Il risultato si mostra sempre (vedi `add`).
+  const shown = (d: BackupDest[]) => { ++seq; render(d); };
+  const addEncBtn = h("button", { class: "btn", onclick: () => void addEncryptedFolder(shown) }, t("bk.addEncrypted"));
+  const addS3Btn = h("button", { class: "btn", onclick: () => void addS3(shown) }, t("bk.addS3"));
   await dialog.custom<null>({
     title: t("bk.title"),
     message: t("bk.intro"),
     cls: "wide",
-    body: [list, addBtn],
+    body: [list, h("div", { class: "row bk-actions" }, addBtn, addEncBtn, addS3Btn)],
     buttons: [{ label: t("common.close"), value: null, primary: true }],
     cancel: null,
     onClose: () => { un.then((f) => f()).catch(() => {}); },
