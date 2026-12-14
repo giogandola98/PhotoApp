@@ -276,6 +276,7 @@ input { font: inherit; }
 .dlg .row input[type=range] { flex: 1; }
 .check { display: flex; gap: 8px; align-items: center; font-size: 12.5px; }
 .check input { margin: 0; accent-color: var(--accent); }
+.field-group { display: grid; gap: 10px; }
 
 /* Riordino nell'album: barra dove andrà la foto */
 .cell.drop-before { box-shadow: inset 3px 0 0 var(--accent); }

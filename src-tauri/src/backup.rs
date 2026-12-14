@@ -13,9 +13,12 @@
 use crate::jobs::JobKind;
 use crate::{blocking, AppState, R};
 use photobackup::engine::Phase;
-use photobackup::{Destination, FsRemote, Options, Outcome, Remote, RunEnd, State};
+use crate::keychain::Keychain;
+use photobackup::connect::{self, SecretKind, Secrets};
+use photobackup::secrecy::SecretString;
+use photobackup::{Destination, FsRemote, Layout, Options, Outcome, Remote, RunEnd, State};
 use photocore::{tr, Library};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -140,16 +143,10 @@ fn age_level(d: &Destination, now: i64) -> Age {
     }
 }
 
-fn remote_for(d: &Destination) -> anyhow::Result<Arc<dyn Remote>> {
-    match d.kind.as_str() {
-        "folder" => {
-            let p = d
-                .folder()
-                .ok_or_else(|| anyhow::anyhow!("destinazione senza cartella"))?;
-            Ok(Arc::new(FsRemote::new(p)))
-        }
-        k => anyhow::bail!("tipo di destinazione sconosciuto: {k}"),
-    }
+/// Destinazione in rete: il controllo di raggiungibilità costa una
+/// richiesta, e si fa solo quando un giro è dovuto.
+fn is_network(d: &Destination) -> bool {
+    d.kind == connect::S3
 }
 
 /// Avanzamento per l'interfaccia (evento "backup-progress").
@@ -239,8 +236,17 @@ fn probe(app: &AppHandle, d: &Destination, remote: &Arc<dyn Remote>) -> bool {
         .spawn(move || {
             // Anche se il controllo va in errore imprevisto, la destinazione
             // non resta "in controllo" per sempre.
-            let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| r.probe().is_ok()))
-                .unwrap_or(false);
+            // Solo "non raggiungibile" ferma il giro: un altro errore (es.
+            // credenziali S3 rifiutate) lo lascia partire, così l'errore vero
+            // resta visibile sulla destinazione.
+            let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match r.probe() {
+                Ok(()) => true,
+                Err(e) => !matches!(
+                    e.downcast_ref::<photobackup::BackupError>(),
+                    Some(photobackup::BackupError::Unreachable)
+                ),
+            }))
+            .unwrap_or(false);
             app2.state::<AppState>().backup.lock().probing.remove(&id);
             let _ = tx.send(ok);
         });
@@ -316,14 +322,15 @@ fn tick(app: &AppHandle) -> bool {
         if !d.enabled && asked.is_none() {
             continue;
         }
-        let remote = match remote_for(d) {
+        let (remote, layout) = match connect::open(d, &Keychain) {
             Ok(r) => r,
             Err(e) => {
-                // Configurazione non valida: l'errore resta visibile sulla
-                // destinazione invece di sembrare "in attesa".
+                // Configurazione non valida o segreto mancante: l'errore
+                // resta visibile sulla destinazione invece di sembrare "in
+                // attesa".
                 log::warn!("{}: {e:#}", d.name);
                 if let Some(st) = st.as_ref() {
-                    let msg = format!("{e:#}");
+                    let msg = photobackup::error_code(&e);
                     let rec = st.run_started(&d.id).and_then(|run| {
                         st.run_ended(run, &d.id, 0, 0, 0, None, RunEnd::Failed(&msg))
                     });
@@ -335,29 +342,30 @@ fn tick(app: &AppHandle) -> bool {
                 continue;
             }
         };
-        let reachable = probe(app, d, &remote);
-        let (was, last_try) = {
-            let mut s = state.backup.lock();
-            (
-                s.reachable.insert(d.id.clone(), reachable),
-                s.last_try.get(&d.id).copied(),
-            )
+        let (known, last_try) = {
+            let s = state.backup.lock();
+            (s.reachable.get(&d.id).copied(), s.last_try.get(&d.id).copied())
         };
+        let due_now = asked.is_some() || soon || last_try.is_none_or(|t| t.elapsed() >= interval(d));
+        // In rete si controlla solo prima di un giro (ogni controllo è una
+        // richiesta al servizio); un disco anche per accorgersi che torna.
+        if is_network(d) && !due_now {
+            continue;
+        }
+        let reachable = probe(app, d, &remote);
+        let was = state.backup.lock().reachable.insert(d.id.clone(), reachable);
         changed |= was != Some(reachable);
         if !reachable {
             // L'interfaccia mostra "non raggiungibile": la richiesta
             // dell'utente non resta in sospeso all'infinito.
             continue;
         }
-        let due = asked.is_some()
-            || soon
-            || was == Some(false)
-            || last_try.is_none_or(|t| t.elapsed() >= interval(d));
+        let due = due_now || known == Some(false);
         if !due {
             continue;
         }
         let Some(st) = st.as_ref() else { continue };
-        match run_one(app, &lib, st, d, remote.as_ref(), asked.unwrap_or_default()) {
+        match run_one(app, &lib, st, d, &layout, remote.as_ref(), asked.unwrap_or_default()) {
             Started::Yes => changed = true,
             Started::Gone => {}
             Started::Busy => {
@@ -411,6 +419,7 @@ fn run_one(
     lib: &Arc<Library>,
     st: &State,
     d: &Destination,
+    layout: &Layout,
     remote: &dyn Remote,
     opts: Options,
 ) -> Started {
@@ -451,7 +460,7 @@ fn run_one(
     let _ = app.emit("backup-status", ());
     let cancel = job.cancel_flag();
     let mut last: Option<Instant> = None;
-    let res = photobackup::run(lib, st, d, remote, opts, &cancel, &mut |p| {
+    let res = photobackup::run_with(lib, st, d, layout, remote, opts, &cancel, &mut |p| {
         if let Some(r) = state.backup.lock().running.as_mut() {
             r.progress = p.clone();
         }
@@ -621,6 +630,12 @@ pub async fn backup_remove(app: AppHandle, id: String) -> R<Vec<DestView>> {
             anyhow::bail!(tr!(LibraryBusy));
         }
         State::open(&lib.root)?.remove_destination(&id2)?;
+        // I segreti non servono più (la copia resta dov'è).
+        for kind in [SecretKind::S3, SecretKind::Keys] {
+            if let Err(e) = Keychain.delete(&id2, kind) {
+                log::warn!("segreto della destinazione non tolto dal portachiavi: {e:#}");
+            }
+        }
         views(&app2, &lib)
     })
     .await;
@@ -695,6 +710,177 @@ pub async fn backup_run_now(
         Ok(())
     })
     .await
+}
+
+/// Nuova destinazione in formato repository (cartella cifrata o S3), come
+/// la manda l'interfaccia. I segreti arrivano qui e vanno solo nel
+/// portachiavi: nessun comando li restituisce.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NewRemote {
+    /// `folder-encrypted` o `s3`.
+    kind: String,
+    /// Cartella (cartella cifrata).
+    path: Option<String>,
+    s3: Option<photobackup::s3::S3Config>,
+    s3_secret: Option<String>,
+    /// Cifrare (sempre per la cartella cifrata; su S3 si spegne solo per
+    /// scelta esplicita).
+    encrypt: bool,
+    /// Password della copia: nuova, o per ricollegarsi a una copia cifrata
+    /// esistente.
+    password: Option<String>,
+}
+
+/// Chiede dove salvare la chiave di recupero e la scrive (solo dal lato
+/// Rust: l'interfaccia non la vede mai). Senza, la destinazione non si crea.
+fn save_recovery_key(app: &AppHandle, id: &photobackup::age::x25519::Identity, name: &str) -> anyhow::Result<()> {
+    use photobackup::secrecy::ExposeSecret;
+    use std::io::Write;
+    use tauri_plugin_dialog::DialogExt;
+    let picked = app
+        .dialog()
+        .file()
+        .set_title(tr!(BackupRecoveryTitle).to_string())
+        .set_file_name(format!("PhotoApp – {name}.txt"))
+        .add_filter("txt", &["txt"])
+        .blocking_save_file()
+        .and_then(|p| p.as_path().map(PathBuf::from));
+    let Some(path) = picked else {
+        anyhow::bail!(tr!(BackupRecoveryNotSaved));
+    };
+    let text = connect::recovery_file(id, name);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Solo l'utente può leggerla.
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(&path)?;
+    f.write_all(text.expose_secret().as_bytes())?;
+    f.sync_all()?;
+    drop(f);
+    // Riletta: un disco pieno o una cartella cloud che rifiuta non devono
+    // lasciare l'utente senza chiave senza saperlo.
+    let back = std::fs::read_to_string(&path)?;
+    anyhow::ensure!(back == *text.expose_secret(), tr!(BackupRecoveryNotSaved));
+    Ok(())
+}
+
+/// Aggiunge una cartella cifrata o una destinazione S3. Se la destinazione
+/// ha già una copia cifrata di questa libreria (computer nuovo, app
+/// reinstallata) ci si ricollega con la sua password; altrimenti deve essere
+/// vuota.
+#[tauri::command]
+pub async fn backup_add_remote(app: AppHandle, req: NewRemote) -> R<Vec<DestView>> {
+    let lib = app.state::<AppState>().lib()?;
+    let res = blocking({
+        let app = app.clone();
+        move || add_remote(&app, &lib, req)
+    })
+    .await;
+    if res.is_ok() {
+        app.state::<AppState>().backup.soon();
+    }
+    res
+}
+
+fn add_remote(app: &AppHandle, lib: &Arc<Library>, req: NewRemote) -> anyhow::Result<Vec<DestView>> {
+    let library_id = lib.reader().library_id()?;
+    let st = State::open(&lib.root)?;
+    let password = req.password.filter(|p| !p.is_empty()).map(SecretString::from);
+    let (kind, name, mut config, remote, cloud, s3_secret): (&str, String, serde_json::Value, Arc<dyn Remote>, bool, Option<SecretString>) =
+        match req.kind.as_str() {
+            connect::FOLDER_ENCRYPTED => {
+                let parent = PathBuf::from(req.path.unwrap_or_default());
+                let dir = photobackup::location::repository_dir(&parent, &lib.root, &library_id)?;
+                let parent = dir.parent().map(PathBuf::from).unwrap_or_default();
+                if st.destinations()?.iter().any(|d| d.folder() == Some(dir.clone())) {
+                    return views(app, lib);
+                }
+                let name = parent
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| parent.display().to_string());
+                let cfg = photobackup::location::folder_config(&dir)?;
+                let cloud = photobackup::cloud::looks_cloud_synced(&parent);
+                (connect::FOLDER_ENCRYPTED, name, cfg, Arc::new(FsRemote::new(dir)), cloud, None)
+            }
+            connect::S3 => {
+                let cfg = req.s3.ok_or_else(|| anyhow::anyhow!("configurazione S3 mancante"))?;
+                let secret = SecretString::from(req.s3_secret.unwrap_or_default());
+                let remote = photobackup::s3::S3Remote::new(&cfg, &secret)?;
+                let same = |d: &Destination| {
+                    connect::s3_config(d).is_ok_and(|c| {
+                        (c.endpoint.trim(), c.bucket.trim(), c.prefix.trim_matches('/'))
+                            == (cfg.endpoint.trim(), cfg.bucket.trim(), cfg.prefix.trim_matches('/'))
+                    })
+                };
+                if st.destinations()?.iter().any(same) {
+                    return views(app, lib);
+                }
+                let prefix = cfg.prefix.trim_matches('/');
+                let name = if prefix.is_empty() {
+                    cfg.bucket.trim().to_string()
+                } else {
+                    format!("{}/{prefix}", cfg.bucket.trim())
+                };
+                (connect::S3, name, serde_json::json!({ "s3": cfg }), Arc::new(remote), false, Some(secret))
+            }
+            k => anyhow::bail!("tipo di destinazione sconosciuto: {k}"),
+        };
+    // La cartella cifrata lo è sempre.
+    let encrypt = req.encrypt || kind == connect::FOLDER_ENCRYPTED;
+    let setup = connect::prepare(remote.as_ref(), &library_id, encrypt, password.as_ref())?;
+    let (keys, new_repo) = match setup {
+        connect::Setup::New(Some((keys, id, protected))) => {
+            // Prima di tutto la chiave di recupero: se l'utente annulla non
+            // resta niente, né qui né sulla destinazione.
+            save_recovery_key(app, &id, &name)?;
+            (Some(keys), Some(Some(protected)))
+        }
+        connect::Setup::New(None) => (None, Some(None)),
+        connect::Setup::Existing(keys) => (keys, None),
+    };
+    anyhow::ensure!(
+        kind != connect::FOLDER_ENCRYPTED || keys.is_some(),
+        "cartella cifrata senza chiave"
+    );
+    if let Some(k) = &keys {
+        config["recipient"] = serde_json::Value::String(k.recipient());
+    }
+    let dest = st.add_destination(kind, &name, &config, cloud)?;
+    let done = (|| -> anyhow::Result<()> {
+        if let Some(s) = &s3_secret {
+            Keychain.set(&dest.id, SecretKind::S3, s)?;
+        }
+        if let Some(k) = &keys {
+            Keychain.set(&dest.id, SecretKind::Keys, &k.local_secret())?;
+        }
+        if let Some(protected) = new_repo {
+            photobackup::layout::init_repository(
+                remote.as_ref(),
+                &library_id,
+                &dest.id,
+                &st.writer()?,
+                keys.as_ref().zip(protected.as_deref()),
+            )?;
+        }
+        Ok(())
+    })();
+    if let Err(e) = done {
+        // Niente di mezzo: la destinazione e i suoi segreti si tolgono.
+        if let Err(e2) = st.remove_destination(&dest.id) {
+            log::warn!("destinazione non tolta dopo un errore: {e2:#}");
+        }
+        for k in [SecretKind::S3, SecretKind::Keys] {
+            let _ = Keychain.delete(&dest.id, k);
+        }
+        return Err(e);
+    }
+    views(app, lib)
 }
 
 #[tauri::command]

@@ -156,12 +156,33 @@ export interface FaceInfo { id: number; rect: [number, number, number, number]; 
 export interface FacesStatus { enabled: boolean; ready: boolean; running: boolean; done: number; total: number; models_mb: number }
 export interface FacesProgress { phase: "download" | "scan" | "done" | "error"; done: number; total: number; message: string | null }
 
+/** Configurazione di una destinazione S3 (senza segreti; vedi photobackup::s3::S3Config). */
+export interface S3Config {
+  endpoint: string;
+  region: string;
+  bucket: string;
+  prefix: string;
+  path_style: boolean;
+  access_key: string;
+  allow_http: boolean;
+}
+/** Nuova destinazione cifrata o S3 (vedi `backup_add_remote`). I segreti vanno solo verso Rust. */
+export interface NewRemote {
+  kind: "folder-encrypted" | "s3";
+  path?: string;
+  s3?: S3Config;
+  s3Secret?: string;
+  encrypt: boolean;
+  password?: string;
+}
 /** Destinazione della copia di sicurezza, con il suo stato (vedi src-tauri/src/backup.rs). */
 export interface BackupDest {
   id: string;
+  /** "folder", "folder-encrypted" o "s3". */
   kind: string;
   name: string;
-  config: { path?: string };
+  /** `recipient`: chiave pubblica della copia cifrata (mai segreta). */
+  config: { path?: string; s3?: S3Config; recipient?: string };
   cloud: boolean;
   enabled: boolean;
   created_at: number;
@@ -264,6 +285,7 @@ export const api = {
   shareAsset: (id: number, rect: { x: number; y: number; w: number; h: number }) => invoke<void>("share_asset", { id, ...rect }),
   backupDestinations: () => invoke<BackupDest[]>("backup_destinations"),
   backupAddFolder: (path: string) => invoke<BackupDest[]>("backup_add_folder", { path }),
+  backupAddRemote: (req: NewRemote) => invoke<BackupDest[]>("backup_add_remote", { req }),
   backupRemove: (id: string) => invoke<BackupDest[]>("backup_remove", { id }),
   backupSetEnabled: (id: string, enabled: boolean) => invoke<BackupDest[]>("backup_set_enabled", { id, enabled }),
   backupSetCloud: (id: string, cloud: boolean) => invoke<BackupDest[]>("backup_set_cloud", { id, cloud }),
