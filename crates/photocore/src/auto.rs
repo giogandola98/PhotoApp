@@ -62,8 +62,12 @@ impl Auto {
 
 /// Campioni a cui si limita la misura: bastano per percentili stabili.
 const SAMPLES: u64 = 120_000;
-/// Luminosità media cui si porta la foto (luma sRGB della mediana).
+/// Luminosità media cui si porta una foto scura (luma sRGB della mediana).
 const TARGET_MEDIAN: f32 = 0.45;
+/// Mediana entro cui la luminosità è già giusta e l'esposizione non cambia;
+/// oltre il limite alto si scurisce solo fino a lì (cielo, neve, controluce
+/// voluto restano chiari).
+const MEDIAN_OK: (f32, f32) = (0.36, 0.6);
 const BINS: usize = 1024;
 
 /// Istogramma della luminanza del risultato, con la saturazione media.
@@ -218,8 +222,19 @@ pub fn auto(img: &RgbImage) -> Auto {
     // luci di quante ne siano già bruciate (al minimo l'1%).
     let with_ev = |ev: f32| Auto { exposure: ev, ..a }.adjustments();
     let clipped0 = s.measure(&with_ev(0.0)).frac(0.97, true).max(0.01);
-    let ev_median = solve(-2.5, 2.5, |ev| s.measure(&with_ev(ev)).pct(0.5) >= TARGET_MEDIAN);
-    let mut ev = ev_median;
+    let m0 = s.measure(&with_ev(0.0)).pct(0.5);
+    let target = if m0 < MEDIAN_OK.0 {
+        TARGET_MEDIAN
+    } else if m0 > MEDIAN_OK.1 {
+        MEDIAN_OK.1
+    } else {
+        m0
+    };
+    let mut ev = if target == m0 {
+        0.0
+    } else {
+        solve(-2.5, 2.5, |ev| s.measure(&with_ev(ev)).pct(0.5) >= target)
+    };
     if ev > 0.0 {
         let ev_clip = solve(0.0, 2.5, |ev| s.measure(&with_ev(ev)).frac(0.97, true) > clipped0);
         ev = ev.min(ev_clip);
@@ -242,10 +257,10 @@ pub fn auto(img: &RgbImage) -> Auto {
     let st = s.measure(&a.adjustments());
     let (p_hi, p_lo) = (st.pct(0.995), st.pct(0.005));
     if p_hi < 0.93 {
-        a.whites = ((0.97 - p_hi) * 250.0).clamp(0.0, 40.0).round();
+        a.whites = ((0.97 - p_hi) * 200.0).clamp(0.0, 25.0).round();
     }
     if p_lo > 0.03 {
-        a.blacks = -((p_lo - 0.01) * 300.0).clamp(0.0, 30.0).round();
+        a.blacks = -((p_lo - 0.01) * 250.0).clamp(0.0, 20.0).round();
     }
 
     // Contrasto e vivacità per le foto piatte o spente.
@@ -302,7 +317,10 @@ mod tests {
         let dark = auto(&scene(0.4, [1.0; 3]));
         assert!(dark.exposure > 0.5, "{dark:?}");
         let bright = auto(&scene(1.6, [1.0; 3]));
-        assert!(bright.exposure < -0.3, "{bright:?}");
+        assert!(bright.exposure < -0.1, "{bright:?}");
+        // Già giusta: l'esposizione non cambia.
+        let fine = auto(&scene(0.9, [1.0; 3]));
+        assert_eq!(fine.exposure, 0.0, "{fine:?}");
     }
 
     #[test]
