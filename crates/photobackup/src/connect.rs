@@ -252,5 +252,20 @@ mod tests {
         // La raggiungibilità di una cartella non chiede segreti.
         s.delete("d", SecretKind::Keys).unwrap();
         assert!(remote(&d, &s).is_ok());
+        // S3: per il controllo e il ripristino basta il segreto S3, anche
+        // senza la chiave locale (persa con il portachiavi).
+        let s3 = Destination {
+            kind: S3.into(),
+            config: serde_json::json!({
+                "s3": {"endpoint": "https://s3.example.com", "region": "us-east-1", "bucket": "b",
+                       "prefix": "p", "path_style": true, "access_key": "k", "allow_http": false},
+                "recipient": keys.recipient(),
+            }),
+            ..d
+        };
+        assert_eq!(crate::engine::error_code(&remote(&s3, &s).err().unwrap()), "secret_missing");
+        s.set("d", SecretKind::S3, &pw("segreto")).unwrap();
+        assert!(remote(&s3, &s).is_ok());
+        assert_eq!(crate::engine::error_code(&open(&s3, &s).err().unwrap()), "secret_missing");
     }
 }

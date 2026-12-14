@@ -2951,6 +2951,32 @@ mod tests {
     }
 
     #[test]
+    fn a_restore_stops_when_the_destination_goes_away() {
+        use std::sync::atomic::Ordering;
+        let f = fixture(3);
+        let r = FakeRemote::default();
+        let (l, id) = encrypted();
+        init(&f, &l, &id, &r);
+        complete(go_as(&f, &l, &r, Options::default()).unwrap());
+        let src = crate::restore::open(&r, Some(&password()), None).unwrap();
+        let target = f._dir.path().join("R");
+        // La destinazione sparisce dopo il catalogo: il ripristino si ferma
+        // invece di far fallire gli originali uno a uno.
+        let err = crate::restore::restore(&r, &src, &target, &AtomicBool::new(false), &mut |p| {
+            if p.phase == crate::restore::Phase::Originals {
+                r.offline.store(true, Ordering::SeqCst);
+            }
+        })
+        .unwrap_err();
+        assert_eq!(error_code(&err), "unreachable");
+        // Tornata, si riprende nella stessa cartella.
+        r.offline.store(false, Ordering::SeqCst);
+        let rep = crate::restore::restore(&r, &src, &target, &AtomicBool::new(false), &mut |_| {}).unwrap();
+        assert!(rep.failed.is_empty());
+        assert_restored(&f, &target);
+    }
+
+    #[test]
     fn unencrypted_repository_restores_without_password() {
         let f = fixture(2);
         let r = FakeRemote::default();

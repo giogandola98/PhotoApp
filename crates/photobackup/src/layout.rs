@@ -478,6 +478,20 @@ mod tests {
     }
 
     #[test]
+    fn small_reads_stop_at_the_cap() {
+        use std::io::Write;
+        let mut w = Capped {
+            buf: Vec::new(),
+            cap: 4,
+            over: false,
+        };
+        w.write_all(b"1234").unwrap();
+        assert!(w.write_all(b"5").is_err());
+        assert!(w.over);
+        assert_eq!(w.buf, b"1234");
+    }
+
+    #[test]
     fn a_failed_setup_leaves_the_destination_empty() {
         use crate::remote::fake::FakeRemote;
         use std::sync::atomic::Ordering;
