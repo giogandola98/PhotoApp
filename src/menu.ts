@@ -19,30 +19,36 @@ let opener: HTMLElement | null = null;
 // annidato subito).
 let fromItem = false;
 
-// Clic altrove: il fuoco torna all'elemento di prima solo se è ancora nel
-// menu (su macOS un clic su un pulsante non gli dà il fuoco).
+// Clic altrove: il fuoco torna all'elemento di prima se è rimasto nel menu
+// o è finito sul documento (su macOS un clic su un pulsante non gli dà il
+// fuoco; altrove un clic su un'area qualsiasi lo porta al documento).
 document.addEventListener("click", () => {
   const m = document.querySelector(".menu");
-  closeMenu(!!m && m.contains(document.activeElement));
+  const a = document.activeElement;
+  closeMenu(!!m && (!a || a === document.body || m.contains(a)));
 });
 
 /**
- * Dopo una voce scelta da tastiera, Invio o Spazio tenuti premuti non
- * arrivano a nient'altro (menu annidato, dialogo, pulsante da cui era
- * partito il menu) finché il tasto non si rilascia.
+ * Dopo una voce scelta con Invio, la sua ripetizione (tasto tenuto premuto)
+ * non arriva a nient'altro (menu annidato, dialogo, pulsante da cui era
+ * partito il menu) finché il tasto non si rilascia o la finestra non perde
+ * il fuoco (es. una finestra di sistema aperta dalla voce).
  */
 function swallowRepeats() {
   const key = (e: KeyboardEvent) => {
     if (e.repeat && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); e.stopPropagation(); }
   };
-  const done = (e: KeyboardEvent) => {
-    if (e.key !== "Enter" && e.key !== " ") return;
+  const off = () => {
     window.removeEventListener("keydown", key, true);
-    window.removeEventListener("keyup", done, true);
+    window.removeEventListener("keyup", up, true);
+    window.removeEventListener("blur", off);
   };
+  const up = (e: KeyboardEvent) => { if (e.key === "Enter" || e.key === " ") off(); };
   window.addEventListener("keydown", key, true);
-  window.addEventListener("keyup", done, true);
+  window.addEventListener("keyup", up, true);
+  window.addEventListener("blur", off);
 }
+
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && document.querySelector(".menu")) { e.stopPropagation(); closeMenu(true); }
 }, true);
@@ -56,7 +62,12 @@ function closeMenu(restoreFocus: boolean) {
 }
 
 /** Tastiera nel menu: frecce, Inizio e Fine tra le voci; Tab chiude. */
+// Invio premuto (non ripetuto) su una voce: il clic che segue viene da lì.
+// Con Spazio il clic arriva al rilascio, quando non c'è più niente da fermare.
+let enterDown = false;
+
 function onMenuKey(m: HTMLElement, e: KeyboardEvent) {
+  enterDown = e.key === "Enter" && !e.repeat;
   // Invio o Spazio tenuti premuti non attraversano il menu annidato o il
   // dialogo che una voce apre (es. una conferma di eliminazione).
   if (e.repeat && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); return; }
@@ -99,7 +110,8 @@ export function menu(e: MouseEvent, entries: MenuEntry[]) {
       ev.stopPropagation();
       if (nested && ev.detail > 0 && performance.now() < ready) return;
       m.remove();
-      if (ev.detail === 0) swallowRepeats();
+      if (ev.detail === 0 && enterDown) swallowRepeats();
+      enterDown = false;
       // Il fuoco torna subito all'elemento di prima: un dialogo aperto
       // dall'azione lo ricorda e ce lo riporta quando si chiude.
       if (opener?.isConnected) opener.focus({ preventScroll: true });
