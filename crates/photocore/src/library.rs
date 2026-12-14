@@ -798,24 +798,34 @@ impl Library {
         // Il contatore delle cache non deve tornare indietro: le immagini
         // dell'interfaccia sono in cache per id, e gli id del backup possono
         // indicare altri elementi.
-        let old_gen = if path.exists() {
-            match Db::open_reader(&path).and_then(|db| db.cache_gen()) {
-                Ok(g) => g,
+        // Anche l'identificativo della libreria resta quello attuale: un
+        // backup fatto prima della 0.1.6 non lo ha (ne riceverebbe uno nuovo
+        // a caso) e le copie di sicurezza, legate a quello attuale, la
+        // rifiuterebbero come un'altra libreria.
+        let (old_gen, old_id) = if path.exists() {
+            match Db::open_reader(&path) {
+                Ok(db) => (
+                    db.cache_gen().unwrap_or_else(|e| {
+                        log::warn!(
+                            "ripristino: contatore delle cache del catalogo attuale non letto, si riparte da 0: {e:#}"
+                        );
+                        0
+                    }),
+                    db.library_id().ok(),
+                ),
                 Err(e) => {
-                    log::warn!(
-                        "ripristino: contatore delle cache del catalogo attuale non letto, si riparte da 0: {e:#}"
-                    );
-                    0
+                    log::warn!("ripristino: catalogo attuale non letto: {e:#}");
+                    (0, None)
                 }
             }
         } else {
-            0
+            (0, None)
         };
         // Il backup, con il suo WAL e il suo indice se ne ha (copia grezza di
         // un catalogo danneggiato), si prepara accanto al catalogo prima di
         // fare altri backup: da qui non dipende più dal file scelto.
         let tmp = root.join(RESTORE_TEMPS[0]);
-        if let Err(e) = prepare_restored(&src, &tmp, old_gen) {
+        if let Err(e) = prepare_restored(&src, &tmp, old_gen, old_id.as_deref()) {
             remove_restore_temps(root);
             return Err(e);
         }
@@ -2490,7 +2500,7 @@ fn move_keeping_newer(src: &Path, dest: &Path) -> std::io::Result<()> {
 /// (contatore delle cache, segno di catalogo cambiato) si prova un passo
 /// alla volta: un errore finisce nel registro. Alla fine il file è
 /// sincronizzato sul disco.
-fn prepare_restored(src: &Path, tmp: &Path, old_gen: i64) -> Result<()> {
+fn prepare_restored(src: &Path, tmp: &Path, old_gen: i64, library_id: Option<&str>) -> Result<()> {
     let side = |p: &Path, ext: &str| {
         let mut s = p.as_os_str().to_owned();
         s.push(ext);
@@ -2509,7 +2519,11 @@ fn prepare_restored(src: &Path, tmp: &Path, old_gen: i64) -> Result<()> {
         let db = Db::open(tmp)?;
         db.atomic(|| {
             db.refresh_trash_dates(chrono::Utc::now().timestamp())?;
-            db.clear_pending_deletes()
+            db.clear_pending_deletes()?;
+            match library_id {
+                Some(id) => db.meta_set("library_id", id),
+                None => Ok(()),
+            }
         })?;
         if let Err(e) = db.bump_cache_gen(old_gen) {
             log::warn!("ripristino: contatore delle cache non aggiornato: {e:#}");
@@ -3633,6 +3647,27 @@ mod tests {
         assert!(pid_alive(&std::process::id().to_string()));
         #[cfg(unix)]
         assert!(!pid_alive("999999"));
+    }
+
+    #[test]
+    fn restore_keeps_the_library_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("L.photoapp");
+        let lib = Library::open(&root).unwrap();
+        let path = lib
+            .backup_catalog("manuale")
+            .unwrap();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        drop(lib);
+        let id = Db::open_reader(&root.join("library.db")).unwrap().library_id().unwrap();
+        // Backup di prima della 0.1.6: senza identificativo.
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute("DELETE FROM meta WHERE key='library_id'", [])
+            .unwrap();
+        Library::restore_backup(&root, &name).unwrap();
+        let after = Db::open_reader(&root.join("library.db")).unwrap().library_id().unwrap();
+        assert_eq!(after, id);
     }
 
     #[test]

@@ -84,6 +84,10 @@ pub struct Marker {
     pub complete: bool,
     pub updated_at: i64,
     pub app_version: String,
+    /// Cresce a ogni scrittura del marcatore (vedi [`State::marker_seq`]);
+    /// 0 nei marcatori scritti prima che esistesse.
+    #[serde(default)]
+    pub seq: u64,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -406,12 +410,30 @@ fn snapshots_to_prune(names: &[String], now: i64) -> Vec<String> {
         .collect()
 }
 
+/// Nome che ogni file system accetta, anche exFAT, NTFS e le condivisioni
+/// SMB: niente `< > " | ? *`, nessuna parte che finisce con punto o spazio,
+/// nessun nome riservato di Windows (CON, PRN, AUX, NUL, COM1-9, LPT1-9,
+/// anche con estensione).
+fn portable_name(name: &str) -> bool {
+    name.split('/').all(|p| {
+        let base = p.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+        let reserved = matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+            || (base.len() == 4
+                && (base.starts_with("COM") || base.starts_with("LPT"))
+                && base.as_bytes()[3].is_ascii_digit());
+        !p.contains(['<', '>', '"', '|', '?', '*'])
+            && !p.ends_with(['.', ' '])
+            && !reserved
+    })
+}
+
 /// Copie di lavoro degli editor esterni.
 struct Edits {
     /// (nome nella copia, percorso, stampo).
     files: Vec<(String, PathBuf, String)>,
     /// File che non si possono copiare (nome non UTF-8 o con caratteri che
-    /// la copia non accetta, come `:`). Non rendono la copia incompleta: un
+    /// la copia non accetta, come `:`, o rifiutato dalla destinazione: vedi
+    /// [`portable_name`]). Non rendono la copia incompleta: un
     /// nome così resterebbe tale per sempre, e il giro non risulterebbe mai
     /// aggiornato. Restano nel registro e proteggono le eliminazioni.
     skipped: u64,
@@ -722,6 +744,17 @@ fn run_inner(
         return Err(BackupError::Detached.into());
     }
     let marker = read_marker(remote)?;
+    // Nostra: stesso `writer`, stessa destinazione, e numero del marcatore
+    // uguale all'ultimo scritto da qui (o a quello prima, se l'ultima
+    // scrittura non è riuscita). Più avanti: ci ha scritto una copia della
+    // libreria, che ha lo stesso `writer`. Senza numeri (versioni
+    // precedenti) vale solo il resto.
+    let state_seq = state.marker_seq(&dest.id)?;
+    let is_ours = |m: &Marker| {
+        m.writer == writer
+            && m.destination_id == dest.id
+            && (m.seq == 0 || state_seq == 0 || m.seq == state_seq || m.seq + 1 == state_seq)
+    };
     match &marker {
         None => {
             // Mai scrivere in una cartella che semplicemente esiste.
@@ -738,12 +771,12 @@ fn run_inner(
             state.forget_all(&dest.id)?;
         }
         Some(m) if m.library_id != library_id => return Err(BackupError::OtherLibrary.into()),
-        Some(m) if (m.writer != writer || m.destination_id != dest.id) && !opts.take_over => {
+        Some(m) if !is_ours(m) && !opts.take_over => {
             return Ok(Outcome::NeedsTakeOver {
                 updated_at: m.updated_at,
             });
         }
-        Some(m) if m.writer != writer || m.destination_id != dest.id => {
+        Some(m) if !is_ours(m) => {
             // Subentro confermato: lo stato locale non vale per questa copia.
             log::info!(
                 "copia di sicurezza: subentro a {} ({})",
@@ -754,9 +787,7 @@ fn run_inner(
         }
         Some(_) => {}
     }
-    let ours = marker
-        .as_ref()
-        .is_some_and(|m| m.writer == writer && m.destination_id == dest.id);
+    let ours = marker.as_ref().is_some_and(is_ours);
     let ours_and_complete = ours && marker.as_ref().is_some_and(|m| m.complete);
 
     let tmp_dir = lib.root.join("backup").join("tmp");
@@ -793,6 +824,19 @@ fn run_inner(
         complete: false,
         updated_at: now(),
         app_version: env!("CARGO_PKG_VERSION").into(),
+        seq: marker.as_ref().map_or(0, |m| m.seq),
+    };
+    // Il numero si registra prima di scrivere il marcatore: se la scrittura
+    // non riesce, il marcatore resta indietro di uno (vedi `is_ours`).
+    let write_marker = |m: &mut Marker| -> Result<()> {
+        // La copia può essere stata aperta come libreria durante il giro:
+        // da quel momento non si tocca più.
+        if remote.stat(MARKER_DETACHED)?.is_some() {
+            return Err(BackupError::Detached.into());
+        }
+        m.seq += 1;
+        state.set_marker_seq(&dest.id, m.seq)?;
+        write_marker(remote, m)
     };
     let mut damaged: Vec<(String, Damage)> = Vec::new();
     let mut snap: Option<TempSnapshot> = None;
@@ -804,7 +848,7 @@ fn run_inner(
         rep.counted = true;
         done = state.objects_light(&dest.id)?;
     } else {
-        write_marker(remote, &marker)?;
+        write_marker(&mut marker)?;
 
         // 4. Copia coerente del catalogo, con controllo di integrità.
         on(&Progress {
@@ -918,7 +962,7 @@ fn run_inner(
     }
 
     // 7. Copie di lavoro degli editor esterni.
-    let edits = edit_files(lib);
+    let mut edits = edit_files(lib);
     // Copie di lavoro non tutte leggibili: la copia non è completa.
     if edits.partial {
         rep.failed += 1;
@@ -928,6 +972,7 @@ fn run_inner(
         .iter()
         .filter(|(n, _, stamp)| done.get(n).and_then(|o| o.stamp.as_deref()) != Some(stamp))
         .collect();
+    let mut refused_names = 0;
     for (i, (name, path, stamp)) in todo_edits.iter().enumerate() {
         if cancelled() {
             return Ok(Outcome::Cancelled(rep.clone()));
@@ -949,14 +994,22 @@ fn run_inner(
             Err(e) if !path.exists() => log::info!("copia di lavoro sparita: {e:#}"),
             // Destinazione sparita: il giro si ferma.
             Err(e) if remote.probe().is_err() => return Err(e),
-            // Errore su questo file soltanto (bloccato da un editor, nome
-            // non accettato dalla destinazione): gli altri vanno avanti.
+            // Nome che questa destinazione non accetta (exFAT, NTFS, SMB:
+            // `? * " < > |`, punto o spazio finale, CON, NUL…): resterebbe
+            // tale per sempre, come i nomi non copiabili (vedi `Edits`).
+            Err(e) if !portable_name(name) => {
+                log::warn!("copia di lavoro con un nome rifiutato dalla destinazione {name}: {e:#}");
+                refused_names += 1;
+            }
+            // Errore su questo file soltanto (bloccato da un editor): gli
+            // altri vanno avanti.
             Err(e) => {
                 log::warn!("copia di lavoro non copiata {name}: {e:#}");
                 rep.failed += 1;
             }
         }
     }
+    edits.skipped += refused_names;
 
     // 8. Chiusura: catalogo e marcatore per ultimi (solo se il catalogo è
     // stato copiato in questo giro).
@@ -967,10 +1020,13 @@ fn run_inner(
             total: 0,
             bytes: rep.bytes,
         });
+        if remote.stat(MARKER_DETACHED)?.is_some() {
+            return Err(BackupError::Detached.into());
+        }
         put_verified(remote, "library.db", &s.0, cancel)?;
         marker.complete = rep.is_complete();
         marker.updated_at = now();
-        write_marker(remote, &marker)?;
+        write_marker(&mut marker)?;
         // Solo una copia completa permette il giro breve la prossima volta.
         state.set_catalog_mark(&dest.id, marker.complete.then_some(mark.as_str()))?;
     }
@@ -1212,9 +1268,16 @@ fn apply_deletes(
             continue;
         }
         if o.missing_since.is_some_and(|s| t - s >= DELETE_AFTER_SECS) {
-            remote.delete(n)?;
-            state.forget(&dest.id, n)?;
-            rep.deleted += 1;
+            // Un file che non si toglie (sola lettura, tenuto aperto da un
+            // antivirus) non ferma il giro né lo rende fallito: le copie ci
+            // sono tutte. Resta registrato e si riprova al prossimo giro.
+            match remote.delete(n) {
+                Ok(()) => {
+                    state.forget(&dest.id, n)?;
+                    rep.deleted += 1;
+                }
+                Err(e) => log::warn!("copia scaduta non eliminata ({n}): {e:#}"),
+            }
         }
     }
     Ok(())
@@ -1357,6 +1420,38 @@ mod tests {
     }
 
     #[test]
+    fn portable_names() {
+        for ok in ["edits/12/IMG 1.tif", "edits/3/console.psd", "edits/1/COM10.tif", "edits/1/a.b.c"] {
+            assert!(portable_name(ok), "{ok}");
+        }
+        for bad in ["edits/1/a?.tif", "edits/1/x\"y.tif", "edits/1/fine.", "edits/1/fine ", "edits/1/NUL.tif", "edits/1/com3", "edits/1/Lpt1.txt", "edits/1/a*b"] {
+            assert!(!portable_name(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_copied_library_folder_needs_a_take_over() {
+        let f = fixture(2);
+        let r = FakeRemote::default();
+        complete(go(&f, &r, Options::default()).unwrap());
+        let seq = f.state.marker_seq(&f.dest.id).unwrap();
+        assert!(seq >= 2);
+        // L'ultima scrittura del marcatore non è riuscita: resta nostra.
+        f.state.set_marker_seq(&f.dest.id, seq + 1).unwrap();
+        complete(go(&f, &r, Options::default()).unwrap());
+        // Una copia della cartella della libreria (stesso `writer`) ha
+        // scritto dopo: lo stato di qui è rimasto indietro.
+        let seq = f.state.marker_seq(&f.dest.id).unwrap();
+        f.state.set_marker_seq(&f.dest.id, seq - 2).unwrap();
+        let puts = r.puts.load(Ordering::SeqCst);
+        assert!(matches!(
+            go(&f, &r, Options::default()).unwrap(),
+            Outcome::NeedsTakeOver { .. }
+        ));
+        assert_eq!(r.puts.load(Ordering::SeqCst), puts);
+    }
+
+    #[test]
     fn another_writer_needs_an_explicit_take_over() {
         let f = fixture(2);
         let r = FakeRemote::default();
@@ -1482,6 +1577,13 @@ mod tests {
         f.state
             .set_missing(&f.dest.id, &gone, Some(now() - DELETE_AFTER_SECS - 1))
             .unwrap();
+        // Una copia scaduta che non si toglie non fa fallire il giro: resta
+        // registrata e si riprova.
+        r.fail_deletes.store(true, std::sync::atomic::Ordering::SeqCst);
+        let rep = complete(go(&f, &r, Options::default()).unwrap());
+        assert_eq!(rep.deleted, 0);
+        assert_eq!(r.names("originals/").len(), 30);
+        r.fail_deletes.store(false, std::sync::atomic::Ordering::SeqCst);
         let rep = complete(go(&f, &r, Options::default()).unwrap());
         assert_eq!(rep.deleted, 1);
         assert_eq!(r.names("originals/").len(), 29);

@@ -49,7 +49,14 @@ pub fn mirror_dir(parent: &Path, lib_root: &Path, library_id: &str) -> Result<Pa
         if !dir.exists() {
             return Ok(plain_path(dir));
         }
-        if marker_library_id(&dir).as_deref() == Some(library_id) {
+        // Una copia staccata (aperta come libreria) non si riprende, anche
+        // se il suo marcatore vecchio, non rinominato, cita ancora questa
+        // libreria.
+        let detached = std::fs::symlink_metadata(
+            dir.join(photocore::library::BACKUP_MARKER_DETACHED),
+        )
+        .is_ok();
+        if !detached && marker_library_id(&dir).as_deref() == Some(library_id) {
             return Ok(plain_path(dir));
         }
     }
@@ -120,5 +127,23 @@ mod tests {
         // libreria stessa.
         let d = mirror_dir(dir.path(), &lib, "x").unwrap();
         assert_eq!(d.file_name().unwrap(), "Foto (2).photoapp");
+    }
+
+    #[test]
+    fn a_detached_copy_is_not_picked_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("lib/Foto.photoapp");
+        std::fs::create_dir_all(&lib).unwrap();
+        let dest = dir.path().join("disco");
+        let copy = dest.join("Foto.photoapp");
+        std::fs::create_dir_all(&copy).unwrap();
+        std::fs::write(copy.join(crate::engine::MARKER), br#"{"library_id":"x"}"#).unwrap();
+        assert_eq!(mirror_dir(&dest, &lib, "x").unwrap().file_name().unwrap(), "Foto.photoapp");
+        // Staccata, con il marcatore vecchio non rinominato accanto.
+        std::fs::write(copy.join(photocore::library::BACKUP_MARKER_DETACHED), b"{}").unwrap();
+        assert_eq!(
+            mirror_dir(&dest, &lib, "x").unwrap().file_name().unwrap(),
+            "Foto (2).photoapp"
+        );
     }
 }
