@@ -22,6 +22,7 @@ pub const FIND_ORPHANS: &str = "find-orphans";
 pub const CHECK_UPDATES: &str = "check-updates";
 pub const BACKUP_SETTINGS: &str = "backup-settings";
 pub const BACKUP_NOW: &str = "backup-now";
+pub const BACKUP_RESTORE: &str = "backup-restore";
 /// Riga di stato della copia di sicurezza (disabilitata, solo testo).
 const BACKUP_STATUS: &str = "backup-status";
 
@@ -34,6 +35,7 @@ pub const ACTIONS: &[&str] = &[
     CHECK_UPDATES,
     BACKUP_SETTINGS,
     BACKUP_NOW,
+    BACKUP_RESTORE,
 ];
 
 /// Id della voce "Esci da PhotoApp". Non è la voce predefinita di AppKit:
@@ -64,6 +66,7 @@ fn options_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Submenu<R>> {
                 false,
                 None::<&str>,
             )?,
+            &item(BACKUP_RESTORE, tr!(MenuBackupRestore))?,
         ],
     )
 }

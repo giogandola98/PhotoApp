@@ -4,7 +4,7 @@
 // (subentro, eliminazioni sospese). Password e chiavi vanno solo verso Rust,
 // che le tiene nel portachiavi del sistema: nessun comando le restituisce.
 import { open } from "@tauri-apps/plugin-dialog";
-import { api, h, fmtInt, type BackupDest, type BackupProgress, type NewRemote, type S3Config } from "./api";
+import { api, h, fmtInt, fmtFull, formatBytes, type BackupDest, type BackupProgress, type NewRemote, type RestoreDone, type RestoreFrom, type RestoreProgress, type RestoreSummary, type S3Config } from "./api";
 import { dialog } from "./dialog";
 import { errorText } from "./errors";
 import { locale, t } from "./i18n";
@@ -31,6 +31,7 @@ const ERROR_KEYS = {
   needs_setup: "bk.errNeedsSetup",
   secret_missing: "bk.errSecretMissing",
   wrong_password: "bk.errWrongPassword",
+  no_space: "bk.errNoSpace",
 } as const;
 
 /** Lunghezza minima della password della copia (come photobackup::crypto). */
@@ -151,9 +152,9 @@ function passwordFields(): { nodes: HTMLElement[]; read: () => { password: strin
 
 /** Finestra con un modulo: `submit` restituisce un messaggio d'errore da
  * mostrare (la finestra resta aperta) o `null` se è andata. */
-function formDialog(title: string, message: string, body: HTMLElement[], submit: () => Promise<string | null>): Promise<boolean> {
+function formDialog(title: string, message: string, body: HTMLElement[], submit: () => Promise<string | null>, ok = t("bk.add")): Promise<boolean> {
   const err = h("p", { class: "danger-text", role: "alert" });
-  const okBtn = h("button", { class: "btn primary" }, t("bk.add"));
+  const okBtn = h("button", { class: "btn primary" }, ok);
   const cancelBtn = h("button", { class: "btn" }, t("common.cancel"));
   return dialog.custom<boolean>((close) => {
     let busy = false;
@@ -209,8 +210,8 @@ const S3_PRESETS: Record<string, { endpoint: string; region: string; path: boole
   other: { endpoint: "", region: "us-east-1", path: true },
 };
 
-/** Opzioni → Copia di sicurezza → S3. */
-async function addS3(render: (d: BackupDest[]) => void): Promise<void> {
+/** Campi di una destinazione S3 (con i preset dei servizi noti). */
+function s3Fields(): { nodes: HTMLElement[]; read: () => { cfg: S3Config; secret: string } | { error: string } } {
   const inp = (attrs: Record<string, unknown> = {}) => h("input", { class: "dlg-input", spellcheck: false, autocomplete: "off", ...attrs });
   const service = h("select", { class: "dlg-input" },
     h("option", { value: "aws" }, "Amazon S3"),
@@ -226,9 +227,6 @@ async function addS3(render: (d: BackupDest[]) => void): Promise<void> {
   const secret = inp({ type: "password" });
   const pathStyle = h("input", { type: "checkbox" });
   const http = h("input", { type: "checkbox" });
-  const encrypt = h("input", { type: "checkbox", checked: true });
-  const pw = passwordFields();
-  const pwBox = h("div", { class: "field-group" }, ...pw.nodes);
   // L'indirizzo segue la regione finché l'utente non lo cambia a mano.
   let endpointTouched = false;
   const fill = () => {
@@ -244,33 +242,51 @@ async function addS3(render: (d: BackupDest[]) => void): Promise<void> {
   });
   region.addEventListener("input", fill);
   endpoint.addEventListener("input", () => { endpointTouched = true; });
-  encrypt.addEventListener("change", () => { pwBox.hidden = !encrypt.checked; });
   region.value = S3_PRESETS.aws.region;
   fill();
+  return {
+    nodes: [
+      field(t("bk.s3Service"), service),
+      field(t("bk.s3Endpoint"), endpoint),
+      field(t("bk.s3Region"), region),
+      field(t("bk.s3Bucket"), bucket),
+      field(t("bk.s3Prefix"), prefix),
+      field(t("bk.s3Key"), key),
+      field(t("bk.s3Secret"), secret),
+      h("label", { class: "check" }, pathStyle, t("bk.s3PathStyle")),
+      h("label", { class: "check" }, http, t("bk.s3Http")),
+    ],
+    read: () => {
+      const cfg: S3Config = {
+        endpoint: endpoint.value.trim(),
+        region: region.value.trim(),
+        bucket: bucket.value.trim(),
+        prefix: prefix.value.trim(),
+        path_style: pathStyle.checked,
+        access_key: key.value.trim(),
+        allow_http: http.checked,
+      };
+      if (!cfg.endpoint || !cfg.region || !cfg.bucket || !cfg.access_key || !secret.value) return { error: t("bk.s3Missing") };
+      return { cfg, secret: secret.value };
+    },
+  };
+}
+
+/** Opzioni → Copia di sicurezza → S3. */
+async function addS3(render: (d: BackupDest[]) => void): Promise<void> {
+  const s3 = s3Fields();
+  const encrypt = h("input", { type: "checkbox", checked: true });
+  const pw = passwordFields();
+  const pwBox = h("div", { class: "field-group" }, ...pw.nodes);
+  encrypt.addEventListener("change", () => { pwBox.hidden = !encrypt.checked; });
   await formDialog(t("bk.s3Title"), t("bk.s3Msg"), [
-    field(t("bk.s3Service"), service),
-    field(t("bk.s3Endpoint"), endpoint),
-    field(t("bk.s3Region"), region),
-    field(t("bk.s3Bucket"), bucket),
-    field(t("bk.s3Prefix"), prefix),
-    field(t("bk.s3Key"), key),
-    field(t("bk.s3Secret"), secret),
-    h("label", { class: "check" }, pathStyle, t("bk.s3PathStyle")),
-    h("label", { class: "check" }, http, t("bk.s3Http")),
+    ...s3.nodes,
     h("label", { class: "check" }, encrypt, t("bk.encrypt")),
     pwBox,
   ], async () => {
-    const cfg: S3Config = {
-      endpoint: endpoint.value.trim(),
-      region: region.value.trim(),
-      bucket: bucket.value.trim(),
-      prefix: prefix.value.trim(),
-      path_style: pathStyle.checked,
-      access_key: key.value.trim(),
-      allow_http: http.checked,
-    };
-    if (!cfg.endpoint || !cfg.region || !cfg.bucket || !cfg.access_key || !secret.value) return t("bk.s3Missing");
-    const req: NewRemote = { kind: "s3", s3: cfg, s3Secret: secret.value, encrypt: encrypt.checked };
+    const c = s3.read();
+    if ("error" in c) return c.error;
+    const req: NewRemote = { kind: "s3", s3: c.cfg, s3Secret: c.secret, encrypt: encrypt.checked };
     if (encrypt.checked) {
       const r = pw.read();
       if ("error" in r) return r.error;
@@ -278,17 +294,184 @@ async function addS3(render: (d: BackupDest[]) => void): Promise<void> {
     } else if (!(await dialog.confirm(t("bk.noEncryptQ"), t("bk.noEncryptMsg"), t("bk.noEncryptOk"), true))) {
       return "";
     }
+    let added: BackupDest[];
     try {
-      render(await api.backupAddRemote(req));
-      return null;
+      added = await api.backupAddRemote(req);
+      render(added);
     } catch (e) { return failText(e); }
+    // Bucket senza protezione dalle eliminazioni: si avvisa (non blocca).
+    const d = added.find((x) => x.kind === "s3" && x.config.s3?.bucket === c.cfg.bucket && x.config.s3?.endpoint === c.cfg.endpoint);
+    if (d && (await api.backupS3Protection(d.id).catch(() => null)) === false) {
+      void dialog.alert(t("bk.s3UnprotectedQ"), t("bk.s3UnprotectedMsg"));
+    }
+    return null;
   });
 }
+
+// ---------- Ripristino ----------
+
+/** Testo di una fase del ripristino. */
+function restoreLine(p: RestoreProgress): string {
+  switch (p.phase) {
+    case "catalog": return t("rs.phaseCatalog");
+    case "originals": return t("rs.phaseOriginals", { done: fmtInt(p.done), total: fmtInt(p.total), size: formatBytes(p.bytes) });
+    case "edits": return t("rs.phaseEdits");
+    case "verify": return t("rs.phaseVerify", { done: fmtInt(p.done), total: fmtInt(p.total) });
+  }
+}
+
+/** Errore del ripristino come testo (alcuni codici hanno un senso proprio qui). */
+function restoreFail(e: unknown): string {
+  const s = errorText(e);
+  if (s === "missing" || s === "bad_marker") return t("rs.notFound");
+  if (s === "not_empty") return t("rs.notEmpty");
+  return failText(e);
+}
+
+/**
+ * Procedura guidata di ripristino da una copia di sicurezza cifrata o su
+ * S3, in una cartella nuova. `dests`: destinazioni già configurate (con la
+ * libreria aperta). Restituisce il percorso della libreria ripristinata, o
+ * `null` se non si è arrivati in fondo.
+ */
+export async function restoreWizard(dests: BackupDest[] = []): Promise<string | null> {
+  try {
+    return await restoreSteps(dests);
+  } finally {
+    // La chiave sbloccata non resta in memoria oltre la procedura.
+    void api.backupRestoreForget().catch(() => {});
+  }
+}
+
+async function restoreSteps(dests: BackupDest[]): Promise<string | null> {
+  // 1. Da dove.
+  const remotes = dests.filter((d) => d.kind !== "folder");
+  const choices = [
+    ...remotes.map((d) => ({ label: d.name, from: { dest: d.id } as RestoreFrom })),
+    { label: t("rs.fromFolder"), from: { kind: "folder-encrypted" } as RestoreFrom },
+    { label: t("rs.fromS3"), from: { kind: "s3" } as RestoreFrom },
+  ];
+  const i = await dialog.choose(t("rs.title"), t("rs.chooseSource"), [
+    ...choices.map((c, k) => ({ label: c.label, primary: k === 0 })),
+    { label: t("common.cancel") },
+  ]);
+  if (i < 0 || i >= choices.length) return null;
+  const from = { ...choices[i].from };
+  if (from.kind === "folder-encrypted") {
+    const sel = await open({ directory: true, title: t("rs.pickSource") }).catch(() => null);
+    if (typeof sel !== "string") return null;
+    from.path = sel;
+  }
+
+  // 2. Connessione (S3) e password o chiave di recupero.
+  const s3 = from.kind === "s3" ? s3Fields() : null;
+  const pw = h("input", { class: "dlg-input", type: "password", autocomplete: "current-password", spellcheck: false });
+  let keyFile: string | null = null;
+  const keyLabel = h("span", { class: "muted" });
+  const keyBtn = h("button", { class: "btn", type: "button", onclick: async () => {
+    const f = await open({ title: t("rs.pickKey"), filters: [{ name: "txt", extensions: ["txt"] }] }).catch(() => null);
+    if (typeof f !== "string") return;
+    keyFile = f;
+    keyLabel.textContent = f;
+    pw.value = "";
+  } }, t("rs.useKey"));
+  let summary: RestoreSummary | null = null;
+  const opened = await formDialog(t("rs.title"), t("rs.unlockMsg"), [
+    ...(s3?.nodes ?? []),
+    field(t("rs.password"), pw),
+    h("div", { class: "row" }, keyBtn, keyLabel),
+  ], async () => {
+    const req: RestoreFrom = { ...from };
+    if (s3) {
+      const c = s3.read();
+      if ("error" in c) return c.error;
+      req.s3 = c.cfg;
+      req.s3Secret = c.secret;
+    }
+    if (pw.value) req.password = pw.value;
+    else if (keyFile) req.recoveryFile = keyFile;
+    try {
+      summary = await api.backupRestoreOpen(req);
+      return null;
+    } catch (e) { return restoreFail(e); }
+  }, t("rs.next"));
+  if (!opened || !summary) return null;
+  const sum: RestoreSummary = summary;
+
+  // 3. Cosa c'è, e dove metterlo.
+  const lines = [
+    t("rs.summaryWhen", { when: fmtFull(sum.updated_at) }),
+    t("rs.summarySize", { count: fmtInt(sum.objects), size: formatBytes(sum.bytes) }),
+  ];
+  const go = await dialog.custom<boolean>({
+    title: t("rs.title"),
+    message: t("rs.targetMsg"),
+    body: [
+      ...lines.map((l) => h("p", {}, l)),
+      sum.complete ? null : h("p", { class: "danger-text" }, t("rs.incomplete")),
+    ],
+    buttons: [{ label: t("common.cancel"), value: false }, { label: t("rs.pickTarget"), value: true, primary: true }],
+    cancel: false,
+  });
+  if (!go) return null;
+  const folder = await open({ directory: true, title: t("rs.pickTarget") }).catch(() => null);
+  if (typeof folder !== "string") return null;
+
+  // 4. Ripristino, con avanzamento e annullamento.
+  const line = h("p", { role: "status", "aria-live": "polite" }, t("rs.phaseCatalog"));
+  const cancelBtn = h("button", { class: "btn" }, t("common.cancel"));
+  let closeProgress: (v: null) => void = () => {};
+  const shown = dialog.custom<null>((close) => {
+    closeProgress = close;
+    cancelBtn.addEventListener("click", () => {
+      cancelBtn.disabled = true;
+      line.textContent = t("rs.cancelling");
+      void api.backupRestoreCancel();
+    });
+    return { title: t("rs.title"), body: [line], buttons: [cancelBtn], cancel: null, enter: () => undefined };
+  });
+  const un = api.onRestoreProgress((p) => { if (!cancelBtn.disabled) line.textContent = restoreLine(p); });
+  let done: RestoreDone;
+  try {
+    done = await api.backupRestoreRun(folder);
+  } catch (e) {
+    closeProgress(null);
+    await shown;
+    await dialog.alert(t("rs.failed"), restoreFail(e));
+    return null;
+  } finally {
+    un.then((f) => f()).catch(() => {});
+  }
+  closeProgress(null);
+  await shown;
+
+  // 5. Resoconto.
+  const r = done.report;
+  if (r.cancelled) {
+    await dialog.alert(t("rs.cancelled"), t("rs.resumeMsg", { path: done.path }));
+    return null;
+  }
+  if (r.failed.length) {
+    await dialog.alert(t("rs.failed"), `${t("rs.someFailed", { count: r.failed.length })} ${t("rs.resumeMsg", { path: done.path })}`);
+    return null;
+  }
+  const report = [
+    t("rs.doneCount", { count: fmtInt(r.originals) }),
+    r.missing ? t("rs.doneMissing", { count: r.missing }) : "",
+  ].filter(Boolean).join(" ");
+  const openIt = await dialog.confirm(t("rs.done"), `${report}\n${done.path}`, t("rs.open"));
+  return openIt ? done.path : null;
+}
+
+/** Chi apre una libreria ripristinata (impostato da main). */
+let restoreOpener: ((path: string) => void) | null = null;
+export function setRestoreOpener(f: (path: string) => void): void { restoreOpener = f; }
 
 /** Opzioni → Copia di sicurezza… */
 export async function backupDialog(): Promise<void> {
   const list = h("ul", { class: "backup-list bk-list", "aria-label": t("bk.title") });
   const render = (dests: BackupDest[]) => {
+    current = dests;
     // Il fuoco resta sullo stesso pulsante della stessa destinazione anche
     // quando l'elenco si ridisegna (lo stato cambia spesso durante un giro).
     const active = document.activeElement as HTMLElement | null;
@@ -334,11 +517,16 @@ export async function backupDialog(): Promise<void> {
   const shown = (d: BackupDest[]) => { ++seq; render(d); };
   const addEncBtn = h("button", { class: "btn", onclick: () => void addEncryptedFolder(shown) }, t("bk.addEncrypted"));
   const addS3Btn = h("button", { class: "btn", onclick: () => void addS3(shown) }, t("bk.addS3"));
+  let current: BackupDest[] = [];
+  const restoreBtn = h("button", { class: "btn", onclick: async () => {
+    const path = await restoreWizard(current);
+    if (path) restoreOpener?.(path);
+  } }, t("rs.button"));
   await dialog.custom<null>({
     title: t("bk.title"),
     message: t("bk.intro"),
     cls: "wide",
-    body: [list, h("div", { class: "row bk-actions" }, addBtn, addEncBtn, addS3Btn)],
+    body: [list, h("div", { class: "row bk-actions" }, addBtn, addEncBtn, addS3Btn, restoreBtn)],
     buttons: [{ label: t("common.close"), value: null, primary: true }],
     cancel: null,
     onClose: () => { un.then((f) => f()).catch(() => {}); },

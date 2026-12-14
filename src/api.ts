@@ -175,6 +175,22 @@ export interface NewRemote {
   encrypt: boolean;
   password?: string;
 }
+/** Da dove si ripristina (vedi `backup_restore_open`): destinazione configurata o indicata ora. */
+export interface RestoreFrom {
+  dest?: string;
+  kind?: "folder-encrypted" | "s3";
+  path?: string;
+  s3?: S3Config;
+  s3Secret?: string;
+  password?: string;
+  /** Percorso del file con la chiave di recupero: lo legge Rust. */
+  recoveryFile?: string;
+}
+/** Contenuto di una copia aperta (photobackup::restore::Summary). */
+export interface RestoreSummary { encrypted: boolean; updated_at: number; complete: boolean; objects: number; bytes: number }
+export interface RestoreProgress { phase: "catalog" | "originals" | "edits" | "verify"; done: number; total: number; bytes: number }
+export interface RestoreReport { originals: number; edits: number; bytes: number; missing: number; failed: string[]; cancelled: boolean }
+export interface RestoreDone { path: string; report: RestoreReport }
 /** Destinazione della copia di sicurezza, con il suo stato (vedi src-tauri/src/backup.rs). */
 export interface BackupDest {
   id: string;
@@ -286,6 +302,12 @@ export const api = {
   backupDestinations: () => invoke<BackupDest[]>("backup_destinations"),
   backupAddFolder: (path: string) => invoke<BackupDest[]>("backup_add_folder", { path }),
   backupAddRemote: (req: NewRemote) => invoke<BackupDest[]>("backup_add_remote", { req }),
+  backupS3Protection: (id: string) => invoke<boolean | null>("backup_s3_protection", { id }),
+  backupRestoreOpen: (req: RestoreFrom) => invoke<RestoreSummary>("backup_restore_open", { req }),
+  backupRestoreRun: (folder: string) => invoke<RestoreDone>("backup_restore_run", { folder }),
+  backupRestoreCancel: () => invoke<void>("backup_restore_cancel"),
+  backupRestoreForget: () => invoke<void>("backup_restore_forget"),
+  onRestoreProgress: (cb: (p: RestoreProgress) => void): Promise<UnlistenFn> => listen<RestoreProgress>("restore-progress", (e) => cb(e.payload)),
   backupRemove: (id: string) => invoke<BackupDest[]>("backup_remove", { id }),
   backupSetEnabled: (id: string, enabled: boolean) => invoke<BackupDest[]>("backup_set_enabled", { id, enabled }),
   backupSetCloud: (id: string, cloud: boolean) => invoke<BackupDest[]>("backup_set_cloud", { id, cloud }),
