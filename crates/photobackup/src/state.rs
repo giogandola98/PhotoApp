@@ -46,7 +46,7 @@ CREATE TABLE IF NOT EXISTS objects (
     name          TEXT NOT NULL,          -- percorso nella destinazione
     size          INTEGER NOT NULL,
     hash          TEXT NOT NULL,          -- BLAKE3 dei byte sulla destinazione
-    stamp         TEXT,                   -- per i file che cambiano: dimensione e data
+    stamp         TEXT,                   -- per riconoscere i cambi: copie di lavoro dimensione e data, originali formato e dimensione
     done_at       INTEGER NOT NULL,
     missing_since INTEGER,                -- non più nella libreria da allora
     PRIMARY KEY (dest_id, name)
@@ -142,6 +142,11 @@ pub fn state_path(library_root: &Path) -> PathBuf {
     library_root.join("backup").join("state.db")
 }
 
+/// Chiave in `meta` del numero dell'ultimo marcatore scritto su `dest`.
+fn seq_key(dest: &str) -> String {
+    format!("seq:{dest}")
+}
+
 fn new_id(conn: &Connection) -> Result<String> {
     Ok(conn.query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))?)
 }
@@ -196,7 +201,7 @@ impl State {
     /// numero, che il marcatore porta con sé e cresce a ogni scrittura, è ciò
     /// che la tradisce quando l'altra copia scrive sulla stessa destinazione.
     pub fn marker_seq(&self, dest: &str) -> Result<u64> {
-        match self.meta(&format!("seq:{dest}"))? {
+        match self.meta(&seq_key(dest))? {
             None => Ok(0),
             Some(v) => v
                 .parse()
@@ -211,7 +216,7 @@ impl State {
         self.conn.execute_batch("PRAGMA synchronous = FULL;")?;
         let res = self.conn.execute(
             "INSERT INTO meta(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![format!("seq:{dest}"), seq.to_string()],
+            params![seq_key(dest), seq.to_string()],
         );
         self.conn.execute_batch("PRAGMA synchronous = NORMAL;")?;
         res?;
@@ -454,7 +459,7 @@ impl State {
         )?;
         tx.execute("DELETE FROM objects WHERE dest_id=?1", [dest])?;
         // Il numero del marcatore riparte da quello che si troverà.
-        tx.execute("DELETE FROM meta WHERE key=?1", [format!("seq:{dest}")])?;
+        tx.execute("DELETE FROM meta WHERE key=?1", [seq_key(dest)])?;
         tx.commit()?;
         Ok(())
     }
