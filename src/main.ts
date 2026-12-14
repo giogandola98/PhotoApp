@@ -920,6 +920,34 @@ class App {
     if (shift !== null) await this.act(() => api.setTakenAt(ids, null, shift));
   }
 
+  /**
+   * Posizione: la stessa per tutti gli elementi scelti (es. una raffica). La
+   * mappa parte dalla posizione del primo che ne ha una; con più elementi si
+   * chiede conferma, perché la posizione che hanno adesso viene sostituita.
+   * Cambia solo il catalogo, mai gli originali.
+   */
+  private async editLocation(ids: number[]) {
+    if (!ids.length) return;
+    let start: [number, number] | null = null;
+    try {
+      const some = await Promise.all(ids.slice(0, 20).map((id) => api.asset(id)));
+      const a = some.find((x) => x.lat != null && x.lon != null);
+      if (a) start = [a.lat!, a.lon!];
+    } catch (e) { return dialog.alert(t("common.opFailed"), errorText(e)); }
+    const { pickLocation } = await import("./map");
+    const r = await pickLocation(start?.[0] ?? null, start?.[1] ?? null);
+    if (r === null) return;
+    const [lat, lon] = r === "remove" ? [null, null] : r;
+    if (ids.length > 1) {
+      const ok = r === "remove"
+        ? await dialog.confirm(t("loc.removeQ", { count: ids.length }), undefined, t("loc.remove"), true)
+        : await dialog.confirm(t("loc.applyQ", { count: ids.length }), t("loc.applyMsg"), t("loc.apply"));
+      if (!ok) return;
+    }
+    // La posizione non cambia l'ordine della vista: niente ricarica.
+    await this.act(() => api.setLocation(ids, lat, lon), { refresh: false });
+  }
+
   /** Backup del catalogo: elenco, backup immediato, ripristino. */
   private async backupsDialog(): Promise<void> {
     const list = await api.backups().catch(() => []);
@@ -1086,6 +1114,7 @@ class App {
       "-",
       v.kind === "filter" && v.filter === "hidden" ? [t("ctx.unhide"), () => this.hide(false)] : [t("ctx.hide"), () => this.hide(true)],
       [t("ctx.editDate"), () => this.editDate(sel)],
+      [t("ctx.editLocation"), () => void this.editLocation(sel)],
       v.kind === "filter" && v.filter === "screenshots"
         ? [t("ctx.notScreenshot"), () => this.act(() => api.setScreenshot(sel, false), { local: () => this.grid.remove(sel) })]
         : [t("ctx.markScreenshot"), () => this.act(() => api.setScreenshot(sel, true), { refresh: false })],

@@ -1,13 +1,15 @@
-// Menu a comparsa (contestuale, Importa, album…): uno solo alla volta,
-// si chiude con un clic altrove o con Esc.
+// Menu a comparsa (contestuale, Importa, album…): uno solo alla volta, si
+// chiude con un clic altrove, con Esc o con Tab. Il fuoco entra nel menu e,
+// alla chiusura, torna all'elemento da cui era partito (es. la griglia).
+// Una voce può aprire un altro menu (es. "Aggiungi ad album" → scelta
+// dell'album): è "annidato" se si apre subito, durante l'azione della voce.
 import { h } from "./api";
 
 export type MenuEntry = [string, () => void] | "-";
 
-// Elemento che aveva il fuoco prima del menu: con Esc il fuoco torna lì.
-// Resta lo stesso quando una voce apre un altro menu (es. scelta dell'album).
+// Elemento che aveva il fuoco prima del menu; resta lo stesso nel menu annidato.
 let opener: HTMLElement | null = null;
-// Vero mentre gira l'azione di una voce: un menu aperto ora è annidato.
+// Vero mentre gira, in modo sincrono, l'azione di una voce.
 let fromItem = false;
 
 document.addEventListener("click", () => closeMenu(false));
@@ -19,15 +21,19 @@ function closeMenu(restoreFocus: boolean) {
   const m = document.querySelector(".menu");
   if (!m) return;
   m.remove();
-  if (restoreFocus && opener?.isConnected) opener.focus();
+  if (restoreFocus && opener?.isConnected) opener.focus({ preventScroll: true });
   opener = null;
 }
 
-/** Frecce, Inizio e Fine spostano il fuoco tra le voci. */
+/** Tastiera nel menu: frecce, Inizio e Fine tra le voci; Tab chiude. */
 function onMenuKey(m: HTMLElement, e: KeyboardEvent) {
+  // Invio o Spazio tenuti premuti non attraversano il menu annidato o il
+  // dialogo che una voce apre (es. una conferma di eliminazione).
+  if (e.repeat && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); return; }
+  if (e.key === "Tab") { e.preventDefault(); closeMenu(true); return; }
   const items = [...m.querySelectorAll<HTMLElement>(".menu-item")];
   if (!items.length) return;
-  const at = items.indexOf(document.activeElement as HTMLElement);
+  const at = items.findIndex((i) => i === document.activeElement);
   let next: number;
   if (e.key === "ArrowDown") next = (at + 1) % items.length;
   else if (e.key === "ArrowUp") next = at <= 0 ? items.length - 1 : at - 1;
@@ -35,7 +41,7 @@ function onMenuKey(m: HTMLElement, e: KeyboardEvent) {
   else if (e.key === "End") next = items.length - 1;
   else return;
   e.preventDefault();
-  items[next].focus();
+  items[next]?.focus();
 }
 
 /** Apre un menu nel punto del clic, dentro la finestra. */
@@ -45,38 +51,38 @@ export function menu(e: MouseEvent, entries: MenuEntry[]) {
     const a = document.activeElement;
     opener = a instanceof HTMLElement && a !== document.body ? a : null;
   }
-  // Un menu annidato si apre nello stesso punto, sotto il cursore: per un
-  // attimo i clic si ignorano, così un doppio clic sulla voce che lo apre non
-  // sceglie per sbaglio la voce sottostante (es. un album non voluto).
+  // Il menu annidato si apre nello stesso punto, sotto il cursore: per un
+  // attimo i clic del mouse si ignorano, così un doppio clic sulla voce che
+  // lo apre non sceglie per sbaglio la voce sottostante (es. un album).
   const nested = fromItem;
   const ready = nested ? performance.now() + 350 : 0;
   const m = h("div", { class: "menu", role: "menu" });
   m.addEventListener("keydown", (ev) => onMenuKey(m, ev));
+  // Un clic sul bordo o su un separatore non chiude il menu.
+  m.addEventListener("click", (ev) => ev.stopPropagation());
   for (const en of entries) {
     if (en === "-") { m.append(h("div", { class: "menu-sep", role: "separator" })); continue; }
-    // Il clic su una voce non arriva al documento: altrimenti un menu aperto
-    // dalla voce stessa (es. "Aggiungi ad album" → scelta dell'album) verrebbe
-    // chiuso subito dal gestore che chiude i menu al clic altrove.
-    m.append(h("button", { class: "menu-item", role: "menuitem", onclick: (ev: MouseEvent) => {
+    const item = h("button", { class: "menu-item", role: "menuitem", tabindex: "-1", onclick: (ev: MouseEvent) => {
+      // Il clic non arriva al documento: chiuderebbe subito un menu annidato.
       ev.stopPropagation();
-      if (nested && performance.now() < ready) return;
+      if (nested && ev.detail > 0 && performance.now() < ready) return;
       m.remove();
+      // Il fuoco torna subito all'elemento di prima: un dialogo aperto
+      // dall'azione lo ricorda e ce lo riporta quando si chiude.
+      if (opener?.isConnected) opener.focus({ preventScroll: true });
       fromItem = true;
-      try { en[1](); } finally { fromItem = false; }
-      // Nessun menu annidato: il fuoco torna all'elemento di prima (es. la
-      // griglia, per continuare da tastiera), se l'azione non l'ha già
-      // portato altrove (es. un dialogo).
-      if (!document.querySelector(".menu")) {
-        const active = document.activeElement;
-        if ((!active || active === document.body) && opener?.isConnected) opener.focus({ preventScroll: true });
-        opener = null;
+      try { en[1](); } finally {
+        fromItem = false;
+        if (!document.querySelector(".menu")) opener = null;
       }
-    } }, en[0]));
+    } }, en[0]);
+    // Il mouse sposta anche il fuoco: una sola voce evidenziata alla volta.
+    item.addEventListener("mouseenter", () => item.focus({ preventScroll: true }));
+    m.append(item);
   }
   document.body.append(m);
   const r = m.getBoundingClientRect();
-  m.style.left = `${Math.min(e.clientX, innerWidth - r.width - 8)}px`;
-  m.style.top = `${Math.min(e.clientY, innerHeight - r.height - 8)}px`;
-  // Il fuoco entra nel menu, così si usa anche da tastiera.
+  m.style.left = `${Math.max(0, Math.min(e.clientX, innerWidth - r.width - 8))}px`;
+  m.style.top = `${Math.max(0, Math.min(e.clientY, innerHeight - r.height - 8))}px`;
   m.querySelector<HTMLElement>(".menu-item")?.focus({ preventScroll: true });
 }
