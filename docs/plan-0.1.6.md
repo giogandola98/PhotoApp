@@ -514,7 +514,8 @@ Stima: 6 giorni.
 
 Nella review prima della 0.1.5 sono state corrette le cose rapide (etichette, `aria-pressed`, `aria-current`, barre di avanzamento, visualizzatore come finestra modale, contrasti). Restano, da fare nella 0.1.6:
 - **Griglia**: semantica `listbox`/`grid` con `aria-selected`, elemento attivo con `aria-activedescendant` (la griglia è virtualizzata: le celle fuori schermo non esistono), annuncio di posizione e totale.
-- **Menu contestuali e del tema**: `role="menu"`/`menuitem` (o `menuitemradio` per il tema), apertura da tastiera (Maiusc+F10, tasto Menu), frecce, Esc, fuoco che torna dove era.
+- **Menu contestuali e del tema**: fatti nella 0.1.9 ruoli `menu`/`menuitem`, frecce, Inizio/Fine, Esc e Tab, fuoco che entra nel menu e torna dove era. Restano: apertura da tastiera (Maiusc+F10, tasto Menu, con il menu sulla cella a fuoco), `menuitemradio` per il tema, nome accessibile del menu e `aria-haspopup` sulle voci che aprono un altro menu.
+- **Scelta della posizione sulla mappa**: coordinate scelte annunciate (regione live), campi latitudine/longitudine o "usa il centro della mappa" come alternativa da tastiera al clic, testi dei controlli di maplibre tradotti.
 - **Ritaglio da tastiera**: riquadro e maniglie spostabili con le frecce (Maiusc per passi grandi), proporzione bloccata come col mouse, valori annunciati.
 - **Mappa**: segnaposti raggiungibili con Tab e attivabili con Invio, con nome (luogo e numero di foto); alternativa a elenco per chi non usa la mappa.
 - **Visualizzatore ingrandito**: con lo zoom attivo le frecce spostano la foto (Maiusc per passi grandi) invece di non fare nulla.
