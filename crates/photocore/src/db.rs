@@ -187,6 +187,17 @@ pub fn grid_bytes(items: &[GridItem]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Saved adjustments of an item with their version, for a write that
+/// succeeds only if nobody changed them in the meantime.
+#[derive(Debug, Clone)]
+pub struct AdjState {
+    /// The editor's JSON, `None` if there are none.
+    pub json: Option<String>,
+    /// `adj_ver`: grows at every change of the adjustments.
+    pub ver: i64,
+    pub trashed: bool,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct MapPoint(pub i64, pub f64, pub f64); // id, lat, lon
 
@@ -1955,22 +1966,23 @@ impl Db {
 
     /// Saved adjustments, their version and whether the item is in the trash;
     /// `None` if the item doesn't exist.
-    pub fn adjustments_state(&self, id: i64) -> Result<Option<(Option<String>, i64, bool)>> {
+    pub fn adjustments_state(&self, id: i64) -> Result<Option<AdjState>> {
         Ok(self
             .conn
             .query_row(
                 "SELECT adjustments, adj_ver, trashed_at IS NOT NULL FROM assets WHERE id=?1",
                 [id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok(AdjState { json: r.get(0)?, ver: r.get(1)?, trashed: r.get(2)? }),
             )
             .optional()?)
     }
 
     /// Saves the adjustments only if nobody changed them in the meantime
-    /// (same version `ver`); false if they changed.
+    /// (same version `ver`) and the item is not in the Trash; false otherwise.
     pub fn set_adjustments_if(&self, id: i64, json: &str, ver: i64) -> Result<bool> {
         let n = self.conn.execute(
-            "UPDATE assets SET adjustments=?2, adj_ver=adj_ver+1 WHERE id=?1 AND adj_ver=?3",
+            "UPDATE assets SET adjustments=?2, adj_ver=adj_ver+1 \
+             WHERE id=?1 AND adj_ver=?3 AND trashed_at IS NULL",
             params![id, json, ver],
         )?;
         Ok(n == 1)

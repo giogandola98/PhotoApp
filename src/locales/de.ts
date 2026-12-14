@@ -431,6 +431,8 @@ export const de: Dict = {
   "edit.revert": "Original wiederherstellen",
   "edit.auto": "Automatisch verbessern",
   "edit.autoWorking": "Wird berechnet …",
+  "edit.autoApplied": "Automatische Verbesserung angewendet",
+  "edit.autoUndone": "Automatische Verbesserung rückgängig gemacht",
   "edit.autoHint": "Licht und Farbe aus dem Foto berechnet, frei änderbar. Ein weiterer Klick stellt die vorherigen Werte wieder her.",
   "edit.autoFailed": "Automatische Verbesserung kann nicht berechnet werden",
   "edit.done": "Fertig",

@@ -2815,7 +2815,7 @@ fn auto_enhance_many_items() {
     assert_eq!(lib.asset(photo).unwrap().adjustments.as_deref(), Some("non json"));
     // Conditional write: with an old version nothing is written.
     let db = lib.db();
-    let (_, ver, _) = db.adjustments_state(photo).unwrap().unwrap();
+    let ver = db.adjustments_state(photo).unwrap().unwrap().ver;
     assert!(!db.set_adjustments_if(photo, "{}", ver - 1).unwrap());
     assert!(db.set_adjustments_if(photo, "{}", ver).unwrap());
     drop(db);

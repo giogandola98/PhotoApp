@@ -48,6 +48,8 @@ export class Viewer {
   private adj: Adjustments = cloneAdj(DEFAULT_ADJ);
   /** Light and color before auto enhance: if set, it is active and a click removes it. */
   private autoPrev: Pick<Adjustments, (typeof AUTO_KEYS)[number]> | null = null;
+  /** Persistent live region for announcements (auto enhance). */
+  private status: HTMLElement;
   /** Items for which auto enhance is being computed. */
   private autoBusy = new Set<number>();
   /** Crop sub-mode: the whole photo is shown with the frame on top. */
@@ -89,10 +91,13 @@ export class Viewer {
     );
     this.stage = h("div", { class: "v-stage" });
     this.side = h("div", { class: "v-side" });
+    // Live region that stays in the DOM (outside the side panel, which is
+    // rebuilt): only a text change on an existing region is announced reliably.
+    this.status = h("span", { class: "sr-only", role: "status", "aria-live": "polite" });
     const prev = h("button", { class: "v-nav left", "aria-label": t("v.prev"), onclick: () => this.go(-1) }, icon("back", 26));
     const next = h("button", { class: "v-nav right", "aria-label": t("v.next"), onclick: () => this.go(1) }, icon("back", 26));
     // Modal window for screen readers: the name is the title (date and file).
-    this.el = h("div", { class: "viewer hidden", role: "dialog", "aria-modal": "true", "aria-labelledby": "v-title", tabindex: "-1" }, top, h("div", { class: "v-body" }, h("div", { class: "v-main" }, this.stage, prev, next), this.side));
+    this.el = h("div", { class: "viewer hidden", role: "dialog", "aria-modal": "true", "aria-labelledby": "v-title", tabindex: "-1" }, top, h("div", { class: "v-body" }, h("div", { class: "v-main" }, this.stage, prev, next), this.side), this.status);
     // Capture phase: when the viewer is open, keys do not
     // reach the grid underneath.
     window.addEventListener("keydown", (e) => this.onKey(e), true);
@@ -509,8 +514,6 @@ export class Viewer {
       title: t("edit.autoHint"),
       onclick: () => void this.toggleAuto(),
     }, icon("wand", 15), t("edit.auto")));
-    // The running computation is announced separately: the button name does not change.
-    panel.append(h("span", { class: "sr-only", role: "status" }, busy ? t("edit.autoWorking") : ""));
     let group = "";
     for (const s of SLIDERS) {
       if (s.group !== group) { group = s.group; panel.append(h("h4", {}, t(s.group))); }
@@ -791,10 +794,12 @@ export class Viewer {
       Object.assign(this.adj, this.autoPrev);
       this.autoPrev = null;
       this.renderAutoSide();
+      this.announce(t("edit.autoUndone"));
       return;
     }
     this.autoBusy.add(a.id);
     this.renderAutoSide();
+    this.announce(t("edit.autoWorking"));
     // Measure only the part that remains with the current geometry (even if
     // not saved yet).
     const { rot, flip, angle, crop } = this.adj;
@@ -803,6 +808,7 @@ export class Viewer {
       v = await api.autoAdjust(a.id, JSON.stringify({ rot, flip, angle, crop }));
     } catch (e) {
       this.autoBusy.delete(a.id);
+      this.announce("");
       if (this.cur !== a) return;
       this.renderAutoSide();
       await dialog.alert(t("edit.autoFailed"), errorText(e));
@@ -811,20 +817,30 @@ export class Viewer {
     }
     this.autoBusy.delete(a.id);
     // Meanwhile the user moved to another photo or left the editor.
-    if (this.cur !== a || this.mode !== "edit") return;
+    if (this.cur !== a || this.mode !== "edit") { this.announce(""); return; }
     const prev = {} as Record<(typeof AUTO_KEYS)[number], number>;
     for (const k of AUTO_KEYS) { prev[k] = this.adj[k]; this.adj[k] = v[k]; }
     this.autoPrev = prev;
     this.renderAutoSide();
+    this.announce(t("edit.autoApplied"));
   }
 
-  /** Redraws panel and photo after the wand; focus returns to its
-   *  button only if it was there (or lost), not if a slider is in use meanwhile. */
+  /** Text for screen readers in the persistent live region. */
+  private announce(text: string) {
+    this.status.textContent = text;
+  }
+
+  /** Redraws panel and photo after the wand. Focus goes back to the same
+   *  control of the rebuilt panel (the wand, or the slider in use meanwhile);
+   *  if it was lost, to the wand. */
   private renderAutoSide() {
     const act = document.activeElement;
-    const keep = !act || act === document.body || (act as HTMLElement).classList?.contains("auto-btn");
+    const controls = () => [...this.side.querySelectorAll<HTMLElement>("button, input, select, textarea")];
+    const at = act instanceof HTMLElement && this.side.contains(act) ? controls().indexOf(act) : -1;
+    const lost = !act || act === document.body;
     this.renderSide();
-    if (keep) this.side.querySelector<HTMLElement>(".auto-btn")?.focus();
+    if (at >= 0) controls()[at]?.focus();
+    else if (lost) this.side.querySelector<HTMLElement>(".auto-btn")?.focus();
     this.drawGl();
   }
 

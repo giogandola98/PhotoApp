@@ -174,9 +174,11 @@ impl Sampler {
         Stats { hist, n, chroma: chroma / n.max(1) as f32 }
     }
 
-    /// Conservative white balance. The average cast of the midtones must be
-    /// moderate (otherwise the scene is colored on its own: sunset, room
-    /// lights); then it is measured only on bright points that are already
+    /// Conservative white balance. The average cast of the mid-to-light tones
+    /// (max channel 25–245) must stay within red/green and blue/green ratios
+    /// of 0.55–1.8 (otherwise the scene is colored on its own: sunset, room
+    /// lights); then it is measured only on points with a max channel of at
+    /// least 60 that are already
     /// nearly gray as they are (not after a correction taken from the mean,
     /// which would make a single-color scene "neutral"). Without enough such
     /// points (lawn, foliage, sea) nothing is corrected, and the correction
@@ -252,11 +254,11 @@ fn solve(mut lo: f32, mut hi: f32, f: impl Fn(f32) -> bool) -> f32 {
 }
 
 /// Automatic adjustments for an image (usually the editor's working
-/// preview, already downscaled).
-pub fn auto(img: &RgbImage) -> Auto {
+/// preview, already downscaled); `None` if it has no pixels to measure.
+pub fn auto(img: &RgbImage) -> Option<Auto> {
     let s = Sampler::new(img);
     if s.px.is_empty() {
-        return Auto::default();
+        return None;
     }
     let mut a = Auto::default();
     (a.temp, a.tint) = s.white_balance();
@@ -327,7 +329,7 @@ pub fn auto(img: &RgbImage) -> Auto {
             *v = 0.0;
         }
     }
-    a
+    Some(a)
 }
 
 #[cfg(test)]
@@ -335,6 +337,10 @@ mod tests {
     use super::*;
     use crate::edits::apply;
     use image::{DynamicImage, Rgb};
+
+    fn run(img: &RgbImage) -> Auto {
+        auto(img).expect("measurable image")
+    }
 
     /// "Natural" scene: a gradient with a bit of color, to darken or tint.
     fn scene(gain: f32, cast: [f32; 3]) -> RgbImage {
@@ -358,19 +364,19 @@ mod tests {
 
     #[test]
     fn dark_photo_gets_brighter_bright_photo_darker() {
-        let dark = auto(&scene(0.4, [1.0; 3]));
+        let dark = run(&scene(0.4, [1.0; 3]));
         assert!(dark.exposure > 0.5, "{dark:?}");
-        let bright = auto(&scene(1.6, [1.0; 3]));
+        let bright = run(&scene(1.6, [1.0; 3]));
         assert!(bright.exposure < -0.1, "{bright:?}");
         // Already right: exposure does not change.
-        let fine = auto(&scene(0.9, [1.0; 3]));
+        let fine = run(&scene(0.9, [1.0; 3]));
         assert_eq!(fine.exposure, 0.0, "{fine:?}");
     }
 
     #[test]
     fn the_result_is_brighter_and_closer_to_the_target() {
         let img = scene(0.5, [1.0; 3]);
-        let a = auto(&img);
+        let a = run(&img);
         let out = apply(&DynamicImage::ImageRgb8(img.clone()), &a.adjustments());
         let (before, after) = (median_luma(&img), median_luma(&out));
         assert!(after > before + 0.1, "{before} → {after}");
@@ -380,27 +386,27 @@ mod tests {
     #[test]
     fn a_blue_cast_is_warmed_a_neutral_photo_is_left_alone() {
         // Slight cast (camera with a slightly wrong white balance).
-        let blue = auto(&scene(0.9, [0.985, 1.0, 1.015]));
+        let blue = run(&scene(0.9, [0.985, 1.0, 1.015]));
         assert!(blue.temp > 4.0, "{blue:?}");
         // Near the nearly-gray limit: almost no correction, not the maximum
         // (no jump at the threshold).
-        let near = auto(&scene(0.9, [0.97, 1.0, 1.03]));
+        let near = run(&scene(0.9, [0.97, 1.0, 1.03]));
         assert!(near.temp.abs() < blue.temp.abs(), "{near:?} {blue:?}");
         // Strong cast: intentional colored light, it stays.
-        let strong = auto(&scene(0.9, [0.8, 0.95, 1.15]));
+        let strong = run(&scene(0.9, [0.8, 0.95, 1.15]));
         assert_eq!(strong.temp, 0.0, "{strong:?}");
         // Uniform cream wall: not pushed towards blue.
-        let cream = auto(&RgbImage::from_fn(100, 100, |x, _| Rgb([225, 215, 200 + (x % 3) as u8])));
+        let cream = run(&RgbImage::from_fn(100, 100, |x, _| Rgb([225, 215, 200 + (x % 3) as u8])));
         assert!(cream.temp.abs() <= 3.0 && cream.tint.abs() <= 3.0, "{cream:?}");
-        let neutral = auto(&scene(0.9, [1.0, 1.0, 1.0]));
-        assert!(neutral.temp.abs() <= 6.0 && neutral.tint.abs() <= 6.0, "{neutral:?}");
+        let neutral = run(&scene(0.9, [1.0, 1.0, 1.0]));
+        assert!(neutral.temp.abs() <= 1.0 && neutral.tint.abs() <= 1.0, "{neutral:?}");
     }
 
     #[test]
     fn a_strongly_colored_scene_keeps_its_color() {
         // Sunset: all orange, no neutral area.
         let img = RgbImage::from_fn(100, 100, |x, _| Rgb([200, 90 + (x % 40) as u8, 20]));
-        let a = auto(&img);
+        let a = run(&img);
         assert_eq!((a.temp, a.tint), (0.0, 0.0), "{a:?}");
     }
 
@@ -409,16 +415,16 @@ mod tests {
         // Lawn or foliage: green in all tones, within the 0.55–1.8 limits
         // but without any gray point. It is not a cast to remove.
         let img = scene(0.9, [0.7, 1.0, 0.6]);
-        let a = auto(&img);
+        let a = run(&img);
         assert_eq!((a.temp, a.tint), (0.0, 0.0), "{a:?}");
     }
 
     #[test]
     fn running_it_again_on_the_result_changes_little() {
         let img = scene(0.6, [0.985, 1.0, 1.015]);
-        let a = auto(&img);
+        let a = run(&img);
         let out = apply(&DynamicImage::ImageRgb8(img), &a.adjustments());
-        let again = auto(&out);
+        let again = run(&out);
         assert!(again.exposure.abs() < 0.35, "{a:?} then {again:?}");
         // The cast is partly corrected: the second pass removes less of it.
         assert!(again.temp.abs() < a.temp.abs(), "{a:?} then {again:?}");
@@ -430,14 +436,21 @@ mod tests {
             RgbImage::new(1, 1),
             RgbImage::from_pixel(10, 10, Rgb([255; 3])),
             RgbImage::from_pixel(10, 10, Rgb([0, 0, 255])),
-            RgbImage::new(0, 0),
         ] {
-            let a = auto(&img);
+            let a = run(&img);
             for v in [a.exposure, a.contrast, a.highlights, a.shadows, a.whites, a.blacks, a.temp, a.tint, a.vibrance] {
                 assert!(v.is_finite() && v.abs() <= 100.0, "{a:?}");
             }
             assert!(a.exposure.abs() <= 2.0);
         }
+        // Nothing to measure: no values at all (never zeros that would be saved).
+        assert_eq!(auto(&RgbImage::new(0, 0)), None);
+    }
+
+    #[test]
+    fn a_warm_cast_is_cooled() {
+        let warm = run(&scene(0.9, [1.015, 1.0, 0.985]));
+        assert!(warm.temp < -4.0, "{warm:?}");
     }
 
     #[test]

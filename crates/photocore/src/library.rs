@@ -114,7 +114,7 @@ const AUTO_SIZE: u32 = 768;
 pub struct AutoReport {
     pub total: usize,
     pub done: usize,
-    /// Videos, which have no adjustments.
+    /// Videos (no adjustments) and items in the Trash.
     pub skipped: usize,
     pub failed: usize,
     /// The first errors (at most 100), with the file name.
@@ -1164,7 +1164,9 @@ impl Library {
             Some(g) => edits::apply(&img, &auto::geometry_only(g)),
             None => img.to_rgb8(),
         };
-        Ok(auto::auto(&visible))
+        // Nothing to measure (empty image or crop): an error, never zeros
+        // that would wipe the saved light and color.
+        auto::auto(&visible).ok_or_else(|| anyhow!(tr!(AutoNotMeasurable)))
     }
 
     /// Auto enhancement of several items: for each one, light and color are
@@ -1173,7 +1175,7 @@ impl Library {
     /// are skipped; unreadable saved adjustments are not overwritten. Each
     /// item is saved on its own, and only if nobody changed its adjustments in
     /// the meantime (e.g. a crop saved from the editor): in that case it is
-    /// redone with the new ones.
+    /// redone with the new ones, at most three times, then reported as failed.
     pub fn auto_adjust_many(
         &self,
         ids: &[i64],
@@ -1211,14 +1213,21 @@ impl Library {
 
     /// One item of `auto_adjust_many`: true if enhanced, false if skipped.
     fn auto_one(&self, id: i64) -> Result<bool> {
+        self.auto_one_with(id, &mut |_| {})
+    }
+
+    /// `auto_one` with a hook called after the computation and before the
+    /// write (attempt number), so tests can change the adjustments meanwhile.
+    fn auto_one_with(&self, id: i64, before_write: &mut dyn FnMut(usize)) -> Result<bool> {
         // Adjustments changed during the computation: redo, at most three
-        // times, also re-reading the item (its base image may change).
-        for _ in 0..3 {
+        // times, also re-reading the item (its base image may change); then
+        // the item is reported as failed.
+        for attempt in 0..3 {
             let a = self.asset(id)?;
             if Self::display(&a).2 == Kind::Video {
                 return Ok(false);
             }
-            let Some((saved, ver, trashed)) = self.db().adjustments_state(id)? else {
+            let Some(crate::db::AdjState { json: saved, ver, trashed }) = self.reader().adjustments_state(id)? else {
                 anyhow::bail!(tr!(AssetNotFound));
             };
             if trashed {
@@ -1232,6 +1241,7 @@ impl Library {
             let json = found
                 .merge_into(saved.as_deref())
                 .ok_or_else(|| anyhow!(tr!(AdjustmentsUnreadable)))?;
+            before_write(attempt);
             if self.db().set_adjustments_if(id, &json, ver)? {
                 return Ok(true);
             }
@@ -3506,6 +3516,60 @@ pub fn sniff_ext(b: &[u8]) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One imported photo in a new library.
+    fn library_with_a_photo() -> (tempfile::TempDir, tempfile::TempDir, Library, i64) {
+        let src = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        image::RgbImage::from_fn(64, 48, |x, y| image::Rgb([(x * 2) as u8, (y * 3) as u8, 40]))
+            .save(src.path().join("a.jpg"))
+            .unwrap();
+        let lib = Library::open(dir.path().join("T.photoapp")).unwrap();
+        crate::import::import_folder(&lib, src.path(), &AtomicBool::new(false), &mut |_| {}).unwrap();
+        let id = lib.reader().grid(crate::db::Filter::All).unwrap()[0].0;
+        (src, dir, lib, id)
+    }
+
+    #[test]
+    fn auto_enhance_is_redone_when_the_editor_saves_meanwhile() {
+        let (_src, _dir, lib, id) = library_with_a_photo();
+        // The editor saves a crop while the first attempt is being computed:
+        // the write is refused and the second attempt keeps the crop.
+        let mut calls = Vec::new();
+        let done = lib
+            .auto_one_with(id, &mut |attempt| {
+                calls.push(attempt);
+                if attempt == 0 {
+                    lib.set_adjustments(id, Some(r#"{"crop":[0,0,0.5,0.5]}"#)).unwrap();
+                }
+            })
+            .unwrap();
+        assert!(done);
+        assert_eq!(calls, [0, 1]);
+        let saved: serde_json::Value =
+            serde_json::from_str(&lib.asset(id).unwrap().adjustments.unwrap()).unwrap();
+        assert_eq!(saved["crop"], serde_json::json!([0, 0, 0.5, 0.5]));
+        assert!(saved.get("exposure").is_some());
+
+        // Changed at every attempt: after three it fails and the last
+        // adjustments saved by the editor stay.
+        let err = lib
+            .auto_one_with(id, &mut |_| lib.set_adjustments(id, Some(r#"{"saturation":7}"#)).unwrap())
+            .unwrap_err();
+        assert_eq!(err.to_string(), tr!(AdjustmentsBusy).to_string());
+        assert_eq!(lib.asset(id).unwrap().adjustments.as_deref(), Some(r#"{"saturation":7}"#));
+
+        // Moved to the Trash meantime: not written, skipped.
+        let skipped = lib
+            .auto_one_with(id, &mut |attempt| {
+                if attempt == 0 {
+                    lib.db().trash(&[id], Some(1)).unwrap();
+                }
+            })
+            .unwrap();
+        assert!(!skipped);
+        assert_eq!(lib.asset(id).unwrap().adjustments.as_deref(), Some(r#"{"saturation":7}"#));
+    }
 
     #[test]
     fn thumb_fix_drops_only_derivatives_and_faces_once() {
