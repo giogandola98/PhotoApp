@@ -52,10 +52,11 @@ pub fn mirror_dir(parent: &Path, lib_root: &Path, library_id: &str) -> Result<Pa
         // Una copia staccata (aperta come libreria) non si riprende, anche
         // se il suo marcatore vecchio, non rinominato, cita ancora questa
         // libreria.
-        let detached = std::fs::symlink_metadata(
-            dir.join(photocore::library::BACKUP_MARKER_DETACHED),
-        )
-        .is_ok();
+        // Se non si riesce a sapere, la si tratta come staccata.
+        let detached = !matches!(
+            std::fs::symlink_metadata(dir.join(photocore::library::BACKUP_MARKER_DETACHED)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound
+        );
         if !detached && marker_library_id(&dir).as_deref() == Some(library_id) {
             return Ok(plain_path(dir));
         }

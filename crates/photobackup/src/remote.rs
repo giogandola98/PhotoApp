@@ -154,7 +154,7 @@ impl FsRemote {
         }
         let parent_ok = self.root.parent().is_some_and(|p| p.is_dir());
         if self.root_seen.load(Ordering::Relaxed) || !parent_ok {
-            log::info!("{} sparita durante il giro", self.root.display());
+            log::warn!("{} sparita durante il giro", self.root.display());
             return Err(crate::engine::BackupError::Unreachable.into());
         }
         match fs::create_dir(&self.root) {
@@ -377,6 +377,9 @@ pub mod fake {
         pub fail_after_puts: AtomicUsize,
         /// Le eliminazioni falliscono (file bloccato o in sola lettura).
         pub fail_deletes: AtomicBool,
+        /// Dopo quante scritture la copia viene aperta come libreria
+        /// (compare il marcatore "staccata"); 0 = mai.
+        pub detach_after_puts: AtomicUsize,
         pub puts: AtomicUsize,
         pub deletes: AtomicUsize,
         pub barriers: AtomicUsize,
@@ -428,7 +431,13 @@ pub mod fake {
                 }
             }
             self.files.lock().unwrap().insert(path.to_string(), data);
-            self.puts.fetch_add(1, Ordering::SeqCst);
+            let n = self.puts.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == self.detach_after_puts.load(Ordering::SeqCst) {
+                self.files.lock().unwrap().insert(
+                    photocore::library::BACKUP_MARKER_DETACHED.to_string(),
+                    b"{}".to_vec(),
+                );
+            }
             Ok(res)
         }
         fn barrier(&self) -> Result<()> {
