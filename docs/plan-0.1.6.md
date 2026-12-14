@@ -11,7 +11,7 @@ per pubblicare prima. Ogni sottorelease passa dalla full review obbligatoria
 | 0.1.6 | Catalogo v5, menu Opzioni nativo su tutte le piattaforme, `JobRegistry`; copia di sicurezza su cartella (disco esterno, NAS, cartella cloud) | 1, 2 |
 | 0.1.7 | Correzione della copia su cartella: un originale eliminato resta finché un catalogo conservato lo cita (vedi 2.13) | — |
 | 0.1.8 | Copia di sicurezza remota su S3 (AWS, B2, R2, Wasabi, MinIO), cifratura accesa di default, portachiavi, ripristino guidato, cartella locale cifrata | 3a |
-| 0.1.9 | Correzione: le voci di menu che aprono un altro menu (es. "Aggiungi ad album" dal tasto destro sulla griglia) non facevano niente | — |
+| 0.1.9 | Correzione: le voci di menu che aprono un altro menu (es. "Aggiungi ad album" dal tasto destro sulla griglia) non facevano niente; menu usabili da tastiera; stessa posizione per più foto scelte (es. una raffica), anticipata dalla modifica di più foto della 0.1.12 | — |
 | 0.1.10 | Copia di sicurezza su SFTP | 3b |
 | 0.1.11 | Immich: import una tantum, sincronizzazione continua, Immich come destinazione della copia (sezione 13) | 3c |
 | 0.1.12 | Modifica di più foto insieme con annulla; stelline e parole chiave (XMP); miglioramento automatico ("bacchetta magica") | 4, 5 |
@@ -382,7 +382,7 @@ Stima: 3 giorni, compresi i punti di aggancio e la v5.
   - Raddrizza
   - Ritaglio
 - **Rotazione**: `rotate(ids, ±90)`, con la stessa matematica di ritaglio del visore, spostata in un'unica funzione Rust testata.
-- **Data, ora e luogo**: usano le funzioni esistenti.
+- **Data, ora e luogo**: usano le funzioni esistenti (la stessa posizione per più foto c'è già dalla 0.1.9, dal menu del tasto destro).
 - **Transazioni**: ogni operazione sta in una transazione con la sua voce di annullamento.
 - **Video**: esclusi e contati nel risultato.
 - **Annulla e ripeti**: ripristinano solo dove il valore attuale è ancora quello registrato.
