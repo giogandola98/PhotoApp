@@ -1,6 +1,6 @@
-# Test e controlli a ogni push / pull request, su Linux, macOS e Windows.
-# Le azioni di terzi sono fissate a un commit (il commento dice la versione):
-# un tag spostato non può cambiare cosa gira qui.
+# Tests and checks on every push / pull request, on Linux, macOS and Windows.
+# Third-party actions are pinned to a commit (the comment gives the version):
+# a moved tag cannot change what runs here.
 name: ci
 
 on:
@@ -8,7 +8,7 @@ on:
     branches: [main]
   pull_request:
 
-# Solo lettura del repository: la CI non scrive nulla.
+# Read-only access to the repository: CI writes nothing.
 permissions:
   contents: read
 
@@ -21,7 +21,7 @@ jobs:
     runs-on: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - name: Dipendenze Linux
+      - name: Linux dependencies
         if: matrix.platform == 'ubuntu-22.04'
         run: |
           sudo apt-get update
@@ -32,15 +32,15 @@ jobs:
           cache: npm
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
-          # Con l'azione fissata a un commit la versione va detta qui.
+          # With the action pinned to a commit, the version must be given here.
           toolchain: stable
           components: clippy
       - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      # Server S3 di prova per i test della copia di sicurezza remota (solo
-      # Linux): `rclone serve s3` (MinIO non pubblica più immagini),
-      # immagine fissata per digest (rclone 1.76.1). Senza, quei test si
-      # saltano da soli.
-      - name: Server S3 di prova
+      # Test S3 server for the remote backup tests (Linux only):
+      # `rclone serve s3` (MinIO no longer publishes images), image pinned
+      # by digest (rclone 1.76.1). Without it, those tests skip
+      # themselves.
+      - name: Test S3 server
         if: matrix.platform == 'ubuntu-22.04'
         run: |
           docker run -d --name s3 -p 127.0.0.1:9100:9100 --tmpfs /data \
@@ -54,8 +54,8 @@ jobs:
       - run: npx tsc --noEmit
       - run: npm run check:i18n
       - run: npm run build
-      # Gli stessi test della regola in CLAUDE.md (`cargo test --workspace`);
-      # photocore in release per la velocità dei test sulle immagini.
+      # The same tests as the rule in CLAUDE.md (`cargo test --workspace`);
+      # photocore in release for the speed of the image tests.
       - run: cargo test -p photocore --release
       - run: cargo test --workspace --exclude photocore
       - run: cargo clippy --workspace --all-targets -- -D warnings
@@ -64,8 +64,8 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      # Il controllo tag = versione è in release.yml (questo flusso non gira sui tag).
-      - name: Versione unica (Cargo = package.json)
+      # The tag = version check is in release.yml (this workflow does not run on tags).
+      - name: Single version (Cargo = package.json)
         run: |
           cargo_v=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
           npm_v=$(node -p "require('./package.json').version")
@@ -74,6 +74,6 @@ jobs:
       - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: cargo-audit
-      # Fallisce sulle vulnerabilità; le librerie "non mantenute" restano avvisi.
-      - name: Vulnerabilità note nelle dipendenze
+      # Fails on vulnerabilities; "unmaintained" crates stay warnings.
+      - name: Known vulnerabilities in dependencies
         run: cargo audit

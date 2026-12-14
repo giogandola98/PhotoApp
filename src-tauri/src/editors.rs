@@ -1,7 +1,7 @@
-//! Integrazione con editor RAW esistenti (darktable, RawTherapee) per l'editing
-//! avanzato. L'originale nella libreria non viene mai toccato: l'editor lavora
-//! su una copia in `<libreria>/edits/<id>/<nome originale>`, accanto alla
-//! quale salva il proprio file di modifiche (.xmp / .pp3).
+//! Integration with existing RAW editors (darktable, RawTherapee) for advanced
+//! editing. The original in the library is never touched: the editor works on
+//! a copy in `<library>/edits/<id>/<original name>`, next to which it saves
+//! its own edit file (.xmp / .pp3).
 
 use photocore::tr;
 use photocore::Library;
@@ -45,7 +45,7 @@ fn candidates() -> Vec<(&'static str, &'static str, Vec<PathBuf>)> {
             "darktable",
             vec![pf.join(r"darktable\bin\darktable.exe")],
         ));
-        // RawTherapee si installa in una cartella con la versione nel nome.
+        // RawTherapee installs into a folder with the version in its name.
         let rt: Vec<PathBuf> = std::fs::read_dir(pf.join("RawTherapee"))
             .map(|it| {
                 it.filter_map(|e| e.ok())
@@ -87,7 +87,7 @@ pub fn open(lib: &Library, id: i64, editor: &str) -> anyhow::Result<()> {
         .into_iter()
         .find(|e| e.id == editor)
         .ok_or_else(|| anyhow::anyhow!(tr!(EditorNotInstalled, editor = editor)))?;
-    // Copia di lavoro nella libreria (clonata, verificata, scade se non più usata).
+    // Working copy in the library (cloned, verified, expires when no longer used).
     let file = lib.edit_copy(id)?;
     if cfg!(target_os = "macos") {
         Command::new("open")

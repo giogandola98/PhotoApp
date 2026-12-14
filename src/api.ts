@@ -1,13 +1,13 @@
-// Ponte verso il backend Rust (comandi Tauri) e URL del protocollo media://.
+// Bridge to the Rust backend (Tauri commands) and media:// protocol URLs.
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { locale, t } from "./i18n";
 
 /**
- * Elementi della griglia in formato binario (16 byte ciascuno, little-endian):
- * 0 f64 taken_at, 8 u32 id, 12 u16 versione delle modifiche, 14 u8 flag
- * (bit 0-1 tipo: 0 foto, 1 RAW, 2 video; bit 2 preferito; bit 3 Live Photo).
- * Niente oggetti per elemento: anche 500 000 foto sono 8 MB di array.
+ * Grid items in binary format (16 bytes each, little-endian):
+ * 0 f64 taken_at, 8 u32 id, 12 u16 edit version, 14 u8 flags
+ * (bits 0-1 kind: 0 photo, 1 RAW, 2 video; bit 2 favorite; bit 3 Live Photo).
+ * No object per item: even 500 000 photos are 8 MB of arrays.
  */
 export class GridData {
   readonly n: number;
@@ -25,7 +25,7 @@ export class GridData {
     this.u8 = new Uint8Array(buf, 0, this.n * 16);
   }
   static empty() { return new GridData(new ArrayBuffer(0)); }
-  /** Dalla risposta del backend (byte grezzi). */
+  /** From the backend response (raw bytes). */
   static from(raw: unknown): GridData {
     if (raw instanceof ArrayBuffer) return new GridData(raw);
     if (ArrayBuffer.isView(raw)) {
@@ -42,11 +42,11 @@ export class GridData {
     const k = 16 * i + 14;
     this.u8[k] = v ? this.u8[k] | 4 : this.u8[k] & ~4;
   }
-  /** Copia l'elemento `j` di `other` sopra l'elemento `i` (stesso id, dati aggiornati). */
+  /** Copies item `j` of `other` over item `i` (same id, updated data). */
   copyFrom(i: number, other: GridData, j: number) {
     this.u8.set(other.u8.subarray(16 * j, 16 * j + 16), 16 * i);
   }
-  /** Nuovo elenco con i soli elementi per cui `keep` è vero (ordine invariato). */
+  /** New list with only the items for which `keep` is true (order unchanged). */
   filter(keep: (i: number) => boolean): GridData {
     const out = new Uint32Array(this.n * 4);
     let m = 0;
@@ -57,14 +57,14 @@ export class GridData {
     }
     return new GridData(out.buffer.slice(0, m * 16));
   }
-  /** Elenco degli id (array normale: serve al visualizzatore e al riordino). */
+  /** List of ids (plain array: used by the viewer and by reordering). */
   ids(): number[] {
     const out = new Array<number>(this.n);
     for (let i = 0; i < this.n; i++) out[i] = this.u32[4 * i + 2];
     return out;
   }
 }
-/** Luce e colore proposti dal miglioramento automatico (stessi nomi dei cursori). */
+/** Light and color proposed by auto enhance (same names as the sliders). */
 export interface AutoAdj {
   exposure: number; contrast: number; highlights: number; shadows: number; whites: number; blacks: number;
   temp: number; tint: number; vibrance: number;
@@ -84,7 +84,7 @@ export interface Stats {
 }
 export interface LibraryInfo {
   path: string; stats: Stats;
-  /** Cambia quando i contenuti in cache non valgono più (ripristino, eliminazione, verifica). */
+  /** Changes when cached content is no longer valid (restore, deletion, verification). */
   cache_gen: number;
 }
 export type AlbumSort = "newest" | "oldest" | "manual";
@@ -105,56 +105,56 @@ export interface Progress {
   phase: string; total: number; done: number; imported: number; duplicates: number; failed: number;
   bytes_in: number; bytes_stored: number; current: string; errors: string[]; skipped: number;
   log_file: string | null;
-  /** File importati la cui copia nella libreria non corrisponde all'originale. */
+  /** Imported files whose copy in the library does not match the original. */
   unverified: string[];
-  /** Import interrotto con Stop. */
+  /** Import interrupted with Stop. */
   cancelled: boolean;
-  /** Foto già nel cestino tornate nella libreria perché importate di nuovo. */
+  /** Photos already in the trash, back in the library because imported again. */
   restored: number;
-  /** Recupero degli originali orfani: file non riconosciuti. */
+  /** Orphan originals recovery: unrecognized files. */
   unrecognized: number;
-  /** Originali rovinati o mancanti nella libreria riscritti dalla sorgente. */
+  /** Damaged or missing originals in the library rewritten from the source. */
   repaired: number;
-  /** Cartelle della sorgente che non si sono potute leggere. */
+  /** Source folders that could not be read. */
   unreadable: number;
-  /** I loro messaggi (i primi). */
+  /** Their messages (the first ones). */
   unreadable_dirs: string[];
-  /** Avvisi sull'import nel suo insieme (backup non fatto, registro non scritto…). */
+  /** Warnings about the import as a whole (backup not made, log not written…). */
   warnings: string[];
 }
 export interface RebuildProgress { phase: "verify" | "caches"; done: number; total: number }
 export interface AppleReport { progress: Progress; missing_originals: number; albums: number; live_photos: number; edited: number; missing_examples: string[];
-  /** File della libreria di Foto che non appartengono a nessun elemento (non importati). */
+  /** Photos library files that belong to no item (not imported). */
   unmatched: string[] }
 export interface ExportOptions {
   format: "original" | "jpeg" | "png"; apply_edits: boolean; quality: number; max_side: number | null;
   folders: "flat" | "date" | "album"; xmp: boolean; set_mtime: boolean; live_video: boolean;
-  /** Accanto all'originale anche la versione modificata ("<nome> (modificata).<ext>"). */
+  /** Next to the original, the edited version too ("<name> (edited).<ext>"). */
   edited_copy: boolean;
 }
 export interface OfflineLibrary { path: string; error: string | null;
-  /** Motivo noto: catalogo bloccato da un'altra app o creato da una versione più nuova (il ripristino non serve). */
+  /** Known reason: catalog locked by another app or created by a newer version (restoring does not help). */
   kind: "locked" | "too_new" | null }
 export interface RebuildReport {
   checked: number;
-  /** I primi (al massimo 500); il totale è in `bad_count`. */
+  /** The first ones (at most 500); the total is in `bad_count`. */
   bad: string[]; bad_count: number;
-  /** I primi (al massimo 500); il totale è in `unreadable_count`. */
+  /** The first ones (at most 500); the total is in `unreadable_count`. */
   unreadable: string[]; unreadable_count: number;
   log_file: string | null;
-  /** Risultati non salvati nel catalogo: il motivo. */
+  /** Results not saved in the catalog: the reason. */
   mark_error: string | null;
-  /** Il registro non si è potuto scrivere: il motivo (`log_file` è null). */
+  /** The log could not be written: the reason (`log_file` is null). */
   log_error: string | null;
   cancelled: boolean;
 }
 export interface ExportProgress { total: number; done: number; current: string;
-  /** I primi errori: solo nel resoconto finale (vuoto negli aggiornamenti). */
+  /** The first errors: only in the final report (empty in updates). */
   errors: string[];
-  /** Elementi non riusciti in tutto. */
+  /** Total failed items. */
   failed: number;
   cancelled: boolean;
-  /** Fase di preparazione (scelta dei nomi): `done` conta gli elementi preparati. */
+  /** Preparation phase (choosing names): `done` counts the prepared items. */
   preparing: boolean }
 export interface Editor { id: string; name: string; path: string }
 export interface Person { id: number; name: string | null; count: number; face: number }
@@ -162,7 +162,7 @@ export interface FaceInfo { id: number; rect: [number, number, number, number]; 
 export interface FacesStatus { enabled: boolean; ready: boolean; running: boolean; done: number; total: number; models_mb: number }
 export interface FacesProgress { phase: "download" | "scan" | "done" | "error"; done: number; total: number; message: string | null }
 
-/** Configurazione di una destinazione S3 (senza segreti; vedi photobackup::s3::S3Config). */
+/** Configuration of an S3 destination (no secrets; see photobackup::s3::S3Config). */
 export interface S3Config {
   endpoint: string;
   region: string;
@@ -172,7 +172,7 @@ export interface S3Config {
   access_key: string;
   allow_http: boolean;
 }
-/** Nuova destinazione cifrata o S3 (vedi `backup_add_remote`). I segreti vanno solo verso Rust. */
+/** New encrypted or S3 destination (see `backup_add_remote`). Secrets only go to Rust. */
 export interface NewRemote {
   kind: "folder-encrypted" | "s3";
   path?: string;
@@ -181,7 +181,7 @@ export interface NewRemote {
   encrypt: boolean;
   password?: string;
 }
-/** Da dove si ripristina (vedi `backup_restore_open`): destinazione configurata o indicata ora. */
+/** Where to restore from (see `backup_restore_open`): configured destination or one given now. */
 export interface RestoreFrom {
   dest?: string;
   kind?: "folder-encrypted" | "s3";
@@ -189,21 +189,21 @@ export interface RestoreFrom {
   s3?: S3Config;
   s3Secret?: string;
   password?: string;
-  /** Percorso del file con la chiave di recupero: lo legge Rust. */
+  /** Path of the recovery key file: Rust reads it. */
   recoveryFile?: string;
 }
-/** Contenuto di una copia aperta (photobackup::restore::Summary). */
+/** Contents of an opened backup (photobackup::restore::Summary). */
 export interface RestoreSummary { encrypted: boolean; updated_at: number; complete: boolean; objects: number; bytes: number }
 export interface RestoreProgress { phase: "catalog" | "originals" | "edits" | "verify"; done: number; total: number; bytes: number }
 export interface RestoreReport { originals: number; edits: number; bytes: number; missing: number; failed: string[]; skipped: number; cancelled: boolean }
 export interface RestoreDone { path: string; report: RestoreReport }
-/** Destinazione della copia di sicurezza, con il suo stato (vedi src-tauri/src/backup.rs). */
+/** Backup destination, with its status (see src-tauri/src/backup.rs). */
 export interface BackupDest {
   id: string;
-  /** "folder", "folder-encrypted" o "s3". */
+  /** "folder", "folder-encrypted" or "s3". */
   kind: string;
   name: string;
-  /** `recipient`: chiave pubblica della copia cifrata (mai segreta). */
+  /** `recipient`: public key of the encrypted backup (never secret). */
   config: { path?: string; s3?: S3Config; recipient?: string };
   cloud: boolean;
   enabled: boolean;
@@ -216,7 +216,7 @@ export interface BackupDest {
   pending_deletes: number;
   reachable: boolean | null;
   running: boolean;
-  /** Un'altra installazione scrive qui: data del suo ultimo giro. */
+  /** Another installation writes here: date of its last run. */
   take_over: number | null;
   age: "ok" | "warn" | "alarm";
 }
@@ -230,21 +230,21 @@ export const api = {
   gridIds: (ids: number[]) => invoke<unknown>("grid_ids", { ids }).then(GridData.from),
   libraryInfo: () => invoke<LibraryInfo | null>("library_info").then(withLib),
   defaultLibraryPath: () => invoke<string>("default_library_path"),
-  /** Ultima libreria usata che ora non è aperta: non raggiungibile (disco
-   * scollegato, `error` nullo) o non apribile (con il motivo). */
+  /** Last used library that is not open now: unreachable (disk
+   * disconnected, `error` null) or not openable (with the reason). */
   offlineLibrary: () => invoke<OfflineLibrary | null>("offline_library"),
-  /** Backup del catalogo di una libreria che non si apre. */
+  /** Catalog backups of a library that does not open. */
   libraryBackups: (path: string) => invoke<BackupInfo[]>("library_backups", { path }),
   restoreLibraryBackup: (path: string, name: string) => invoke<LibraryInfo>("restore_library_backup", { path, name }).then(withLib),
   appleLibraryPath: () => invoke<string | null>("apple_library_path"),
-  /** `create=false`: errore se il percorso non è già una libreria. */
+  /** `create=false`: error if the path is not already a library. */
   openLibrary: (path: string, create = true) => invoke<LibraryInfo>("open_library", { path, create }).then(withLib),
   grid: (filter: FilterName, album?: number) => invoke<unknown>("grid", { filter, album: album ?? null }).then(GridData.from),
   mapPoints: () => invoke<MapPoint[]>("map_points"),
   search: (query: string) => invoke<unknown>("search", { query }).then(GridData.from),
   shotInfo: (id: number) => invoke<ShotInfo>("shot_info", { id }),
   setText: (id: number, title: string | null, caption: string | null) => invoke<void>("set_text", { id, title, caption }),
-  /** `at`: nuova data (ora locale "ingenua", secondi); altrimenti `shift` secondi. */
+  /** `at`: new date ("naive" local time, seconds); otherwise `shift` seconds. */
   setTakenAt: (ids: number[], at: number | null, shift = 0) => invoke<void>("set_taken_at", { ids, at, shift }),
   setScreenshot: (ids: number[], value: boolean) => invoke<void>("set_screenshot", { ids, value }),
   backups: () => invoke<BackupInfo[]>("backups"),
@@ -267,7 +267,7 @@ export const api = {
   trash: (ids: number[], restore = false) => invoke<void>("trash", { ids, restore }),
   setAdjustments: (id: number, json: string | null) => invoke<void>("set_adjustments", { id, json }),
   setLocation: (ids: number[], lat: number | null, lon: number | null) => invoke<void>("set_location", { ids, lat, lon }),
-  /** `force`: importa anche se la stima dice che lo spazio libero non basta. */
+  /** `force`: import even if the estimate says free space is not enough. */
   importFolder: (path: string, force = false) => invoke<Progress>("import_folder", { path, force }),
   importApple: (path?: string | null, force = false) => invoke<AppleReport>("import_apple", { path: path ?? null, force }),
   cancelImport: () => invoke<void>("cancel_import"),
@@ -278,38 +278,38 @@ export const api = {
     listen<[number, number | null]>("update-progress", (e) => cb(e.payload[0], e.payload[1])),
   export: (ids: number[], dest: string, options: ExportOptions) => invoke<ExportProgress>("export", { ids, dest, options }),
   cancelExport: () => invoke<void>("cancel_export"),
-  /** Regolazioni automatiche per l'editor (non salvate). */
+  /** Automatic adjustments for the editor (not saved). */
   autoAdjust: (id: number, geometry: string | null) => invoke<AutoAdj>("auto_adjust", { id, geometry }),
-  /** Miglioramento automatico salvato per ogni elemento; avanzamento con `onAutoProgress`. */
+  /** Auto enhance saved for each item; progress via `onAutoProgress`. */
   autoAdjustMany: (ids: number[]) => invoke<AutoReport>("auto_adjust_many", { ids }),
   cancelAutoAdjust: () => invoke<void>("cancel_auto_adjust"),
   onAutoProgress: (cb: (done: number, total: number) => void): Promise<UnlistenFn> =>
     listen<[number, number]>("auto-progress", (e) => cb(e.payload[0], e.payload[1])),
   onExportProgress: (cb: (p: ExportProgress) => void): Promise<UnlistenFn> => listen<ExportProgress>("export-progress", (e) => cb(e.payload)),
-  /** Verifica tutti gli originali e, con `regenerate`, rigenera anteprime e miniature. */
+  /** Verifies all originals and, with `regenerate`, regenerates previews and thumbnails. */
   rebuildLibrary: (regenerate: boolean) => invoke<RebuildReport>("rebuild_library", { regenerate }),
   cancelRebuild: () => invoke<void>("cancel_rebuild"),
   onRebuildProgress: (cb: (p: RebuildProgress) => void): Promise<UnlistenFn> => listen<RebuildProgress>("rebuild-progress", (e) => cb(e.payload)),
-  /** Esporta tutta la libreria (originali, cartelle per data, .xmp, video
-   * Live; con `edited` anche le versioni modificate). */
+  /** Exports the whole library (originals, folders by date, .xmp, Live
+   * videos; with `edited` also the edited versions). */
   exportLibrary: (dest: string, edited: boolean) => invoke<ExportProgress>("export_library", { dest, edited }),
-  /** Voce della barra dei menu nativa, con il suo id (vedi src-tauri/src/menu.rs). */
+  /** Native menu bar item, with its id (see src-tauri/src/menu.rs). */
   onMenuAction: (cb: (id: string) => void): Promise<UnlistenFn> => listen<string>("menu-action", (e) => cb(e.payload)),
   orphans: () => invoke<[number, number]>("orphans"),
   recoverOrphans: () => invoke<Progress>("recover_orphans"),
   deleteOrphans: () => invoke<[number, number]>("delete_orphans"),
-  /** Apre un indirizzo web nel browser di sistema. */
+  /** Opens a web address in the system browser. */
   openExternal: (url: string) => invoke<void>("open_external", { url }),
-  /** Uscita richiesta con un lavoro in corso: si chiede conferma. */
+  /** Quit requested with a job in progress: ask for confirmation. */
   onQuitRequested: (cb: () => void): Promise<UnlistenFn> => listen("quit-requested", () => cb()),
   quitApp: () => invoke<void>("quit_app"),
   externalEditors: () => invoke<Editor[]>("external_editors"),
   openInEditor: (id: number, editor: string) => invoke<void>("open_in_editor", { id, editor }),
-  /** Indirizzi o luoghi trovati (OpenStreetMap), al massimo 5. */
+  /** Addresses or places found (OpenStreetMap), at most 5. */
   geocode: (query: string) => invoke<GeoPlace[]>("geocode", { query }),
   /**
-   * Condivide un elemento (RAW e foto modificate come JPEG con le modifiche).
-   * `rect`: il pulsante, in pixel CSS, per ancorare la finestra di condivisione.
+   * Shares an item (RAW and edited photos as JPEG with the edits).
+   * `rect`: the button, in CSS pixels, to anchor the share sheet.
    */
   shareAsset: (id: number, rect: { x: number; y: number; w: number; h: number }) => invoke<void>("share_asset", { id, ...rect }),
   backupDestinations: () => invoke<BackupDest[]>("backup_destinations"),
@@ -324,61 +324,61 @@ export const api = {
   backupRemove: (id: string) => invoke<BackupDest[]>("backup_remove", { id }),
   backupSetEnabled: (id: string, enabled: boolean) => invoke<BackupDest[]>("backup_set_enabled", { id, enabled }),
   backupSetCloud: (id: string, cloud: boolean) => invoke<BackupDest[]>("backup_set_cloud", { id, cloud }),
-  /** Un giro subito (tutte le destinazioni se `id` è null), con le conferme dell'utente. */
+  /** A run right now (all destinations if `id` is null), with the user's confirmations. */
   backupRunNow: (id: string | null, c: { takeOver?: boolean; restart?: boolean; confirmDeletes?: boolean } = {}) =>
     invoke<void>("backup_run_now", { id, takeOver: !!c.takeOver, restart: !!c.restart, confirmDeletes: !!c.confirmDeletes }),
   backupCancel: () => invoke<void>("backup_cancel"),
   onBackupProgress: (cb: (p: BackupProgress) => void): Promise<UnlistenFn> => listen<BackupProgress>("backup-progress", (e) => cb(e.payload)),
-  /** Stato delle destinazioni cambiato (giro iniziato o finito, disco collegato…). */
+  /** Destination status changed (run started or finished, disk connected…). */
   onBackupStatus: (cb: () => void): Promise<UnlistenFn> => listen("backup-status", () => cb()),
   facesStatus: () => invoke<FacesStatus>("faces_status"),
   facesEnable: (enabled: boolean) => invoke<void>("faces_enable", { enabled }),
-  /** La libreria non si è potuta riaprire: si passa alla schermata "non apribile". */
+  /** The library could not be reopened: switch to the "cannot open" screen. */
   onLibraryOffline: (cb: () => void): Promise<UnlistenFn> => listen("library-offline", () => cb()),
   onFacesProgress: (cb: (p: FacesProgress) => void): Promise<UnlistenFn> => listen<FacesProgress>("faces-progress", (e) => cb(e.payload)),
   persons: () => invoke<Person[]>("persons"),
   personGrid: (id: number) => invoke<unknown>("person_grid", { id }).then(GridData.from),
-  /** Toglie la persona dai volti di queste foto ("non è lei/lui"). */
+  /** Removes the person from the faces of these photos ("not this person"). */
   removeFromPerson: (person: number, assets: number[]) => invoke<void>("remove_from_person", { person, assets }),
-  /** Restituisce l'id della persona (diverso se unita a una con lo stesso nome). */
+  /** Returns the person's id (different if merged into one with the same name). */
   namePerson: (id: number, name: string | null) => invoke<number>("name_person", { id, name }),
   mergePersons: (from: number, into: number) => invoke<void>("merge_persons", { from, into }),
   hidePerson: (id: number, hidden: boolean) => invoke<void>("hide_person", { id, hidden }),
   assetFaces: (id: number) => invoke<FaceInfo[]>("asset_faces", { id }),
   setFacePerson: (face: number, person: number | null, name: string | null = null) => invoke<void>("set_face_person", { face, person, name }),
-  /** Avvisi sulla libreria aperta (già tradotti): file system senza lock, backup automatici che falliscono. */
+  /** Warnings about the open library (already translated): file system without locks, failing automatic backups. */
   libraryWarnings: () => invoke<string[]>("library_warnings"),
   onLibraryWarning: (cb: (msg: string) => void): Promise<UnlistenFn> => listen<string>("library-warning", (e) => cb(e.payload)),
   onImportProgress: (cb: (p: Progress) => void): Promise<UnlistenFn> =>
     listen<Progress>("import-progress", (e) => cb(e.payload)),
 };
 
-// Su Windows (WebView2) i protocolli custom sono esposti come http://<nome>.localhost.
+// On Windows (WebView2) custom protocols are exposed as http://<name>.localhost.
 const isWindows = navigator.userAgent.includes("Windows");
 let libToken = "0";
 function withLib<T extends LibraryInfo | null>(i: T): T {
   if (i) media.setLibrary(i.path, i.cache_gen ?? 0);
   return i;
 }
-/** Revisione del modo di generare miniature e volti (vedi `media`). */
+/** Revision of how thumbnails and faces are generated (see `media`). */
 const THUMB_REV = 2;
 const base = isWindows ? "http://media.localhost/" : "media://localhost/";
 export const media = {
-  // `l` distingue le librerie (gli id ripartono da 1 in ognuna) e `v` la
-  // versione: la cache del webview non mostra mai contenuti vecchi. `c`
-  // cambia quando cambia il modo di generare miniature e volti (in 0.1.6:
-  // miniature con regolazioni e volti a righe verdi delle versioni 0.1.4–0.1.5).
-  /** `small`: miniatura da 256 px per celle piccole. */
+  // `l` tells libraries apart (ids restart from 1 in each) and `v` is the
+  // version: the webview cache never shows stale content. `c` changes when
+  // the way thumbnails and faces are generated changes (in 0.1.6:
+  // thumbnails with adjustments and green-striped faces from 0.1.4–0.1.5).
+  /** `small`: 256 px thumbnail for small cells. */
   thumb: (id: number, ver = 0, small = false, retry = 0) => `${base}thumb/${id}?l=${libToken}&c=${THUMB_REV}&v=${ver}${small ? "&s=1" : ""}${retry ? `&r=${retry}` : ""}`,
   view: (id: number, ver = "") => `${base}view/${id}?l=${libToken}&v=${ver.slice(0, 12)}`,
   video: (id: number) => `${base}video/${id}?l=${libToken}`,
   face: (id: number) => `${base}face/${id}?l=${libToken}&c=${THUMB_REV}`,
   /**
-   * Cresce a ogni cambio di libreria o di generazione della cache: chi tiene
-   * immagini già caricate (griglia, mappa, persone) le richiede di nuovo.
+   * Grows at every change of library or cache generation: whoever holds
+   * already loaded images (grid, map, people) requests them again.
    */
   epoch: 0,
-  /** Da chiamare quando si apre una libreria (o cambia `cache_gen`). */
+  /** To be called when a library is opened (or `cache_gen` changes). */
   setLibrary(path: string, gen: number) {
     let x = 5381;
     for (let i = 0; i < path.length; i++) x = ((x * 33) ^ path.charCodeAt(i)) >>> 0;
@@ -387,11 +387,11 @@ export const media = {
   },
 };
 
-/** Numero intero con separatori delle migliaia. */
+/** Integer with thousands separators. */
 export const fmtInt = (n: number) => n.toLocaleString(locale);
 
 const decFmts = new Map<number, Intl.NumberFormat>();
-/** Numero con esattamente `digits` decimali, nella lingua attiva. */
+/** Number with exactly `digits` decimals, in the active language. */
 export function fmtDec(n: number, digits: number): string {
   let f = decFmts.get(digits);
   if (!f) decFmts.set(digits, (f = new Intl.NumberFormat(locale, { minimumFractionDigits: digits, maximumFractionDigits: digits })));
@@ -404,15 +404,15 @@ export function formatBytes(n: number): string {
   while (n >= 1024 && i < BYTE_UNITS.length - 1) { n /= 1024; i++; }
   return `${fmtDec(n, i ? 1 : 0)}\u00a0${t(BYTE_UNITS[i])}`;
 }
-/** Coordinate geografiche con i decimali della lingua ("45.46420, 9.19000" / "45,46420; 9,19000"). */
+/** Geographic coordinates with the language's decimals ("45.46420, 9.19000" / "45,46420; 9,19000"). */
 export const fmtCoords = (lat: number, lon: number) =>
   `${fmtDec(lat, 5)}${fmtDec(0.5, 1).includes(",") ? "; " : ", "}${fmtDec(lon, 5)}`;
 
-/** taken_at è l'ora locale "naive" in secondi: si formatta come UTC per non spostarla. */
+/** taken_at is "naive" local time in seconds: formatted as UTC so it does not shift. */
 function dateOf(ts: number): Date {
   return new Date(ts * 1000);
 }
-// Formattatori creati al primo uso, dopo initLang(), nella lingua attiva.
+// Formatters created on first use, after initLang(), in the active language.
 let monthFmt: Intl.DateTimeFormat | undefined;
 let fullFmt: Intl.DateTimeFormat | undefined;
 let shortFmt: Intl.DateTimeFormat | undefined;
@@ -422,24 +422,24 @@ export const fmtMonth = (ts: number) =>
   cap((monthFmt ??= new Intl.DateTimeFormat(locale, { month: "long", year: "numeric", timeZone: "UTC" })).format(dateOf(ts)));
 export const fmtFull = (ts: number) =>
   cap((fullFmt ??= new Intl.DateTimeFormat(locale, { weekday: "long", day: "numeric", month: "long", year: "numeric", hour: "2-digit", minute: "2-digit", timeZone: "UTC" })).format(dateOf(ts)));
-/** Data e ora brevi (es. elenco dei backup). */
+/** Short date and time (e.g. backup list). */
 export const fmtShortDate = (ts: number) =>
   (shortFmt ??= new Intl.DateTimeFormat(locale, { dateStyle: "short", timeStyle: "short", timeZone: "UTC" })).format(dateOf(ts));
-/** Data per un campo di testo: "AAAA-MM-GG HH:MM". */
+/** Date for a text field: "YYYY-MM-DD HH:MM". */
 export const fmtInputDate = (ts: number) => new Date(ts * 1000).toISOString().slice(0, 16).replace("T", " ");
-/** Interpreta "AAAA-MM-GG[ HH:MM[:SS]]" come ora locale "ingenua" (secondi); `null` se non è una data valida. */
+/** Parses "YYYY-MM-DD[ HH:MM[:SS]]" as "naive" local time (seconds); `null` if not a valid date. */
 export function parseInputDate(v: string): number | null {
   const m = v.trim().match(/^(\d{4})-(\d{1,2})-(\d{1,2})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2}))?)?$/);
   if (!m) return null;
   const [y, mo, d, hh, mi, ss] = [+m[1], +m[2], +m[3], +(m[4] ?? 0), +(m[5] ?? 0), +(m[6] ?? 0)];
   if (y < 1000 || hh > 23 || mi > 59 || ss > 59) return null;
   const ms = Date.UTC(y, mo - 1, d, hh, mi, ss);
-  // Niente 31 aprile o 30 febbraio: la data deve restare quella scritta.
+  // No April 31 or February 30: the date must stay as written.
   const back = new Date(ms);
   if (back.getUTCFullYear() !== y || back.getUTCMonth() !== mo - 1 || back.getUTCDate() !== d) return null;
   return ms / 1000;
 }
-/** Dati di scatto in una riga: "ISO 100 · 1/250 s · f/2,8 · 35 mm". */
+/** Shooting data on one line: "ISO 100 · 1/250 s · f/2.8 · 35 mm". */
 export function fmtShot(s: ShotInfo): string | null {
   const parts: string[] = [];
   if (s.iso) parts.push(`ISO ${s.iso}`);
@@ -455,15 +455,15 @@ export function fmtDuration(ms: number): string {
 }
 
 /**
- * Tasto per le scorciatoie: le lettere latine per carattere ("KeyF" anche su
- * tastiere Dvorak/AZERTY), le altre per posizione (e.code), così funzionano
- * anche con un layout cirillico.
+ * Key for shortcuts: Latin letters by character ("KeyF" even on
+ * Dvorak/AZERTY keyboards), the others by position (e.code), so they also
+ * work with a Cyrillic layout.
  */
 export function keyCode(e: KeyboardEvent): string {
   return /^[a-z]$/i.test(e.key) ? `Key${e.key.toUpperCase()}` : e.code;
 }
 
-/** Piccolo helper per creare elementi DOM. */
+/** Small helper to create DOM elements. */
 export function h<K extends keyof HTMLElementTagNameMap>(
   tag: K,
   props: Partial<Record<string, unknown>> = {},
@@ -479,8 +479,8 @@ export function h<K extends keyof HTMLElementTagNameMap>(
     else el.setAttribute(k, v === true ? "" : String(v));
   }
   for (const c of children) if (c != null && c !== false) el.append(c);
-  // Accessibilità: i pulsanti con la sola icona e i campi senza etichetta
-  // hanno un nome per i lettori di schermo (il suggerimento o il segnaposto).
+  // Accessibility: icon-only buttons and unlabeled fields get a name for
+  // screen readers (the tooltip or the placeholder).
   if (!el.hasAttribute("aria-label")) {
     const name = el.getAttribute("title") || ((tag === "input" || tag === "textarea") ? el.getAttribute("placeholder") : null);
     if (name && (tag !== "button" || !el.textContent?.trim())) el.setAttribute("aria-label", name);
@@ -489,8 +489,8 @@ export function h<K extends keyof HTMLElementTagNameMap>(
 }
 
 /**
- * Elenco per un messaggio: le prime `max` righe e, se ce ne sono altre,
- * "… e altri N" (`total`: numero reale, se l'elenco è già troncato).
+ * List for a message: the first `max` lines and, if there are more,
+ * "… and N more" (`total`: real count, if the list is already truncated).
  */
 export function fmtList(items: readonly string[], max = 10, total = items.length): { list: string; more: string } {
   return {

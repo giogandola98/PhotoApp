@@ -1,4 +1,4 @@
-//! Estrazione metadati (data, GPS, fotocamera, dimensioni) da foto, RAW e video.
+//! Metadata extraction (date, GPS, camera, dimensions) from photos, RAW and videos.
 
 use chrono::{NaiveDateTime, TimeZone};
 use nom_exif::{Exif, ExifIter, ExifTag, MediaParser, MediaSource, TrackInfo, TrackInfoTag};
@@ -31,8 +31,8 @@ impl Kind {
         }
     }
 
-    /// Dal nome salvato nel catalogo (l'inverso di [`as_str`](Self::as_str));
-    /// qualunque valore sconosciuto è una foto.
+    /// From the name stored in the catalog (the inverse of [`as_str`](Self::as_str));
+    /// any unknown value is a photo.
     pub fn parse(s: &str) -> Kind {
         match s {
             "raw" => Kind::Raw,
@@ -67,7 +67,7 @@ pub struct Meta {
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub orientation: Option<u16>,
-    /// Ora locale "naive" in secondi.
+    /// "Naive" local time in seconds.
     pub taken_at: Option<i64>,
     pub tz_offset: Option<i32>,
     pub lat: Option<f64>,
@@ -77,12 +77,12 @@ pub struct Meta {
     pub lens: Option<String>,
     pub duration_ms: Option<u64>,
     pub iso: Option<u32>,
-    /// Tempo di esposizione in secondi.
+    /// Exposure time in seconds.
     pub exposure: Option<f64>,
     pub fnumber: Option<f64>,
-    /// Lunghezza focale in mm.
+    /// Focal length in mm.
     pub focal: Option<f64>,
-    /// EXIF UserComment (iOS vi scrive "Screenshot").
+    /// EXIF UserComment (iOS writes "Screenshot" there).
     pub user_comment: Option<String>,
 }
 
@@ -95,7 +95,7 @@ fn naive_secs(n: NaiveDateTime) -> i64 {
     chrono::Utc.from_utc_datetime(&n).timestamp()
 }
 
-/// Analizza "+27.1281+100.2508+000.000/" (ISO 6709).
+/// Parses "+27.1281+100.2508+000.000/" (ISO 6709).
 pub fn parse_iso6709(s: &str) -> Option<(f64, f64)> {
     let s = s.trim_end_matches('/');
     let mut parts = Vec::new();
@@ -151,7 +151,7 @@ fn from_exif(exif: &Exif, m: &mut Meta) {
         .get(ExifTag::UserComment)
         .and_then(|v| {
             v.as_str().map(str::to_string).or_else(|| {
-                // Spesso è binario: 8 byte di codifica, poi il testo.
+                // Often binary: 8 bytes of encoding, then the text.
                 v.as_u8array()
                     .map(|b| String::from_utf8_lossy(b.get(8..).unwrap_or(b)).into_owned())
             })
@@ -200,7 +200,7 @@ fn from_track(info: &TrackInfo, m: &mut Meta) {
         .get(TrackInfoTag::CreateDate)
         .and_then(|v| v.as_time_components())
     {
-        // `naive` è già l'ora locale dello scatto quando l'offset è noto.
+        // `naive` is already the local capture time when the offset is known.
         m.taken_at = Some(naive_secs(naive));
         m.tz_offset = off.map(|o| o.local_minus_utc());
     }
@@ -217,7 +217,7 @@ fn from_track(info: &TrackInfo, m: &mut Meta) {
     }
 }
 
-/// Fallback per i RAW che nom-exif non legge (es. NEF/ARW particolari).
+/// Fallback for RAW files nom-exif cannot read (e.g. some NEF/ARW).
 fn from_rawler(path: &Path, m: &mut Meta) {
     let Ok(src) = rawler::rawsource::RawSource::new(path) else {
         return;
@@ -272,8 +272,8 @@ fn from_rawler(path: &Path, m: &mut Meta) {
     }
 }
 
-/// Legge i metadati del file. Non fallisce mai: in caso di errore restituisce
-/// quello che è riuscito a leggere.
+/// Reads the file's metadata. Never fails: on error it returns whatever it
+/// managed to read.
 pub fn read(path: &Path, kind: Kind) -> Meta {
     let mut m = Meta::default();
     let mut parser = MediaParser::new();
@@ -293,32 +293,32 @@ pub fn read(path: &Path, kind: Kind) -> Meta {
         from_rawler(path, &mut m);
     }
     if kind == Kind::Image {
-        // Dimensioni reali dall'header (più affidabili dell'EXIF), dove supportato.
+        // Real dimensions from the header (more reliable than EXIF), where supported.
         if let Ok((w, h)) = image::image_dimensions(path) {
             m.width = Some(w);
             m.height = Some(h);
         }
     }
-    // Con orientamento 5-8 l'immagine è ruotata di 90°: scambia le dimensioni mostrate.
+    // With orientation 5-8 the image is rotated by 90°: swap the shown dimensions.
     if matches!(m.orientation, Some(5..=8)) {
         std::mem::swap(&mut m.width, &mut m.height);
     }
     m
 }
 
-/// Dimensione massima del box `moov` letto per cercare l'identificativo
-/// (di solito poche decine di KB anche per video lunghi).
+/// Maximum size of the `moov` box read to look for the identifier
+/// (usually a few tens of KB even for long videos).
 const CONTENT_ID_MAX_MOOV: u64 = 64 << 20;
 
-/// Legge solo il box `moov` (intestazione compresa) di un file ISO/QuickTime,
-/// saltando gli altri box di primo livello con `seek`: i dati del video
-/// (`mdat`) non si leggono mai. `None` se manca o è troppo grande.
+/// Reads only the `moov` box (header included) of an ISO/QuickTime file,
+/// skipping the other top-level boxes with `seek`: the video data (`mdat`)
+/// is never read. `None` if missing or too large.
 fn read_moov(path: &Path) -> Option<Vec<u8>> {
     use std::io::{Read, Seek, SeekFrom};
     let mut f = std::fs::File::open(path).ok()?;
     let len = f.metadata().ok()?.len();
     let mut pos = 0u64;
-    // Al massimo qualche decina di box di primo livello.
+    // At most a few dozen top-level boxes.
     for _ in 0..64 {
         if pos + 8 > len {
             return None;
@@ -336,8 +336,8 @@ fn read_moov(path: &Path) -> Option<Vec<u8>> {
             0 => len - pos,
             s => s,
         };
-        // Con la dimensione a 64 bit l'intestazione è di 16 byte: un box più
-        // corto è malformato. Somma controllata: la dimensione viene dal file.
+        // With a 64-bit size the header is 16 bytes: a shorter box is
+        // malformed. Checked add: the size comes from the file.
         let min = if size32 == 1 { 16 } else { 8 };
         if size < min || pos.checked_add(size)? > len {
             return None;
@@ -356,16 +356,16 @@ fn read_moov(path: &Path) -> Option<Vec<u8>> {
     None
 }
 
-/// Identificativo che l'iPhone scrive sia nella foto sia nel video di una
-/// Live Photo (lo stesso valore nei due file): nella foto è il tag 0x11
-/// della MakerNote Apple, nel video la chiave QuickTime
-/// `com.apple.quicktime.content.identifier`. `None` se manca.
+/// Identifier the iPhone writes in both the photo and the video of a Live
+/// Photo (the same value in the two files): in the photo it is tag 0x11 of
+/// the Apple MakerNote, in the video the QuickTime key
+/// `com.apple.quicktime.content.identifier`. `None` if missing.
 pub fn content_identifier(path: &Path, kind: Kind) -> Option<String> {
     use std::io::Read;
     match kind {
         Kind::Video => quicktime_content_id(&read_moov(path)?),
         _ => {
-            // La MakerNote sta nell'EXIF, all'inizio del file.
+            // The MakerNote is in the EXIF, at the start of the file.
             let mut head = Vec::new();
             std::fs::File::open(path)
                 .ok()?
@@ -377,7 +377,7 @@ pub fn content_identifier(path: &Path, kind: Kind) -> Option<String> {
     }
 }
 
-/// Testo di un valore letto da un file: senza zeri finali e spazi.
+/// Text of a value read from a file: without trailing zeros and spaces.
 fn id_text(raw: &[u8]) -> Option<String> {
     let s = String::from_utf8_lossy(raw)
         .trim_end_matches('\0')
@@ -386,8 +386,8 @@ fn id_text(raw: &[u8]) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
-/// Tag 0x11 (ContentIdentifier) della MakerNote Apple ("Apple iOS\0",
-/// versione, ordine dei byte, poi una IFD con offset dall'inizio della MakerNote).
+/// Tag 0x11 (ContentIdentifier) of the Apple MakerNote ("Apple iOS\0",
+/// version, byte order, then an IFD with offsets from the MakerNote start).
 fn apple_makernote_content_id(b: &[u8]) -> Option<String> {
     const SIG: &[u8] = b"Apple iOS\0";
     let start = b.windows(SIG.len()).position(|w| w == SIG)?;
@@ -429,7 +429,7 @@ fn apple_makernote_content_id(b: &[u8]) -> Option<String> {
     None
 }
 
-/// Box ISO/QuickTime figli di `b`: (tipo, contenuto).
+/// ISO/QuickTime child boxes of `b`: (type, content).
 fn qt_children(b: &[u8]) -> Vec<([u8; 4], &[u8])> {
     let mut out = Vec::new();
     let mut i = 0usize;
@@ -447,8 +447,8 @@ fn qt_children(b: &[u8]) -> Vec<([u8; 4], &[u8])> {
             0 => (8, (b.len() - i) as u64),
             s => (8, s),
         };
-        // Confronto che non può andare in overflow: la dimensione viene da un
-        // file non fidato e può valere fino a 2^64-1.
+        // Comparison that cannot overflow: the size comes from an untrusted
+        // file and can be up to 2^64-1.
         if size < hdr || size > (b.len() - i) as u64 {
             break;
         }
@@ -458,8 +458,8 @@ fn qt_children(b: &[u8]) -> Vec<([u8; 4], &[u8])> {
     out
 }
 
-/// Chiave `com.apple.quicktime.content.identifier` nei metadati QuickTime
-/// (`moov/meta` con `keys` e `ilst`).
+/// `com.apple.quicktime.content.identifier` key in the QuickTime metadata
+/// (`moov/meta` with `keys` and `ilst`).
 fn quicktime_content_id(b: &[u8]) -> Option<String> {
     const KEY: &[u8] = b"com.apple.quicktime.content.identifier";
     fn from_meta(b: &[u8]) -> Option<String> {
@@ -486,7 +486,7 @@ fn quicktime_content_id(b: &[u8]) -> Option<String> {
             .find(|(t, _)| u32::from_be_bytes(*t) == index)?
             .1;
         let data = qt_children(item).into_iter().find(|(t, _)| t == b"data")?.1;
-        // Indicatore del tipo (4 byte) e lingua (4 byte), poi il valore.
+        // Type indicator (4 bytes) and locale (4 bytes), then the value.
         id_text(data.get(8..)?)
     }
     fn search(b: &[u8], depth: usize) -> Option<String> {
@@ -501,12 +501,12 @@ fn quicktime_content_id(b: &[u8]) -> Option<String> {
                     }
                 }
                 b"meta" => {
-                    // QuickTime: contenitore semplice (inizia con un box
-                    // `hdlr`); ISO: 4 byte di versione e flag prima dei figli.
+                    // QuickTime: plain container (starts with an `hdlr`
+                    // box); ISO: 4 bytes of version and flags before children.
                     let inner = if body.get(4..8) == Some(b"hdlr") {
                         body
                     } else {
-                        // Box `meta` troppo corto: si passa ai box successivi.
+                        // `meta` box too short: move on to the next boxes.
                         match body.get(4..) {
                             Some(x) => x,
                             None => continue,
@@ -524,8 +524,8 @@ fn quicktime_content_id(b: &[u8]) -> Option<String> {
     search(b, 0)
 }
 
-/// Per i test: MakerNote Apple con il solo identificativo, e metadati
-/// QuickTime (`meta` con `hdlr`, `keys`, `ilst`) con la stessa chiave.
+/// For tests: Apple MakerNote with only the identifier, and QuickTime
+/// metadata (`meta` with `hdlr`, `keys`, `ilst`) with the same key.
 #[doc(hidden)]
 pub mod testdata {
     pub fn apple_makernote(id: &str) -> Vec<u8> {
@@ -536,7 +536,7 @@ pub mod testdata {
         v.extend_from_slice(&2u16.to_be_bytes());
         v.extend_from_slice(&(val.len() as u32).to_be_bytes());
         v.extend_from_slice(&(16u32 + 12 + 4).to_be_bytes());
-        v.extend_from_slice(&0u32.to_be_bytes()); // IFD successiva
+        v.extend_from_slice(&0u32.to_be_bytes()); // next IFD
         v.extend_from_slice(val.as_bytes());
         v
     }
@@ -548,7 +548,7 @@ pub mod testdata {
         v
     }
 
-    /// Box `meta` da mettere dentro `moov`.
+    /// `meta` box to put inside `moov`.
     pub fn quicktime_meta(id: &str) -> Vec<u8> {
         const KEY: &[u8] = b"com.apple.quicktime.content.identifier";
         let mut hdlr = vec![0u8; 8];
@@ -592,8 +592,8 @@ mod tests {
         mov.extend(moov);
         assert_eq!(quicktime_content_id(&mov).as_deref(), Some(id));
         assert_eq!(quicktime_content_id(&mov[..20]), None);
-        // Dal file: solo il box `moov`, anche dopo un `mdat` grande (con
-        // dimensione a 64 bit) che non viene letto.
+        // From the file: only the `moov` box, even after a large `mdat` (with
+        // 64-bit size) that is not read.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("live.mov");
         let mut file = mov[..16].to_vec();
@@ -610,8 +610,8 @@ mod tests {
         assert_eq!(content_identifier(&path, Kind::Video), None);
     }
 
-    /// Box con dimensioni ostili (a 64 bit enormi, più corte dell'intestazione,
-    /// zero, oltre la fine): nessun panico, nessun risultato inventato.
+    /// Boxes with hostile sizes (huge 64-bit, shorter than the header, zero,
+    /// past the end): no panic, no made-up result.
     #[test]
     fn hostile_box_sizes_never_panic() {
         let mut hostile: Vec<Vec<u8>> = Vec::new();
@@ -637,7 +637,7 @@ mod tests {
             v.extend([0u8; 4]);
             hostile.push(v);
         }
-        // `meta` di 8 byte (senza versione e flag) seguito da un `meta` valido.
+        // 8-byte `meta` (without version and flags) followed by a valid `meta`.
         let id = "ID-1";
         let mut short_then_good = 8u32.to_be_bytes().to_vec();
         short_then_good.extend(b"meta");
@@ -650,7 +650,7 @@ mod tests {
             }
         }
         assert_eq!(quicktime_content_id(&short_then_good).as_deref(), Some(id));
-        // Dal file: 64 bit con dimensione minore di 16 o enorme.
+        // From the file: 64-bit with size below 16 or huge.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("x.mov");
         for big in [u64::MAX, 8, 15, 0] {
@@ -659,9 +659,9 @@ mod tests {
             v.extend(big.to_be_bytes());
             v.extend([0u8; 32]);
             std::fs::write(&path, &v).unwrap();
-            assert_eq!(read_moov(&path), None, "dimensione {big}");
+            assert_eq!(read_moov(&path), None, "size {big}");
         }
-        // Dimensione a 32 bit minore dell'intestazione.
+        // 32-bit size smaller than the header.
         let mut v = 4u32.to_be_bytes().to_vec();
         v.extend(b"moov");
         v.extend([0u8; 32]);

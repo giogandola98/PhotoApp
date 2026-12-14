@@ -1,8 +1,8 @@
-//! Ricerca di un indirizzo per "Aggiungi posizione": il testo scritto
-//! dall'utente va a Nominatim (OpenStreetMap), solo quando preme Cerca. La
-//! richiesta parte da qui e non dal webview, così la CSP resta stretta.
-//! Regole d'uso di Nominatim: al massimo una richiesta al secondo, un
-//! User-Agent che identifica l'app, niente ricerche a ogni tasto premuto.
+//! Address search for "Add location": the text typed by the user goes to
+//! Nominatim (OpenStreetMap), only when they press Search. The request starts
+//! here and not from the webview, so the CSP stays strict.
+//! Nominatim usage policy: at most one request per second, a User-Agent that
+//! identifies the app, no search on every keystroke.
 
 use crate::{e, R};
 use photocore::tr;
@@ -11,13 +11,13 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const ENDPOINT: &str = "https://nominatim.openstreetmap.org/search";
-/// Risposta massima accettata (5 risultati stanno in pochi KB).
+/// Largest accepted response (5 results fit in a few KB).
 const MAX_BODY: usize = 256 * 1024;
 const MAX_QUERY: usize = 200;
-/// Oltre questa coda le ricerche si rifiutano invece di accumularsi.
+/// Beyond this queue, searches are refused instead of piling up.
 const MAX_WAIT: Duration = Duration::from_secs(5);
 
-/// Ultima richiesta inviata: tra due richieste passa almeno un secondo.
+/// Last request sent: at least one second passes between two requests.
 static LAST: Mutex<Option<Instant>> = Mutex::new(None);
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -27,7 +27,7 @@ pub struct Place {
     pub lon: f64,
 }
 
-/// Risultati validi dalla risposta JSON di Nominatim (`format=jsonv2`).
+/// Valid results from the Nominatim JSON response (`format=jsonv2`).
 fn parse(body: &[u8]) -> anyhow::Result<Vec<Place>> {
     let v: Vec<serde_json::Value> = serde_json::from_slice(body)?;
     Ok(v.iter()
@@ -41,7 +41,7 @@ fn parse(body: &[u8]) -> anyhow::Result<Vec<Place>> {
         .collect())
 }
 
-/// Indirizzi o luoghi che corrispondono a `query` (al massimo 5).
+/// Addresses or places matching `query` (at most 5).
 #[tauri::command]
 pub async fn geocode(query: String) -> R<Vec<Place>> {
     let q = query.trim();
@@ -49,7 +49,7 @@ pub async fn geocode(query: String) -> R<Vec<Place>> {
         return Ok(Vec::new());
     }
     let q: String = q.chars().take(MAX_QUERY).collect();
-    // Una richiesta alla volta, distanziate di un secondo.
+    // One request at a time, one second apart.
     let wait = {
         let mut last = LAST.lock().unwrap_or_else(|p| p.into_inner());
         let now = Instant::now();
@@ -67,7 +67,7 @@ pub async fn geocode(query: String) -> R<Vec<Place>> {
     let client = match CLIENT.get() {
         Some(c) => c,
         None => {
-            // Niente redirect e solo HTTPS: la richiesta non va altrove.
+            // No redirects and HTTPS only: the request goes nowhere else.
             let c = reqwest::Client::builder()
                 .user_agent(concat!("PhotoApp/", env!("CARGO_PKG_VERSION")))
                 .timeout(Duration::from_secs(15))
@@ -123,7 +123,7 @@ mod tests {
         assert_eq!(p[0].name, "Colosseo, Roma");
         assert!((p[0].lat - 41.8902).abs() < 1e-9);
         assert!(parse(b"{}").is_err());
-        // Coordinate non numeriche "speciali" e nomi lunghi.
+        // "Special" non-numeric coordinates and long names.
         let long = "x".repeat(400);
         let body = format!(
             r#"[{{"lat":"NaN","lon":"1","display_name":"a"}},{{"lat":"inf","lon":"1","display_name":"b"}},{{"lat":"1","lon":"2","display_name":"{long}"}}]"#

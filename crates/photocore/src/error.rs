@@ -1,15 +1,15 @@
-//! Errori con un tipo riconoscibile dall'interfaccia (oltre al messaggio
-//! tradotto): l'interfaccia decide cosa offrire (es. "Importa comunque",
-//! niente "Ripristina backup" per una libreria in uso altrove).
+//! Errors with a kind the UI can recognize (besides the translated
+//! message): the UI decides what to offer (e.g. "Import anyway", no
+//! "Restore backup" for a library in use elsewhere).
 
-/// Tipo di un errore che l'interfaccia tratta in modo particolare.
+/// Kind of an error that the UI handles in a special way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorKind {
-    /// La libreria è aperta da un altro processo o computer.
+    /// The library is open in another process or computer.
     Locked,
-    /// Catalogo creato da una versione più nuova di PhotoApp.
+    /// Catalog created by a newer version of PhotoApp.
     TooNew,
-    /// Spazio libero stimato insufficiente per un import.
+    /// Estimated free space is not enough for an import.
     NoSpace,
 }
 
@@ -23,17 +23,17 @@ impl ErrorKind {
     }
 }
 
-/// Messaggio per l'interfaccia con il tipo davanti: `"[codice] messaggio"`
-/// (es. `"[no_space] spazio insufficiente…"`). È l'unico formato con cui un
-/// tipo d'errore attraversa il confine con l'interfaccia, che lo riconosce
-/// con la sua controparte in `src/errors.ts` (codice di sole lettere
-/// minuscole e trattini bassi, uno spazio dopo la parentesi) e lo toglie
-/// prima di mostrare il messaggio.
+/// Message for the UI with the kind in front: `"[code] message"`
+/// (e.g. `"[no_space] not enough space…"`). It is the only format in which
+/// an error kind crosses the boundary with the UI, which recognizes it with
+/// its counterpart in `src/errors.ts` (code made only of lowercase letters
+/// and underscores, one space after the bracket) and strips it before
+/// showing the message.
 pub fn with_code(kind: ErrorKind, message: &str) -> String {
     format!("[{}] {message}", kind.code())
 }
 
-/// Errore con un tipo e il suo messaggio (già tradotto).
+/// Error with a kind and its (already translated) message.
 #[derive(Debug)]
 pub struct Coded {
     pub kind: ErrorKind,
@@ -48,7 +48,7 @@ impl std::fmt::Display for Coded {
 
 impl std::error::Error for Coded {}
 
-/// Errore `anyhow` con un tipo.
+/// `anyhow` error with a kind.
 pub fn coded(kind: ErrorKind, message: impl Into<String>) -> anyhow::Error {
     anyhow::Error::new(Coded {
         kind,
@@ -56,7 +56,7 @@ pub fn coded(kind: ErrorKind, message: impl Into<String>) -> anyhow::Error {
     })
 }
 
-/// Tipo di un errore, cercato in tutta la catena delle cause.
+/// Kind of an error, searched along the whole cause chain.
 pub fn kind_of(e: &anyhow::Error) -> Option<ErrorKind> {
     e.chain()
         .find_map(|c| c.downcast_ref::<Coded>())
@@ -70,11 +70,11 @@ mod tests {
 
     #[test]
     fn kind_survives_context() {
-        let e: anyhow::Result<()> = Err(coded(ErrorKind::TooNew, "troppo nuova"));
-        let e = e.context("apertura").unwrap_err();
+        let e: anyhow::Result<()> = Err(coded(ErrorKind::TooNew, "too new"));
+        let e = e.context("opening").unwrap_err();
         assert_eq!(kind_of(&e), Some(ErrorKind::TooNew));
-        assert_eq!(kind_of(&anyhow::anyhow!("altro")), None);
-        assert!(format!("{e:#}").contains("troppo nuova"));
-        assert_eq!(with_code(ErrorKind::NoSpace, "pieno"), "[no_space] pieno");
+        assert_eq!(kind_of(&anyhow::anyhow!("other")), None);
+        assert!(format!("{e:#}").contains("too new"));
+        assert_eq!(with_code(ErrorKind::NoSpace, "full"), "[no_space] full");
     }
 }

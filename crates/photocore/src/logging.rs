@@ -1,8 +1,8 @@
-//! Registro minimo: i `log::warn!` del motore (file illeggibili, cache non
-//! rigenerate…) vanno su stderr e, una volta indicata la cartella, anche in
-//! un file che ruota da solo (`app.log`, `app.1.log`, `app.2.log`, 1 MB
-//! ciascuno), così restano anche quando l'app non è avviata da un terminale.
-//! Nessuna dipendenza in più.
+//! Minimal logger: the engine's `log::warn!` messages (unreadable files,
+//! caches not regenerated…) go to stderr and, once the folder is set, also to
+//! a self-rotating file (`app.log`, `app.1.log`, `app.2.log`, 1 MB each), so
+//! they survive even when the app is not started from a terminal.
+//! No extra dependencies.
 
 use log::{Level, LevelFilter, Log, Metadata, Record};
 use std::fs::{File, OpenOptions};
@@ -10,30 +10,30 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-/// Dimensione oltre la quale il file di registro ruota.
+/// Size beyond which the log file rotates.
 pub const MAX_LOG_BYTES: u64 = 1024 * 1024;
-/// File tenuti in tutto (quello attuale più i precedenti).
+/// Files kept in total (the current one plus the previous ones).
 pub const LOG_FILES: usize = 3;
 
-/// Dopo una rotazione non riuscita, per quanto non la si riprova (si
-/// continua a scrivere sul file attuale).
+/// After a failed rotation, how long before it is retried (writing goes on
+/// to the current file).
 const ROTATE_BACKOFF: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// File di registro che ruota per dimensione.
+/// Log file that rotates by size.
 pub struct RotatingFile {
     dir: PathBuf,
     max: u64,
     keep: usize,
     file: Option<File>,
     size: u64,
-    /// Prossimo tentativo di rotazione dopo una non riuscita.
+    /// Next rotation attempt after a failed one.
     retry_rotate_at: Option<std::time::Instant>,
-    /// L'avviso di rotazione non riuscita è già stato dato (una volta sola).
+    /// The failed-rotation warning has already been given (only once).
     rotate_warned: bool,
 }
 
-/// Cartella leggibile solo dall'utente (0700 su Unix, anche se esisteva
-/// già con altri permessi): i registri contengono percorsi e nomi dei file.
+/// Folder readable only by the user (0700 on Unix, even if it already existed
+/// with other permissions): logs contain paths and file names.
 pub fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     let mut b = std::fs::DirBuilder::new();
     b.recursive(true);
@@ -43,30 +43,30 @@ pub fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        // Solo una cartella vera: un collegamento al suo posto non si segue.
+        // Only a real folder: a link in its place is not followed.
         let md = std::fs::symlink_metadata(dir)?;
         if !md.is_dir() {
             return Err(std::io::Error::other(format!(
-                "{}: non è una cartella",
+                "{}: not a folder",
                 dir.display()
             )));
         }
-        // Su FAT/exFAT e su alcune condivisioni di rete i permessi non si
-        // cambiano: il registro si scrive lo stesso, è più utile di niente.
+        // On FAT/exFAT and some network shares permissions cannot be
+        // changed: the log is written anyway, it is better than nothing.
         if md.permissions().mode() & 0o777 != 0o700 {
             if let Err(e) = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)) {
-                eprintln!("{}: permessi non cambiati: {e}", dir.display());
+                eprintln!("{}: permissions not changed: {e}", dir.display());
             }
         }
     }
     Ok(())
 }
 
-/// Opzioni per aprire un file di registro: leggibile solo dall'utente alla
-/// creazione e, su Unix, mai attraverso un collegamento simbolico (un
-/// collegamento messo al posto del registro farebbe scrivere altrove).
-/// Su Windows i collegamenti richiedono privilegi che l'utente di solito
-/// non ha: si aprono normalmente.
+/// Options to open a log file: readable only by the user on creation and, on
+/// Unix, never through a symbolic link (a link put in place of the log would
+/// make it write elsewhere).
+/// On Windows links require privileges the user usually does not have: files
+/// are opened normally.
 fn log_open_options() -> OpenOptions {
     #[allow(unused_mut)]
     let mut opts = OpenOptions::new();
@@ -78,8 +78,8 @@ fn log_open_options() -> OpenOptions {
     opts
 }
 
-/// Rende un file leggibile solo dall'utente (0600 su Unix), anche se esisteva
-/// già con altri permessi (es. registri scritti dalla 0.1.4).
+/// Makes a file readable only by the user (0600 on Unix), even if it already
+/// existed with other permissions (e.g. logs written by 0.1.4).
 pub fn make_private(f: &File) -> std::io::Result<()> {
     #[cfg(unix)]
     {
@@ -91,16 +91,16 @@ pub fn make_private(f: &File) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Scrive un file di registro (da capo) leggibile solo dall'utente.
+/// Writes a log file (from scratch) readable only by the user.
 pub fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
     let mut f = log_open_options()
         .create(true)
         .write(true)
         .truncate(true)
         .open(path)?;
-    // Permessi non modificabili (FAT/exFAT, alcune condivisioni): si scrive lo stesso.
+    // Permissions not changeable (FAT/exFAT, some shares): write anyway.
     if let Err(e) = make_private(&f) {
-        eprintln!("{}: permessi non cambiati: {e}", path.display());
+        eprintln!("{}: permissions not changed: {e}", path.display());
     }
     f.write_all(data)?;
     f.flush()
@@ -122,7 +122,7 @@ impl RotatingFile {
         Ok(r)
     }
 
-    /// `app.log` (indice 0), `app.1.log`, `app.2.log`…
+    /// `app.log` (index 0), `app.1.log`, `app.2.log`…
     pub fn path(&self, index: usize) -> PathBuf {
         if index == 0 {
             self.dir.join("app.log")
@@ -132,18 +132,18 @@ impl RotatingFile {
     }
 
     fn open(&mut self) -> std::io::Result<()> {
-        // Il registro può contenere percorsi e nomi dei file: leggibile solo
-        // dall'utente, mai attraverso un collegamento.
+        // The log may contain paths and file names: readable only by the
+        // user, never through a link.
         let mut f = log_open_options()
             .create(true)
             .append(true)
             .open(self.path(0))?;
-        // Il modo vale solo per un file nuovo: uno esistente si corregge.
+        // The mode applies only to a new file: an existing one is fixed.
         if let Err(e) = make_private(&f) {
-            let _ = writeln!(std::io::stderr(), "permessi del registro non corretti: {e}");
+            let _ = writeln!(std::io::stderr(), "log permissions not fixed: {e}");
         }
-        // Dimensione sconosciuta: si prende la posizione di fine; se nemmeno
-        // quella si legge, il file si considera pieno (la rotazione resta attiva).
+        // Unknown size: take the end position; if even that cannot be read,
+        // the file is considered full (rotation stays active).
         self.size = f
             .metadata()
             .map(|m| m.len())
@@ -153,24 +153,24 @@ impl RotatingFile {
         Ok(())
     }
 
-    /// Sposta ogni file di un posto (il più vecchio si perde) e ricomincia.
-    /// Prima `app.log` si rinomina in un nome temporaneo: se non si può
-    /// (es. aperto da un altro programma su Windows) non si tocca nulla, e i
-    /// registri più vecchi non si perdono a ogni tentativo. Poi il più
-    /// vecchio si toglie e gli altri scalano; al primo errore ci si ferma (un
-    /// file non spostato non viene mai sovrascritto) e il temporaneo torna
-    /// `app.log`. Un temporaneo rimasto da una rotazione interrotta prende il
-    /// posto di `app.1.log` al prossimo giro. L'errore torna al chiamante,
-    /// dopo aver riaperto comunque il file attuale.
+    /// Shifts every file by one slot (the oldest is lost) and starts over.
+    /// First `app.log` is renamed to a temporary name: if that is not possible
+    /// (e.g. open in another program on Windows) nothing is touched, and the
+    /// older logs are not lost at every attempt. Then the oldest is removed
+    /// and the others shift down; on the first error it stops (a file not
+    /// moved is never overwritten) and the temporary goes back to `app.log`.
+    /// A temporary left over by an interrupted rotation takes the place of
+    /// `app.1.log` on the next round. The error goes back to the caller,
+    /// after reopening the current file anyway.
     fn rotate(&mut self) -> std::io::Result<()> {
-        // Su Windows un file aperto non si rinomina: prima si chiude.
+        // On Windows an open file cannot be renamed: close it first.
         self.file = None;
         let res = self.shift();
         self.open()?;
         res
     }
 
-    /// Temporaneo di `app.log` durante la rotazione.
+    /// Temporary name of `app.log` during rotation.
     fn rotating_path(&self) -> PathBuf {
         self.dir.join("app.log.rotating")
     }
@@ -181,7 +181,7 @@ impl RotatingFile {
             _ => Ok(()),
         };
         let tmp = self.rotating_path();
-        // Un solo file in tutto: si ricomincia da capo.
+        // Only one file in total: start over from scratch.
         if self.keep == 1 {
             return missing_ok(std::fs::remove_file(self.path(0)));
         }
@@ -189,13 +189,13 @@ impl RotatingFile {
         if !leftover {
             match std::fs::rename(self.path(0), &tmp) {
                 Ok(()) => {}
-                // Niente da ruotare.
+                // Nothing to rotate.
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
                 Err(e) => return Err(e),
             }
         }
-        // Al primo errore il temporaneo torna al suo posto (se `app.log` non
-        // è stato ricreato nel frattempo: allora resta per il prossimo giro).
+        // On the first error the temporary goes back in place (unless
+        // `app.log` was recreated meanwhile: then it stays for the next round).
         let undo = |e: std::io::Error| {
             if !leftover {
                 let _ = std::fs::rename(&tmp, self.path(0));
@@ -216,17 +216,17 @@ impl RotatingFile {
         Ok(())
     }
 
-    /// Scrive una riga con una sola `write_all` (riga e a capo insieme: con
-    /// più processi o thread le righe non si mescolano). Se la rotazione non
-    /// è riuscita, o il file non si era aperto, si riprova ad aprirlo.
+    /// Writes a line with a single `write_all` (line and newline together: with
+    /// several processes or threads lines do not interleave). If rotation
+    /// failed, or the file had not opened, it tries to open it again.
     pub fn write_line(&mut self, line: &str) -> std::io::Result<()> {
         let due = self
             .retry_rotate_at
             .is_none_or(|t| std::time::Instant::now() >= t);
         if self.size + line.len() as u64 + 1 > self.max && self.size > 0 && due {
-            // Rotazione fallita (es. file aperto da un altro programma su
-            // Windows): si continua sul file attuale, riaperto qui sotto, e
-            // si riprova più tardi. L'avviso si dà una volta sola.
+            // Rotation failed (e.g. file open in another program on
+            // Windows): keep going on the current file, reopened below, and
+            // retry later. The warning is given only once.
             match self.rotate() {
                 Ok(()) => self.retry_rotate_at = None,
                 Err(e) => {
@@ -235,7 +235,7 @@ impl RotatingFile {
                         self.rotate_warned = true;
                         let _ = writeln!(
                             std::io::stderr(),
-                            "rotazione del registro non riuscita: {e}"
+                            "log rotation failed: {e}"
                         );
                     }
                 }
@@ -261,7 +261,7 @@ struct Logger;
 
 impl Log for Logger {
     fn enabled(&self, m: &Metadata) -> bool {
-        // Del motore anche le informazioni; delle librerie solo gli avvisi.
+        // From the engine also info messages; from libraries only warnings.
         let ours = m.target().starts_with("photocore") || m.target().starts_with("photoapp");
         m.level() <= Level::Warn || (ours && m.level() <= Level::Info)
     }
@@ -276,7 +276,7 @@ impl Log for Logger {
             r.target(),
             escape_controls(&r.args().to_string())
         );
-        // `writeln!` e non `eprintln!`: uno stderr chiuso non è un panico.
+        // `writeln!` and not `eprintln!`: a closed stderr is not a panic.
         let _ = writeln!(std::io::stderr(), "{line}");
         let mut g = FILE.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(f) = g.as_mut() {
@@ -297,31 +297,30 @@ impl Log for Logger {
     }
 }
 
-/// Separatori di riga Unicode che `char::is_control` non copre (U+0085 sì,
-/// ma lo si elenca per chiarezza).
+/// Unicode line separators that `char::is_control` does not cover (U+0085 it
+/// does, but it is listed for clarity).
 fn is_line_separator(c: char) -> bool {
     matches!(c, '\u{2028}' | '\u{2029}' | '\u{85}')
 }
 
-/// Caratteri invisibili che cambiano come appare il testo: controlli della
-/// direzione (U+202A…U+202E, U+2066…U+2069) e caratteri di larghezza zero
-/// (U+200B…U+200F, U+FEFF). In un nome di file possono far sembrare una
-/// riga del registro (o un nome in un messaggio) diversa da com'è.
+/// Invisible characters that change how text looks: direction controls
+/// (U+202A…U+202E, U+2066…U+2069) and zero-width characters
+/// (U+200B…U+200F, U+FEFF). In a file name they can make a log line (or a
+/// name in a message) look different from what it is.
 pub(crate) fn is_invisible_format(c: char) -> bool {
     matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200b}'..='\u{200f}' | '\u{feff}')
 }
 
-/// Carattere da non scrivere così com'è nel registro.
+/// Character not to be written as-is to the log.
 fn needs_escape(c: char) -> bool {
     c.is_control() || is_line_separator(c) || is_invisible_format(c)
 }
 
-/// Un messaggio resta su una riga e senza sequenze di controllo: a capo,
-/// ritorni di carrello, escape del terminale, separatori di riga Unicode
-/// (es. in un nome di file) non possono fingere righe del registro né
-/// colorare il terminale; i controlli della direzione e i caratteri di
-/// larghezza zero non possono travestire il testo. Diventano `\n`, `\r`,
-/// `\t` o `\u{…}`.
+/// A message stays on one line and without control sequences: newlines,
+/// carriage returns, terminal escapes, Unicode line separators (e.g. in a
+/// file name) cannot fake log lines or color the terminal; direction
+/// controls and zero-width characters cannot disguise the text. They become
+/// `\n`, `\r`, `\t` or `\u{…}`.
 pub(crate) fn escape_controls(s: &str) -> std::borrow::Cow<'_, str> {
     if !s.chars().any(needs_escape) {
         return s.into();
@@ -341,7 +340,7 @@ pub(crate) fn escape_controls(s: &str) -> std::borrow::Cow<'_, str> {
     out.into()
 }
 
-/// Attiva il registro (una volta; le chiamate successive non fanno nulla).
+/// Enables the logger (once; later calls do nothing).
 pub fn init() {
     static LOGGER: Logger = Logger;
     if log::set_logger(&LOGGER).is_ok() {
@@ -349,7 +348,7 @@ pub fn init() {
     }
 }
 
-/// Scrive il registro anche in `dir/app.log` (con rotazione).
+/// Also writes the log to `dir/app.log` (with rotation).
 pub fn log_to_dir(dir: &Path) -> std::io::Result<()> {
     let f = RotatingFile::new(dir, MAX_LOG_BYTES, LOG_FILES)?;
     *FILE.lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
@@ -372,7 +371,7 @@ mod tests {
         assert_eq!(
             names,
             [true, true, true, false],
-            "app.log, app.1.log, app.2.log e basta"
+            "app.log, app.1.log, app.2.log and nothing else"
         );
         for i in 0..3 {
             assert!(std::fs::metadata(f.path(i)).unwrap().len() <= 100);
@@ -389,39 +388,39 @@ mod tests {
             escape_controls("x\u{1b}[31my\u{2028}z\u{2029}w\u{85}v\u{7f}\t"),
             "x\\u{001b}[31my\\u{2028}z\\u{2029}w\\u{0085}v\\u{007f}\\t"
         );
-        // Direzione del testo e caratteri di larghezza zero.
+        // Text direction and zero-width characters.
         assert_eq!(
             escape_controls("a\u{202e}gpj.exe\u{200b}b\u{2066}c\u{feff}"),
             "a\\u{202e}gpj.exe\\u{200b}b\\u{2066}c\\u{feff}"
         );
     }
 
-    /// Una rotazione che si ferma a metà non sovrascrive il file che non è
-    /// riuscita a spostare.
+    /// A rotation that stops halfway does not overwrite the file it could not
+    /// move.
     #[cfg(unix)]
     #[test]
     fn failed_rename_never_overwrites_an_older_log() {
         let dir = tempfile::tempdir().unwrap();
         let mut f = RotatingFile::new(dir.path(), 100, 3).unwrap();
         std::fs::write(f.path(1), b"uno\n").unwrap();
-        // `app.2.log` è una cartella non vuota: non si toglie.
+        // `app.2.log` is a non-empty folder: it cannot be removed.
         std::fs::create_dir_all(f.path(2).join("x")).unwrap();
         f.write_line("attuale").unwrap();
         assert!(f.rotate().is_err());
-        assert_eq!(std::fs::read(f.path(1)).unwrap(), b"uno\n", "app.1 intatto");
-        assert!(!f.rotating_path().exists(), "app.log tornato al suo posto");
+        assert_eq!(std::fs::read(f.path(1)).unwrap(), b"uno\n", "app.1 intact");
+        assert!(!f.rotating_path().exists(), "app.log back in place");
         assert!(std::fs::read_to_string(f.path(0))
             .unwrap()
             .contains("attuale"));
-        // Si continua a scrivere sul file attuale.
+        // Writing goes on to the current file.
         f.write_line("ancora").unwrap();
         assert!(std::fs::read_to_string(f.path(0))
             .unwrap()
             .contains("ancora"));
     }
 
-    /// Un collegamento al posto del registro non si segue; una cartella dei
-    /// registri esistente torna privata.
+    /// A link in place of the log is not followed; an existing log folder
+    /// becomes private again.
     #[cfg(unix)]
     #[test]
     fn log_files_never_follow_links_and_dirs_become_private() {
@@ -442,8 +441,8 @@ mod tests {
         assert_eq!(std::fs::read(&target).unwrap(), b"intatto");
     }
 
-    /// Rotazione che non riesce: si continua sul file attuale e non la si
-    /// riprova a ogni riga.
+    /// Rotation that fails: writing goes on to the current file and it is not
+    /// retried at every line.
     #[cfg(unix)]
     #[test]
     fn failed_rotation_backs_off_and_keeps_writing() {
@@ -456,17 +455,17 @@ mod tests {
         f.write_line(&"x".repeat(40)).unwrap();
         std::fs::write(f.path(1), b"uno").unwrap();
         std::fs::write(f.path(2), b"due").unwrap();
-        // Cartella non scrivibile: rinominare non si può.
+        // Folder not writable: renaming is not possible.
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
         f.write_line(&"y".repeat(40)).unwrap();
         let backoff = f.retry_rotate_at;
         f.write_line(&"z".repeat(40)).unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         assert!(backoff.is_some() && f.rotate_warned);
-        assert_eq!(f.retry_rotate_at, backoff, "nessun nuovo tentativo subito");
+        assert_eq!(f.retry_rotate_at, backoff, "no new attempt right away");
         let text = std::fs::read_to_string(f.path(0)).unwrap();
         assert!(text.contains(&"y".repeat(40)) && text.contains(&"z".repeat(40)));
-        // I registri più vecchi non si perdono.
+        // Older logs are not lost.
         assert_eq!(std::fs::read(f.path(1)).unwrap(), b"uno");
         assert_eq!(std::fs::read(f.path(2)).unwrap(), b"due");
     }
@@ -475,8 +474,8 @@ mod tests {
     fn log_file_reopens_after_a_failed_rotation() {
         let dir = tempfile::tempdir().unwrap();
         let mut f = RotatingFile::new(dir.path(), 100, 3).unwrap();
-        // File chiuso (come dopo una rotazione non riuscita): la riga
-        // successiva lo riapre invece di perdersi.
+        // File closed (as after a failed rotation): the next line reopens it
+        // instead of getting lost.
         f.file = None;
         f.write_line("dopo").unwrap();
         assert!(std::fs::read_to_string(f.path(0))
@@ -490,7 +489,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let base = tempfile::tempdir().unwrap();
         let dir = base.path().join("logs");
-        // Un registro già esistente con i permessi della 0.1.4 si corregge.
+        // An existing log with 0.1.4 permissions gets fixed.
         std::fs::create_dir(&dir).unwrap();
         std::fs::write(dir.join("app.log"), b"vecchio\n").unwrap();
         std::fs::set_permissions(dir.join("app.log"), std::fs::Permissions::from_mode(0o644))
@@ -498,7 +497,7 @@ mod tests {
         let f = RotatingFile::new(&dir, 100, 3).unwrap();
         let mode = std::fs::metadata(f.path(0)).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
-        // Cartella nuova: solo per l'utente; così anche i registri della libreria.
+        // New folder: user only; same for the library logs.
         let fresh = base.path().join("nuova/logs");
         create_private_dir(&fresh).unwrap();
         let mode = std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777;

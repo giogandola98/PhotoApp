@@ -1,4 +1,4 @@
-//! Motore di PhotoApp: catalogo, archivio compresso lossless, import, miniature.
+//! PhotoApp engine: catalog, lossless compressed store, import, thumbnails.
 pub mod applephotos;
 pub mod auto;
 pub mod db;

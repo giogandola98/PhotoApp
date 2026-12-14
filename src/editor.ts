@@ -1,5 +1,5 @@
-// Editing non distruttivo: le regolazioni sono parametri salvati nel catalogo
-// e applicati in tempo reale con WebGL. L'originale non viene mai modificato.
+// Non-destructive editing: adjustments are parameters saved in the catalog
+// and applied in real time with WebGL. The original is never modified.
 import type { Key } from "./i18n";
 
 export interface Adjustments {
@@ -9,20 +9,20 @@ export interface Adjustments {
   shadows: number;    // -100..100
   whites: number;     // -100..100
   blacks: number;     // -100..100
-  temp: number;       // -100..100 (freddo..caldo)
-  tint: number;       // -100..100 (verde..magenta)
+  temp: number;       // -100..100 (cool..warm)
+  tint: number;       // -100..100 (green..magenta)
   saturation: number; // -100..100
   vibrance: number;   // -100..100
   vignette: number;   // -100..100
   rot: number;        // 0, 90, 180, 270
   flip: boolean;
-  /** Raddrizzamento in gradi (-45..45), dopo rotazione e ribaltamento. */
+  /** Straightening in degrees (-45..45), after rotation and flip. */
   angle: number;
-  /** Ritaglio [x, y, larghezza, altezza] in frazioni dell'immagine raddrizzata. */
+  /** Crop [x, y, width, height] as fractions of the straightened image. */
   crop: [number, number, number, number];
 }
 
-/** Lato lungo massimo della texture di modifica. */
+/** Maximum long side of the editing texture. */
 const MAX_SIDE = 4096;
 
 export const FULL_CROP: [number, number, number, number] = [0, 0, 1, 1];
@@ -33,10 +33,10 @@ export const DEFAULT_ADJ: Adjustments = {
   angle: 0, crop: FULL_CROP,
 };
 
-/** Regolazioni numeriche dei cursori. */
+/** Numeric slider adjustments. */
 export type NumericKey = Exclude<keyof Adjustments, "flip" | "crop">;
 
-/** `label` e `group` sono chiavi di traduzione. */
+/** `label` and `group` are translation keys. */
 export const SLIDERS: { key: NumericKey; label: Key; min: number; max: number; step: number; group: Key }[] = [
   { key: "exposure", label: "edit.exposure", min: -3, max: 3, step: 0.01, group: "edit.light" },
   { key: "contrast", label: "edit.contrast", min: -100, max: 100, step: 1, group: "edit.light" },
@@ -51,10 +51,10 @@ export const SLIDERS: { key: NumericKey; label: Key; min: number; max: number; s
   { key: "vignette", label: "edit.vignette", min: -100, max: 100, step: 1, group: "edit.effects" },
 ];
 
-/** Cursori che il miglioramento automatico calcola (luce e colore). */
+/** Sliders computed by auto enhance (light and color). */
 export const AUTO_KEYS = ["exposure", "contrast", "highlights", "shadows", "whites", "blacks", "temp", "tint", "vibrance"] as const satisfies readonly NumericKey[];
 
-/** Legge le regolazioni salvate, scartando valori non validi o fuori scala. */
+/** Reads saved adjustments, discarding invalid or out-of-range values. */
 export function parseAdj(json: string | null): Adjustments | null {
   if (!json) return null;
   let raw: Record<string, unknown>;
@@ -86,12 +86,12 @@ export function isIdentity(a: Adjustments): boolean {
     k === "crop" ? isFullCrop(a.crop) : a[k] === DEFAULT_ADJ[k]);
 }
 
-/** Copia indipendente (il ritaglio è un array). */
+/** Independent copy (the crop is an array). */
 export const cloneAdj = (a: Adjustments): Adjustments => ({ ...a, crop: [...a.crop] as Adjustments["crop"] });
 
 /**
- * Ingrandimento necessario perché l'immagine ruotata di `angle` gradi copra
- * ancora tutto il riquadro (niente angoli vuoti). `aspect` = larghezza/altezza.
+ * Scale needed so that the image rotated by `angle` degrees still covers
+ * the whole frame (no empty corners). `aspect` = width/height.
  */
 function fillScale(angle: number, aspect: number): number {
   const t = (Math.abs(angle) * Math.PI) / 180;
@@ -115,17 +115,17 @@ out vec4 color;
 uniform sampler2D img;
 uniform int rot;
 uniform bool flip;
-uniform vec4 crop;     // x, y, w, h nello spazio raddrizzato
-uniform float angle;   // radianti
-uniform float aspect;  // larghezza/altezza dopo la rotazione a 90°
-uniform float fill;    // ingrandimento per coprire il riquadro
+uniform vec4 crop;     // x, y, w, h in straightened space
+uniform float angle;   // radians
+uniform float aspect;  // width/height after the 90° rotation
+uniform float fill;    // scale to cover the frame
 uniform float exposure, contrast, highlights, shadows, whites, blacks, temp, tint, saturation, vibrance, vignette;
 
 vec3 toLin(vec3 c) { return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(0.04045, c)); }
 vec3 toSrgb(vec3 c) { c = max(c, 0.0); return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, c)); }
 float luma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
 
-// Stessa mappatura di edits.rs: ritaglio -> raddrizzamento -> orientamento.
+// Same mapping as edits.rs: crop -> straighten -> orientation.
 vec2 sourceUv(vec2 q) {
   vec2 o = crop.xy + q * crop.zw;
   vec2 p = (o - 0.5) * vec2(aspect, 1.0);
@@ -142,10 +142,10 @@ vec2 sourceUv(vec2 q) {
 void main() {
   vec2 uv = sourceUv(q);
   vec3 c = toLin(texture(img, uv).rgb);
-  // Bilanciamento del bianco (moltiplicatori sui canali, in lineare).
+  // White balance (channel multipliers, in linear).
   c *= vec3(1.0 + temp * 0.25, 1.0 - tint * 0.2, 1.0 - temp * 0.25);
   c *= exp2(exposure);
-  // Toni in spazio percettivo.
+  // Tones in perceptual space.
   vec3 p = toSrgb(c);
   float l = luma(p);
   float sh = 1.0 - smoothstep(0.0, 0.5, l);
@@ -157,12 +157,12 @@ void main() {
   p += whites > 0.0 ? (1.0 - p) * wh * whites * 0.6 : p * wh * whites * 0.4;
   p += bl * blacks * 0.08;
   p = (p - 0.5) * (1.0 + contrast * (contrast > 0.0 ? 0.6 : 0.5)) + 0.5;
-  // Saturazione e vividezza (quest'ultima protegge i colori già saturi).
+  // Saturation and vibrance (the latter protects already saturated colors).
   float g = luma(p);
   float s = (max(p.r, max(p.g, p.b)) - min(p.r, min(p.g, p.b)));
   p = mix(vec3(g), p, 1.0 + saturation);
   p = mix(vec3(g), p, 1.0 + vibrance * (1.0 - s));
-  // Vignettatura.
+  // Vignette.
   vec2 d = uv - 0.5;
   float v = smoothstep(0.8, 0.2, length(d) * 1.2);
   p *= mix(1.0, v, max(-vignette, 0.0));
@@ -175,10 +175,10 @@ export class GlRenderer {
   private gl: WebGL2RenderingContext;
   private prog: WebGLProgram;
   private tex: WebGLTexture;
-  /** Dimensioni della texture (eventualmente ridotte). */
+  /** Texture size (possibly reduced). */
   private imgW = 1;
   private imgH = 1;
-  /** Dimensioni reali della foto. */
+  /** Real size of the photo. */
   private natW = 1;
   private natH = 1;
   private uniforms = new Map<string, WebGLUniformLocation | null>();
@@ -186,7 +186,7 @@ export class GlRenderer {
   constructor() {
     this.canvas = document.createElement("canvas");
     const gl = this.canvas.getContext("webgl2");
-    if (!gl) throw new Error("WebGL2 non disponibile");
+    if (!gl) throw new Error("WebGL2 not available");
     this.gl = gl;
     const sh = (type: number, src: string) => {
       const s = gl.createShader(type)!;
@@ -211,10 +211,10 @@ export class GlRenderer {
   }
 
   /**
-   * Carica la foto come texture. `limit`: lato lungo massimo (di solito la
-   * scena × DPR × margine per lo zoom): una foto da 48 MP non occupa 200 MB
-   * di GPU per essere mostrata a 2000 px. Le proporzioni restano esatte,
-   * quindi il ritaglio (in frazioni) non cambia.
+   * Loads the photo as a texture. `limit`: maximum long side (usually the
+   * stage × DPR × zoom margin): a 48 MP photo does not take 200 MB of GPU
+   * to be shown at 2000 px. The proportions stay exact, so the crop (in
+   * fractions) does not change.
    */
   setImage(img: HTMLImageElement, limit = MAX_SIDE) {
     const gl = this.gl;
@@ -223,7 +223,7 @@ export class GlRenderer {
     this.natH = img.naturalHeight;
     this.imgW = this.natW;
     this.imgH = this.natH;
-    // Oltre il limite (o quello della GPU, dove la texture resterebbe nera) si riduce.
+    // Beyond the limit (or the GPU's, where the texture would stay black) it is downscaled.
     const max = Math.min(gl.getParameter(gl.MAX_TEXTURE_SIZE) as number, MAX_SIDE, Math.max(1024, Math.ceil(limit)));
     let tmp: HTMLCanvasElement | null = null;
     if (this.imgW > max || this.imgH > max) {
@@ -244,29 +244,29 @@ export class GlRenderer {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    // La copia ridotta non serve più: libera subito la memoria.
+    // The reduced copy is no longer needed: free the memory right away.
     if (tmp) tmp.width = tmp.height = 0;
   }
 
-  /** Dimensioni reali della foto dopo rotazione a 90° (per proporzioni e ritaglio). */
+  /** Real photo size after 90° rotation (for proportions and crop). */
   orientedSize(a: Adjustments): [number, number] {
     const swap = a.rot === 90 || a.rot === 270;
     return swap ? [this.natH, this.natW] : [this.natW, this.natH];
   }
 
-  /** Come `orientedSize`, ma della texture: è la risoluzione del canvas. */
+  /** Like `orientedSize`, but for the texture: it is the canvas resolution. */
   private textureSize(a: Adjustments): [number, number] {
     const swap = a.rot === 90 || a.rot === 270;
     return swap ? [this.imgH, this.imgW] : [this.imgW, this.imgH];
   }
 
-  /** `crop` = null per disegnare tutto (mentre si sceglie il ritaglio). */
+  /** `crop` = null to draw everything (while choosing the crop). */
   render(a: Adjustments, crop: readonly number[] | null = a.crop) {
     const gl = this.gl;
     const [ow, oh] = this.textureSize(a);
     const c = crop ?? FULL_CROP;
     const w = Math.max(1, Math.round(ow * c[2])), hh = Math.max(1, Math.round(oh * c[3]));
-    // Riassegnare le dimensioni rialloca il buffer: solo se cambiano.
+    // Reassigning the size reallocates the buffer: only if it changes.
     if (this.canvas.width !== w) this.canvas.width = w;
     if (this.canvas.height !== hh) this.canvas.height = hh;
     gl.viewport(0, 0, w, hh);
@@ -287,7 +287,7 @@ export class GlRenderer {
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   }
 
-  /** Libera la memoria della foto (texture e buffer) quando non serve. */
+  /** Frees the photo's memory (texture and buffer) when not needed. */
   release() {
     const gl = this.gl;
     gl.bindTexture(gl.TEXTURE_2D, this.tex);

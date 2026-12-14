@@ -1,22 +1,22 @@
-//! Miglioramento automatico ("bacchetta magica"): dalla foto si ricavano
-//! regolazioni di luce e colore normali, che l'utente vede nei cursori e può
-//! cambiare. Niente pixel nuovi: si calcolano solo i parametri, e si misura
-//! il risultato con la stessa matematica dell'editor (`edits::pixel`), così
-//! quello che si vede coincide con ciò che si è misurato.
+//! Automatic enhancement ("magic wand"): ordinary light and color
+//! adjustments are derived from the photo, which the user sees in the
+//! sliders and can change. No new pixels: only the parameters are computed,
+//! and the result is measured with the same math as the editor
+//! (`edits::pixel`), so what is seen matches what was measured.
 //!
-//! I valori restano prudenti: una scena volutamente scura (notte) o chiara
-//! (neve) non si porta del tutto alla luminosità media, e il bilanciamento
-//! del bianco si corregge solo se nella foto ci sono abbastanza zone quasi
-//! grigie e la dominante è leggera (una luce colorata forte è voluta).
+//! The values stay conservative: a deliberately dark (night) or bright
+//! (snow) scene is not brought all the way to average brightness, and the
+//! white balance is corrected only if the photo has enough nearly gray areas
+//! and the cast is slight (a strong colored light is intentional).
 
 use crate::edits::{pixel, to_lin, Adjustments, Params};
 use image::RgbImage;
 use serde::Serialize;
 
-/// Regolazioni proposte: solo luce e colore. Geometria, ritaglio,
-/// saturazione e vignettatura restano quelle dell'utente.
-/// Ogni valore si scrive con al massimo due decimali (un f32 come 0.85
-/// diventerebbe 0.8500000238 nel JSON e nei cursori).
+/// Proposed adjustments: only light and color. Geometry, crop, saturation
+/// and vignette stay as the user set them.
+/// Each value is written with at most two decimals (an f32 like 0.85 would
+/// become 0.8500000238 in the JSON and in the sliders).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
 pub struct Auto {
     #[serde(serialize_with = "round2")]
@@ -45,7 +45,7 @@ fn round2<S: serde::Serializer>(v: &f32, s: S) -> Result<S::Ok, S::Error> {
 
 impl Auto {
     fn adjustments(&self) -> Adjustments {
-        // Destrutturato: un campo nuovo in `Auto` non si dimentica qui.
+        // Destructured: a new field in `Auto` cannot be forgotten here.
         let Auto { exposure, contrast, highlights, shadows, whites, blacks, temp, tint, vibrance } = *self;
         Adjustments {
             exposure,
@@ -61,9 +61,9 @@ impl Auto {
         }
     }
 
-    /// Sostituisce luce e colore nelle regolazioni salvate (JSON dell'editor),
-    /// lasciando com'è tutto il resto (ritaglio, rotazione, saturazione…).
-    /// `None` se quelle salvate non si leggono: non si sovrascrivono.
+    /// Replaces light and color in the saved adjustments (editor JSON),
+    /// leaving everything else as is (crop, rotation, saturation…).
+    /// `None` if the saved ones cannot be read: they are not overwritten.
     pub fn merge_into(&self, json: Option<&str>) -> Option<String> {
         let mut obj = match json {
             None => serde_json::Map::new(),
@@ -80,8 +80,8 @@ impl Auto {
     }
 }
 
-/// Solo la geometria di `a` (rotazione, ribaltamento, raddrizzamento,
-/// ritaglio), per misurare la parte della foto che resta visibile.
+/// Only the geometry of `a` (rotation, flip, straightening, crop), to
+/// measure the part of the photo that stays visible.
 pub fn geometry_only(a: &Adjustments) -> Adjustments {
     Adjustments {
         rot: a.rot,
@@ -92,17 +92,17 @@ pub fn geometry_only(a: &Adjustments) -> Adjustments {
     }
 }
 
-/// Campioni a cui si limita la misura: bastano per percentili stabili.
+/// Samples the measurement is limited to: enough for stable percentiles.
 const SAMPLES: u64 = 120_000;
-/// Luminosità media cui si porta una foto scura (luma sRGB della mediana).
+/// Average brightness a dark photo is brought to (sRGB luma of the median).
 const TARGET_MEDIAN: f32 = 0.45;
-/// Mediana entro cui la luminosità è già giusta e l'esposizione non cambia;
-/// oltre il limite alto si scurisce solo fino a lì (cielo, neve, controluce
-/// voluto restano chiari).
+/// Median range within which brightness is already right and exposure does
+/// not change; above the upper limit it is darkened only down to it (sky,
+/// snow, intentional backlight stay bright).
 const MEDIAN_OK: (f32, f32) = (0.36, 0.6);
 const BINS: usize = 1024;
 
-/// Istogramma della luminanza del risultato, con la saturazione media.
+/// Luminance histogram of the result, with the average saturation.
 struct Stats {
     hist: Vec<u32>,
     n: u32,
@@ -110,7 +110,7 @@ struct Stats {
 }
 
 impl Stats {
-    /// Valore sotto cui sta la frazione `q` dei campioni.
+    /// Value below which the fraction `q` of the samples lies.
     fn pct(&self, q: f32) -> f32 {
         let target = (self.n as f32 * q) as u32;
         let mut acc = 0;
@@ -122,7 +122,7 @@ impl Stats {
         }
         1.0
     }
-    /// Frazione dei campioni oltre (`above`) o sotto la soglia `l`.
+    /// Fraction of the samples above (`above`) or below the threshold `l`.
     fn frac(&self, l: f32, above: bool) -> f32 {
         let b = ((l * BINS as f32) as usize).min(BINS);
         let c: u32 = if above { self.hist[b..].iter().sum() } else { self.hist[..b].iter().sum() };
@@ -163,7 +163,7 @@ impl Sampler {
         let mut hist = vec![0u32; BINS];
         let mut chroma = 0.0f32;
         for &p in &self.px {
-            // Vignettatura sempre a zero qui: il punto sulla foto non conta.
+            // Vignette always zero here: the position in the photo does not matter.
             let o = pixel(p, 0.5, 0.5, &k, &self.lut);
             let f = o.map(|c| c as f32 / 255.0);
             let l = 0.2126 * f[0] + 0.7152 * f[1] + 0.0722 * f[2];
@@ -174,19 +174,18 @@ impl Sampler {
         Stats { hist, n, chroma: chroma / n.max(1) as f32 }
     }
 
-    /// Bilanciamento del bianco, prudente. La dominante media dei toni medi
-    /// deve essere moderata (altrimenti la scena è colorata di suo: tramonto,
-    /// luci di una sala); poi si misura solo sui punti chiari che sono già
-    /// quasi grigi così come sono (non dopo una correzione presa dalla media,
-    /// che renderebbe "neutra" una scena tutta di un colore). Senza abbastanza
-    /// punti così (prato, fogliame, mare) non si corregge niente, e la
-    /// correzione cala fino a zero man mano che la dominante si avvicina al
-    /// limite dei punti "quasi grigi" (muri crema, pelle chiara, nuvole
-    /// azzurrine non vanno spinti al massimo).
+    /// Conservative white balance. The average cast of the midtones must be
+    /// moderate (otherwise the scene is colored on its own: sunset, room
+    /// lights); then it is measured only on bright points that are already
+    /// nearly gray as they are (not after a correction taken from the mean,
+    /// which would make a single-color scene "neutral"). Without enough such
+    /// points (lawn, foliage, sea) nothing is corrected, and the correction
+    /// fades to zero as the cast approaches the "nearly gray" limit (cream
+    /// walls, light skin, bluish clouds must not be pushed to the maximum).
     fn white_balance(&self) -> (f32, f32) {
-        // Scarto tra i canali, in lineare, sopra cui un punto non è "quasi grigio".
+        // Spread between channels, in linear, above which a point is not "nearly gray".
         const NEUTRAL: f64 = 0.15;
-        // Scarto della dominante stimata fino a cui la correzione è piena.
+        // Spread of the estimated cast up to which the correction is full.
         const FULL: f64 = 0.08;
         let spread = |c: [f64; 3]| {
             let (hi, lo) = (c[0].max(c[1]).max(c[2]), c[0].min(c[1]).min(c[2]));
@@ -196,8 +195,8 @@ impl Sampler {
             let (mut sum, mut n) = ([0.0f64; 3], 0usize);
             for p in &self.px {
                 let mx = p[0].max(p[1]).max(p[2]);
-                // Per i punti grigi solo toni chiari: nelle ombre il rumore
-                // e la compressione falsano il colore.
+                // For gray points only bright tones: in the shadows noise
+                // and compression distort the color.
                 let lo = if neutral_only { 60 } else { 25 };
                 if mx < lo || mx > 245 {
                     continue;
@@ -225,21 +224,21 @@ impl Sampler {
             ([r, g, b], n) if n >= self.px.len() / 50 && r > 0.0 && g > 0.0 && b > 0.0 => (r, g, b),
             _ => return (0.0, 0.0),
         };
-        // Piena fino a FULL, poi giù in modo continuo fino a zero a NEUTRAL:
-        // niente salto alla soglia.
+        // Full up to FULL, then down continuously to zero at NEUTRAL:
+        // no jump at the threshold.
         let k = ((NEUTRAL - spread([r, g, b])) / (NEUTRAL - FULL)).clamp(0.0, 1.0);
-        // Guadagni dell'editor: rosso 1+0.25·T, blu 1−0.25·T, verde 1−0.2·N.
+        // Editor gains: red 1+0.25·T, blue 1−0.25·T, green 1−0.2·N.
         let t = 4.0 * (b - r) / (r + b);
         let m = (r * (1.0 + 0.25 * t) + b * (1.0 - 0.25 * t)) / 2.0;
         let tn = 5.0 * (1.0 - m / g);
-        // Correzione parziale e limitata: il colore della luce resta un po'.
+        // Partial, bounded correction: some of the light's color remains.
         let temp = (t * 100.0 * 0.7 * k).clamp(-20.0, 20.0) as f32;
         let tint = (tn * 100.0 * 0.7 * k).clamp(-15.0, 15.0) as f32;
         (temp.round(), tint.round())
     }
 }
 
-/// Ricerca binaria della soglia di `f` (falso sotto, vero sopra) in `[lo, hi]`.
+/// Binary search for the threshold of `f` (false below, true above) in `[lo, hi]`.
 fn solve(mut lo: f32, mut hi: f32, f: impl Fn(f32) -> bool) -> f32 {
     for _ in 0..14 {
         let mid = (lo + hi) / 2.0;
@@ -252,8 +251,8 @@ fn solve(mut lo: f32, mut hi: f32, f: impl Fn(f32) -> bool) -> f32 {
     (lo + hi) / 2.0
 }
 
-/// Regolazioni automatiche per un'immagine (di solito l'anteprima su cui
-/// lavora l'editor, già ridotta).
+/// Automatic adjustments for an image (usually the editor's working
+/// preview, already downscaled).
 pub fn auto(img: &RgbImage) -> Auto {
     let s = Sampler::new(img);
     if s.px.is_empty() {
@@ -262,8 +261,8 @@ pub fn auto(img: &RgbImage) -> Auto {
     let mut a = Auto::default();
     (a.temp, a.tint) = s.white_balance();
 
-    // Esposizione: la mediana verso la luminosità media, senza bruciare più
-    // luci di quante ne siano già bruciate (al minimo l'1%).
+    // Exposure: the median towards average brightness, without clipping more
+    // highlights than are already clipped (at least 1%).
     let with_ev = |ev: f32| Auto { exposure: ev, ..a }.adjustments();
     let st0 = s.measure(&with_ev(0.0));
     let clipped0 = st0.frac(0.97, true).max(0.01);
@@ -284,10 +283,10 @@ pub fn auto(img: &RgbImage) -> Auto {
         let ev_clip = solve(0.0, 2.5, |ev| s.measure(&with_ev(ev)).frac(0.97, true) > clipped0);
         ev = ev.min(ev_clip);
     }
-    // Scene chiave bassa o alta: solo una parte della correzione, entro due stop.
+    // Low-key or high-key scenes: only part of the correction, within two stops.
     a.exposure = ((ev * 0.85).clamp(-2.0, 2.0) * 100.0).round() / 100.0;
 
-    // Luci e ombre: si recupera ciò che è bruciato o chiuso.
+    // Highlights and shadows: recover what is clipped or crushed.
     let st = s.measure(&a.adjustments());
     let hi = st.frac(0.95, true);
     if hi > 0.005 {
@@ -298,7 +297,7 @@ pub fn auto(img: &RgbImage) -> Auto {
         a.shadows = (lo * 200.0).clamp(0.0, 40.0).round();
     }
 
-    // Bianchi e neri: il tono va da quasi nero a quasi bianco.
+    // Whites and blacks: the tone goes from nearly black to nearly white.
     let st = s.measure(&a.adjustments());
     let (p_hi, p_lo) = (st.pct(0.995), st.pct(0.005));
     if p_hi < 0.93 {
@@ -308,11 +307,11 @@ pub fn auto(img: &RgbImage) -> Auto {
         a.blacks = -((p_lo - 0.01) * 250.0).clamp(0.0, 20.0).round();
     }
 
-    // Contrasto e vivacità per le foto piatte o spente.
+    // Contrast and vibrance for flat or dull photos.
     let st = s.measure(&a.adjustments());
     a.contrast = ((0.21 - st.std()) * 150.0).clamp(-10.0, 20.0).round();
     a.vibrance = ((0.28 - st.chroma) * 120.0).clamp(0.0, 30.0).round();
-    // Niente "-0" nei cursori.
+    // No "-0" in the sliders.
     for v in [
         &mut a.exposure,
         &mut a.contrast,
@@ -337,11 +336,11 @@ mod tests {
     use crate::edits::apply;
     use image::{DynamicImage, Rgb};
 
-    /// Scena "naturale": sfumatura con un po' di colore, da scurire o tingere.
+    /// "Natural" scene: a gradient with a bit of color, to darken or tint.
     fn scene(gain: f32, cast: [f32; 3]) -> RgbImage {
         RgbImage::from_fn(300, 200, |x, y| {
             let l = (x as f32 / 299.0) * 0.8 + (y as f32 / 199.0) * 0.2;
-            // Righe un po' più chiare: un minimo di trama, stesso colore.
+            // Slightly brighter rows: a little texture, same color.
             let l = l * (0.95 + 0.05 * ((y / 20) % 2) as f32);
             let base = [l, l, l];
             Rgb(std::array::from_fn(|i| ((base[i] * gain * cast[i]).clamp(0.0, 1.0) * 255.0) as u8))
@@ -363,7 +362,7 @@ mod tests {
         assert!(dark.exposure > 0.5, "{dark:?}");
         let bright = auto(&scene(1.6, [1.0; 3]));
         assert!(bright.exposure < -0.1, "{bright:?}");
-        // Già giusta: l'esposizione non cambia.
+        // Already right: exposure does not change.
         let fine = auto(&scene(0.9, [1.0; 3]));
         assert_eq!(fine.exposure, 0.0, "{fine:?}");
     }
@@ -380,17 +379,17 @@ mod tests {
 
     #[test]
     fn a_blue_cast_is_warmed_a_neutral_photo_is_left_alone() {
-        // Dominante leggera (fotocamera con bilanciamento un po' sbagliato).
+        // Slight cast (camera with a slightly wrong white balance).
         let blue = auto(&scene(0.9, [0.985, 1.0, 1.015]));
         assert!(blue.temp > 4.0, "{blue:?}");
-        // Vicino al limite dei punti quasi grigi: correzione quasi nulla,
-        // non massima (niente salto alla soglia).
+        // Near the nearly-gray limit: almost no correction, not the maximum
+        // (no jump at the threshold).
         let near = auto(&scene(0.9, [0.97, 1.0, 1.03]));
         assert!(near.temp.abs() < blue.temp.abs(), "{near:?} {blue:?}");
-        // Dominante forte: luce colorata voluta, resta.
+        // Strong cast: intentional colored light, it stays.
         let strong = auto(&scene(0.9, [0.8, 0.95, 1.15]));
         assert_eq!(strong.temp, 0.0, "{strong:?}");
-        // Muro crema uniforme: non si spinge verso il blu.
+        // Uniform cream wall: not pushed towards blue.
         let cream = auto(&RgbImage::from_fn(100, 100, |x, _| Rgb([225, 215, 200 + (x % 3) as u8])));
         assert!(cream.temp.abs() <= 3.0 && cream.tint.abs() <= 3.0, "{cream:?}");
         let neutral = auto(&scene(0.9, [1.0, 1.0, 1.0]));
@@ -399,7 +398,7 @@ mod tests {
 
     #[test]
     fn a_strongly_colored_scene_keeps_its_color() {
-        // Tramonto: tutto arancione, nessuna zona neutra.
+        // Sunset: all orange, no neutral area.
         let img = RgbImage::from_fn(100, 100, |x, _| Rgb([200, 90 + (x % 40) as u8, 20]));
         let a = auto(&img);
         assert_eq!((a.temp, a.tint), (0.0, 0.0), "{a:?}");
@@ -407,8 +406,8 @@ mod tests {
 
     #[test]
     fn foliage_without_grays_is_not_turned_magenta() {
-        // Prato o fogliame: verde in tutti i toni, dentro i limiti 0,55–1,8
-        // ma senza nessun punto grigio. Non è una dominante da togliere.
+        // Lawn or foliage: green in all tones, within the 0.55–1.8 limits
+        // but without any gray point. It is not a cast to remove.
         let img = scene(0.9, [0.7, 1.0, 0.6]);
         let a = auto(&img);
         assert_eq!((a.temp, a.tint), (0.0, 0.0), "{a:?}");
@@ -420,9 +419,9 @@ mod tests {
         let a = auto(&img);
         let out = apply(&DynamicImage::ImageRgb8(img), &a.adjustments());
         let again = auto(&out);
-        assert!(again.exposure.abs() < 0.35, "{a:?} poi {again:?}");
-        // La dominante si corregge in parte: il secondo passaggio ne toglie meno.
-        assert!(again.temp.abs() < a.temp.abs(), "{a:?} poi {again:?}");
+        assert!(again.exposure.abs() < 0.35, "{a:?} then {again:?}");
+        // The cast is partly corrected: the second pass removes less of it.
+        assert!(again.temp.abs() < a.temp.abs(), "{a:?} then {again:?}");
     }
 
     #[test]
@@ -452,14 +451,14 @@ mod tests {
         assert_eq!(v["saturation"], 20);
         assert_eq!(v["crop"][2], 0.5);
         assert_eq!(v["exposure"], 0.5);
-        // Due decimali, non il valore f32 allargato.
+        // Two decimals, not the widened f32 value.
         let j = Auto { exposure: 0.85, ..Default::default() }.merge_into(None).unwrap();
         assert!(j.contains("\"exposure\":0.85"), "{j}");
         assert_eq!(v["temp"], 10.0);
-        // Nessuna regolazione: solo luce e colore.
+        // No adjustments: only light and color.
         assert!(Adjustments::parse(&a.merge_into(None).unwrap()).is_some());
-        // Regolazioni illeggibili: non si sovrascrivono.
-        assert_eq!(a.merge_into(Some("non json")), None);
+        // Unreadable adjustments: not overwritten.
+        assert_eq!(a.merge_into(Some("not json")), None);
         assert_eq!(a.merge_into(Some("[1,2]")), None);
     }
 }

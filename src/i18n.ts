@@ -1,5 +1,5 @@
-// Localizzazione dell'interfaccia: la lingua segue quella del sistema
-// (comando `app_lang`), con l'inglese come ripiego per le chiavi mancanti.
+// UI localization: the language follows the system's (`app_lang` command),
+// with English as fallback for missing keys.
 import { invoke } from "@tauri-apps/api/core";
 import { en, type Dict, type Key } from "./locales/en";
 
@@ -7,8 +7,8 @@ export type { Key };
 const LANGS = ["en", "it", "fr", "de", "es", "pt", "uk", "ru"] as const;
 type Lang = (typeof LANGS)[number];
 
-// Solo l'inglese (ripiego) è nel pacchetto principale: le altre lingue si
-// caricano a parte, una sola per avvio.
+// Only English (the fallback) is in the main bundle: the other languages
+// load separately, only one per launch.
 const LOADERS: Record<Exclude<Lang, "en">, () => Promise<Dict>> = {
   it: () => import("./locales/it").then((m) => m.it),
   fr: () => import("./locales/fr").then((m) => m.fr),
@@ -20,9 +20,9 @@ const LOADERS: Record<Exclude<Lang, "en">, () => Promise<Dict>> = {
 };
 let dict: Dict = en;
 
-/** Lingua attiva dei testi. */
+/** Active text language. */
 export let lang: Lang = "en";
-/** Locale per Intl (date e numeri): include la regione del sistema se coincide con la lingua. */
+/** Locale for Intl (dates and numbers): includes the system region if it matches the language. */
 export let locale = "en";
 
 let plural = new Intl.PluralRules("en");
@@ -33,25 +33,25 @@ function normalize(s: string | null | undefined): Lang | null {
   return (LANGS as readonly string[]).includes(base) ? (base as Lang) : null;
 }
 
-/** Da chiamare prima del primo rendering. */
+/** To be called before the first render. */
 export async function initLang(): Promise<void> {
   let l: Lang | null = null;
   try {
     l = normalize(await invoke<string>("app_lang"));
   } catch {
-    // Fuori da Tauri (browser) o comando non disponibile.
+    // Outside Tauri (browser) or command not available.
   }
   l ??= normalize(navigator.language) ?? "en";
   if (l !== "en") {
     try {
       dict = await LOADERS[l]();
     } catch {
-      l = "en"; // file della lingua non caricabile: meglio l'inglese che niente
+      l = "en"; // language file cannot be loaded: English is better than nothing
     }
   }
   lang = l;
   const nav = navigator.language || "";
-  // La regione del sistema (es. de-CH, pt-BR) si usa solo se è della stessa lingua.
+  // The system region (e.g. de-CH, pt-BR) is used only if it is of the same language.
   locale = nav.toLowerCase().startsWith(`${l}-`) ? nav : l === "pt" ? "pt-BR" : l;
   try {
     plural = new Intl.PluralRules(locale);
@@ -65,8 +65,8 @@ export async function initLang(): Promise<void> {
 }
 
 /**
- * Testo tradotto. `{nome}` viene sostituito dal parametro omonimo (i numeri
- * con i separatori della lingua); per i plurali conta il parametro `count`.
+ * Translated text. `{name}` is replaced by the parameter of the same name
+ * (numbers with the language's separators); plurals use the `count` parameter.
  */
 export function t(key: Key, params?: Record<string, string | number>): string {
   const m = dict[key] ?? en[key];

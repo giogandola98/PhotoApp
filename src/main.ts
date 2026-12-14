@@ -16,14 +16,14 @@ import { getPref, setPref } from "./prefs";
 import { errorCode, errorText, stripCode } from "./errors";
 import { sameView, navKey, type View } from "./view";
 import { backupDialog, progressLine, restoreWizard, setRestoreOpener, staleLine } from "./backup";
-// La mappa (MapLibre, ~1 MB) si carica solo quando serve.
+// The map (MapLibre, ~1 MB) is loaded only when needed.
 import type { PhotoMap } from "./map";
 
 applyTheme(loadTheme());
 
-/** Ogni quanto aggiornare la griglia durante un import (ms): più spesso con poche foto. */
+/** How often to refresh the grid during an import (ms): more often with few photos. */
 const importRefreshMs = (items: number) => Math.min(30000, 4000 + items * 0.05);
-/** Dopo quanto tempo fuori vista la mappa si libera (WebGL e tessere in memoria). */
+/** How long the map can stay out of view before it is freed (WebGL and tiles in memory). */
 const MAP_IDLE_MS = 60_000;
 const noop = () => {};
 
@@ -39,19 +39,19 @@ const OTHER: { filter: FilterName; label: Key; icon: IconName }[] = [
   { filter: "trash", label: "nav.trash", icon: "trash" },
 ];
 
-/** Opzioni di `act()`: cosa aggiornare dopo un'azione riuscita. */
+/** Options of `act()`: what to update after a successful action. */
 interface ActOpts {
-  /** Rilegge gli album (nomi, conteggi). */
+  /** Reloads the albums (names, counts). */
   albums?: boolean;
-  /** Rilegge subito le informazioni della libreria (la cache delle immagini può essere cambiata). */
+  /** Reloads the library info right away (the image cache may have changed). */
   info?: boolean;
-  /** Aggiornamento sul posto della griglia, al posto di ricaricare la vista. */
+  /** In-place update of the grid, instead of reloading the view. */
   local?: () => void;
-  /** `false`: la vista non cambia (es. aggiunta a un album). */
+  /** `false`: the view does not change (e.g. adding to an album). */
   refresh?: boolean;
 }
 
-/** Cartella + nome, con il separatore del percorso scelto (anche Windows). */
+/** Folder + name, with the separator of the chosen path (Windows too). */
 function joinPath(dir: string, name: string): string {
   const sep = dir.includes("\\") && !dir.includes("/") ? "\\" : "/";
   return `${dir.replace(/[\\/]+$/, "")}${sep}${name}`;
@@ -71,15 +71,15 @@ class App {
   private info: LibraryInfo | null = null;
   private jobs = new Jobs();
   private people = new People(this);
-  /** Avanzamento dell'analisi dei volti, mostrato in fondo alla barra laterale. */
+  /** Face analysis progress, shown at the bottom of the sidebar. */
   private facesLine = "";
-  /** Avanzamento della copia di sicurezza in corso, per la barra laterale. */
+  /** Progress of the running backup, for the sidebar. */
   private backupLine = "";
-  /** Copia di sicurezza troppo vecchia: avviso nella barra laterale. */
+  /** Backup too old: warning in the sidebar. */
   private backupWarn = "";
-  /** Rilegge lo stato della copia di sicurezza (impostata in `start`). */
+  /** Reloads the backup state (set in `start`). */
   private refreshBackup: () => void = () => {};
-  /** Libreria per cui lo stato della copia è stato letto. */
+  /** Library for which the backup state was read. */
   private backupFor: string | null = null;
   private appleP?: Promise<string | null>;
 
@@ -90,7 +90,7 @@ class App {
     this.grid.onOpen = (i) => this.openViewer(i);
     this.grid.onSelect = () => this.renderToolbar();
     this.grid.onContext = (e, i) => this.contextMenu(e, i);
-    // Il cuore della cella è già aggiornato: si salva e basta.
+    // The cell's heart is already updated: just save.
     this.grid.onFavorite = (id, v) => this.favoriteIds([id], v, true);
     this.viewer.peek = (id) => this.grid.peek(id);
     this.viewer.onClose = (changes) => { void this.afterViewer(changes); this.grid.el.focus(); };
@@ -99,8 +99,8 @@ class App {
     this.buildToolbar();
     this.setupDragDrop();
     setRestoreOpener((path) => void this.openRestored(path));
-    // Voci della barra dei menu nativa: id definiti in src-tauri/src/menu.rs
-    // (un test lì controlla che ognuno abbia il suo gestore qui).
+    // Native menu bar items: ids defined in src-tauri/src/menu.rs
+    // (a test there checks that each one has its handler here).
     const MENU_ACTIONS: Record<string, () => unknown> = {
       "verify": () => this.verifyLibrary(),
       "catalog-backups": () => this.backupsDialog(),
@@ -117,10 +117,10 @@ class App {
     };
     api.onMenuAction((id) => { if (Object.prototype.hasOwnProperty.call(MENU_ACTIONS, id)) void MENU_ACTIONS[id](); }).catch(noop);
     api.onLibraryWarning(showWarning).catch(noop);
-    // Copia di sicurezza: avanzamento e avviso se è troppo vecchia.
-    // Un evento di avanzamento arrivato dopo la fine del giro non riaccende la riga.
-    // Un evento senza giro noto (primo giro prima della prima lettura) fa
-    // rileggere lo stato. Solo l'ultima lettura conta.
+    // Backup: progress and warning if it is too old.
+    // A progress event that arrives after the run ends does not turn the line back on.
+    // An event with no known run (first run before the first read) causes
+    // the state to be read again. Only the latest read counts.
     let backupRunning = false;
     let backupSeq = 0;
     const backupState = () => {
@@ -133,9 +133,9 @@ class App {
         this.renderSidebarFooter();
       }).catch((e) => {
         if (n !== backupSeq) return;
-        // Nessuna libreria aperta: niente da dire sulla copia.
-        // Altrimenti stato illeggibile: lo si dice, invece di tacere l'avviso.
-        console.error("stato della copia di sicurezza", e);
+        // No library open: nothing to say about the backup.
+        // Otherwise the state is unreadable: say so, instead of hiding the warning.
+        console.error("backup state", e);
         this.backupWarn = this.info ? t("bk.stateFailed") : "";
         this.renderSidebarFooter();
       });
@@ -148,12 +148,12 @@ class App {
     }).catch(noop);
     api.onBackupStatus(() => void backupState()).catch(noop);
     window.setTimeout(() => void backupState(), 3000);
-    // L'età della copia cresce anche senza eventi (disco scollegato da
-    // giorni): l'avviso si ricalcola ogni ora.
+    // The backup's age grows even without events (disk disconnected for
+    // days): the warning is recomputed every hour.
     window.setInterval(() => void backupState(), 3600_000);
-    // Uscita con un import, un export o una verifica in corso: si conferma.
-    // Una domanda alla volta: altre richieste di uscita (Cmd+Q ripetuto)
-    // mentre la conferma è aperta non ne impilano altre.
+    // Quitting with an import, export or verification running: ask to confirm.
+    // One question at a time: further quit requests (repeated Cmd+Q)
+    // while the confirmation is open do not stack more.
     let quitAsking = false;
     api.onQuitRequested(async () => {
       if (quitAsking) return;
@@ -166,7 +166,7 @@ class App {
         quitAsking = false;
       }
     }).catch(noop);
-    // I link verso il web si aprono nel browser di sistema, mai nell'app.
+    // Web links open in the system browser, never in the app.
     document.addEventListener("click", (e) => {
       const a = (e.target as Element | null)?.closest?.("a[href]");
       const href = a?.getAttribute("href") ?? "";
@@ -174,8 +174,8 @@ class App {
       e.preventDefault();
       api.openExternal(href).catch(noop);
     });
-    // La libreria non si è potuta riaprire (dopo un ripristino o un
-    // aggiornamento non riuscito): la schermata con il motivo e il ripristino.
+    // The library could not be reopened (after a failed restore or
+    // update): the screen with the reason and the restore option.
     api.onLibraryOffline(async () => {
       this.info = null;
       const off = await api.offlineLibrary().catch(() => null);
@@ -187,10 +187,10 @@ class App {
       else this.facesLine = "";
       if (p.phase === "error" && p.message) void dialog.alert(t("faces.title"), p.message);
       this.renderSidebarFooter();
-      // Le persone compaiono mentre l'analisi procede.
+      // People appear while the analysis progresses.
       if ((p.phase === "done" || p.phase === "scan") && this.view.kind === "people") this.people.throttled();
     }).catch(noop);
-    // Controllo aggiornamenti poco dopo l'avvio, senza disturbare se non c'è rete.
+    // Update check shortly after startup, without bothering if there is no network.
     setTimeout(() => this.checkUpdates(false), 8000);
     try {
       this.info = await api.libraryInfo();
@@ -198,7 +198,7 @@ class App {
         const offline = await api.offlineLibrary();
         return offline ? this.offline(offline) : await this.welcome();
       }
-      // Album e griglia in parallelo (le statistiche sono già arrivate).
+      // Albums and grid in parallel (the stats have already arrived).
       await Promise.all([this.loadAlbums(false), this.go(this.view)]);
       this.checkWarnings();
     } catch (e) {
@@ -206,12 +206,12 @@ class App {
     }
   }
 
-  /** Percorso della libreria di Apple Foto (si chiede una volta sola). */
+  /** Path of the Apple Photos library (asked only once). */
   private appleLibrary(): Promise<string | null> {
     return (this.appleP ??= api.appleLibraryPath().catch(() => null));
   }
 
-  /** Nuova versione su GitHub: chiede se installarla (scarica, installa, riavvia). */
+  /** New version on GitHub: asks whether to install it (download, install, restart). */
   private async checkUpdates(manual: boolean) {
     let up: Awaited<ReturnType<typeof api.checkUpdate>>;
     try {
@@ -230,7 +230,7 @@ class App {
       `${t("update.ask")}${notes}`,
       [{ label: t("update.skip") }, { label: t("update.later") }, { label: t("update.install"), primary: true }]);
     if (i === 0) setPref("updateSkip", up.version);
-    // L'installazione riavvia l'app: non durante un import, un export o una verifica.
+    // Installing restarts the app: not during an import, export or verification.
     if (i !== 2 || !this.jobs.canStart("any")) return;
     const label = t("update.downloading", { version: up.version });
     const panel = this.jobs.panel(label);
@@ -248,21 +248,21 @@ class App {
   }
 
   /**
-   * L'ultima libreria non si è aperta. Non raggiungibile (disco scollegato):
-   * non proporre di crearne una nuova. Non apribile: il motivo vero e la
-   * possibilità di ripristinare un backup del catalogo.
+   * The last library did not open. Unreachable (disk disconnected):
+   * do not offer to create a new one. Cannot be opened: the real reason and
+   * the option to restore a catalog backup.
    */
   private offline({ path, error, kind }: OfflineLibrary) {
     const retryBtn = h("button", { class: "btn primary" }, t("common.retry"));
-    // Catalogo bloccato da un'altra app o di una versione più nuova: un backup non aiuta.
+    // Catalog locked by another app or from a newer version: a backup does not help.
     const canRestore = !!error && kind !== "locked" && kind !== "too_new";
     const restoreBtn = canRestore ? h("button", { class: "btn" }, t("offline.restoreBackup")) : null;
     const otherBtn = h("button", { class: "btn" }, t("offline.useOther"));
     const buttons = [retryBtn, restoreBtn, otherBtn].filter((b): b is HTMLButtonElement => !!b);
     /**
-     * Una chiamata alla volta: i pulsanti restano disattivati finché non
-     * finisce. Se si resta su questa schermata (azione non riuscita), la
-     * tastiera torna su "Riprova".
+     * One call at a time: the buttons stay disabled until it
+     * finishes. If we stay on this screen (action failed), keyboard
+     * focus returns to "Retry".
      */
     const busy = async (fn: () => Promise<void>) => {
       if (retryBtn.disabled) return;
@@ -273,13 +273,13 @@ class App {
       }
     };
     retryBtn.addEventListener("click", () => busy(async () => {
-      // Solo l'apertura vale come "non si apre": gli errori dopo hanno il loro messaggio.
+      // Only opening counts as "does not open": later errors have their own message.
       try {
         this.info = await api.openLibrary(path, false);
       } catch (e) {
-        // Il backend ha ricordato il motivo (catalogo rovinato, in uso…): la
-        // schermata si ridisegna con l'errore di questo tentativo e, se
-        // serve, il ripristino (il tipo viene dallo stato del backend).
+        // The backend remembered the reason (catalog damaged, in use…): the
+        // screen is redrawn with this attempt's error and, if
+        // needed, the restore (the kind comes from the backend state).
         const now = await api.offlineLibrary().catch(() => null);
         if (now?.error) { this.offline({ ...now, error: errorText(e) }); return; }
         if (error) void dialog.alert(t("offline.openFailedTitle"), errorText(e));
@@ -302,11 +302,11 @@ class App {
         h("div", { class: "row" }, ...buttons),
       ),
     );
-    // Tastiera e lettori di schermo partono dall'azione principale.
+    // Keyboard and screen readers start from the main action.
     retryBtn.focus();
   }
 
-  /** Dopo aver aperto o ripristinato una libreria: album e griglia (un errore qui non è un'apertura fallita). */
+  /** After opening or restoring a library: albums and grid (an error here is not a failed open). */
   private async showLibrary() {
     try {
       await this.loadAlbums();
@@ -317,12 +317,12 @@ class App {
     this.checkWarnings();
   }
 
-  /** Avvisi sulla libreria aperta (file system senza lock, backup che falliscono): in un riquadro, senza bloccare. */
+  /** Warnings about the open library (file system without locks, failing backups): in a box, non-blocking. */
   private checkWarnings() {
     api.libraryWarnings().then((list) => list.forEach(showWarning)).catch(noop);
   }
 
-  /** Ripristino di un backup del catalogo di una libreria che non si apre. */
+  /** Restore of a catalog backup of a library that does not open. */
   private async restoreOffline(path: string) {
     let list: BackupInfo[];
     try { list = await api.libraryBackups(path); } catch (e) { void dialog.alert(t("backup.restoreFailed"), errorText(e)); return; }
@@ -344,9 +344,9 @@ class App {
     void dialog.alert(t("backup.restored"), t("backup.restoredMsg"));
   }
 
-  /** Apre la libreria appena ripristinata al posto di quella aperta. */
+  /** Opens the just-restored library in place of the open one. */
   private async openRestored(path: string) {
-    // Un import, export o verifica in corso lavora sulla libreria aperta.
+    // A running import, export or verification works on the open library.
     if (!this.jobs.canStart("any")) return;
     try {
       this.info = await api.openLibrary(path, false);
@@ -360,15 +360,15 @@ class App {
     this.checkWarnings();
   }
 
-  // ---------- Schermata iniziale ----------
+  // ---------- Welcome screen ----------
 
-  /** Primo avvio, oppure `switching`: cambio di libreria da quella aperta. */
+  /** First launch, or `switching`: switching away from the open library. */
   private async welcome(switching = false) {
     const def = await api.defaultLibraryPath().catch(() => "");
     const apple = switching ? null : await this.appleLibrary();
     const pathInput = h("input", { class: "path-input", value: def, spellcheck: false });
     const create = async (mustExist = false) => {
-      // Un import, export o verifica in corso lavora sulla libreria aperta.
+      // A running import, export or verification works on the open library.
       if (switching && !this.jobs.canStart("any")) return;
       try {
         this.info = await api.openLibrary(pathInput.value, !mustExist);
@@ -412,7 +412,7 @@ class App {
     );
   }
 
-  // ---------- Navigazione ----------
+  // ---------- Navigation ----------
 
   private getMap(): Promise<PhotoMap> {
     this.mapP ??= import("./map").then(({ PhotoMap }) => {
@@ -424,7 +424,7 @@ class App {
   }
 
   private albumsKey = "";
-  /** Rilegge gli album; la barra laterale si ricostruisce solo se sono cambiati. */
+  /** Reloads the albums; the sidebar is rebuilt only if they changed. */
   private async loadAlbums(withInfo = true) {
     const [albums, info] = await Promise.all([api.albums(), withInfo ? api.libraryInfo() : Promise.resolve(this.info)]);
     this.albums = albums;
@@ -440,11 +440,11 @@ class App {
   }
 
   private epochSeen = -1;
-  /** Nuove informazioni sulla libreria: statistiche e, se la cache è cambiata, immagini. */
+  /** New library info: stats and, if the cache changed, images. */
   private setInfo(i: LibraryInfo | null) {
     this.info = i;
-    // Un'altra libreria (o la prima aperta): il suo stato della copia, non
-    // quello della precedente.
+    // Another library (or the first one opened): its own backup state, not
+    // the previous one's.
     const path = i?.path ?? null;
     if (path !== this.backupFor) {
       this.backupFor = path;
@@ -453,18 +453,18 @@ class App {
       this.refreshBackup();
     }
     this.renderSidebarFooter();
-    // api.libraryInfo() ha già aggiornato il token delle immagini: la griglia le richiede.
+    // api.libraryInfo() has already updated the image token: the grid requests them again.
     if (this.epochSeen !== -1 && this.epochSeen !== media.epoch) this.grid.render();
     this.epochSeen = media.epoch;
   }
 
-  /** Rilegge subito le informazioni (dopo eliminazioni, ripristini, verifica). */
+  /** Reloads the info right away (after deletions, restores, verification). */
   private async reloadInfo() {
-    try { this.setInfo(await api.libraryInfo()); } catch { /* restano quelle di prima */ }
+    try { this.setInfo(await api.libraryInfo()); } catch { /* the previous ones stay */ }
   }
 
   private statsTimer = 0;
-  /** Statistiche della barra laterale: una sola lettura dopo una raffica di azioni. */
+  /** Sidebar stats: a single read after a burst of actions. */
   private statsSoon() {
     clearTimeout(this.statsTimer);
     this.statsTimer = window.setTimeout(() => void this.reloadInfo(), 700);
@@ -496,11 +496,11 @@ class App {
     }
     if (this.grid.el.parentElement !== this.content || this.content.childElementCount > 1) this.content.replaceChildren(this.grid.el);
     await this.refresh(false);
-    // Mentre si scrive nella ricerca il focus resta nel campo.
+    // While typing in search the focus stays in the field.
     if (document.activeElement !== this.searchInput) this.grid.el.focus();
   }
 
-  /** Mappa fuori vista: dopo un minuto si libera; tornandoci si annulla. */
+  /** Map out of view: freed after a minute; going back to it cancels that. */
   private mapIdle(away: boolean) {
     clearTimeout(this.mapIdleTimer);
     if (!away || !this.mapP) return;
@@ -510,7 +510,7 @@ class App {
   }
 
   private refreshSeq = 0;
-  /** `refreshSeq` della lettura della vista in corso (0: nessuna). */
+  /** `refreshSeq` of the view read in progress (0: none). */
   private refreshing = 0;
   private async refresh(keepScroll: boolean) {
     const view = this.view;
@@ -521,8 +521,8 @@ class App {
       if (this.view === view) void dialog.alert(t("common.loadFailed"), errorText(e));
       return;
     }
-    // Solo la risposta più recente conta: click rapidi o aggiornamenti durante
-    // l'import non devono mostrare la vista sbagliata.
+    // Only the most recent response counts: quick clicks or refreshes during
+    // import must not show the wrong view.
     const seq = ++this.refreshSeq;
     this.refreshing = seq;
     let items: GridData;
@@ -539,15 +539,15 @@ class App {
       if (this.refreshing === seq) this.refreshing = 0;
     }
     if (seq !== this.refreshSeq || view !== this.view) return;
-    // Il catalogo restituisce già dal più recente al più vecchio: le foto
-    // nuove stanno in cima e la vista parte dall'alto.
-    // La griglia non va mai staccata dal DOM durante un aggiornamento: WebKit
-    // azzera lo scroll di un elemento rimosso e la vista resterebbe vuota.
+    // The catalog already returns newest to oldest: new photos
+    // are at the top and the view starts from the top.
+    // The grid must never be detached from the DOM during a refresh: WebKit
+    // resets the scroll of a removed element and the view would stay empty.
     if (this.grid.el.parentElement !== this.content) this.content.replaceChildren(this.grid.el);
     this.content.querySelector(":scope > .empty")?.remove();
-    // Stesso aspetto ovunque: più recenti in cima, raggruppate per mese.
-    // Il cestino fa eccezione perché è ordinato per data di eliminazione.
-    // Album in ordine personalizzato: niente intestazioni per mese, riordino col trascinamento.
+    // Same look everywhere: newest at the top, grouped by month.
+    // The trash is an exception because it is sorted by deletion date.
+    // Album in custom order: no month headers, reorder by dragging.
     const album = view.kind === "album" ? this.albums.find((a) => a.id === view.id) : undefined;
     const manual = album?.sort === "manual";
     this.grid.onReorder = album && manual
@@ -578,26 +578,26 @@ class App {
     this.viewer.open(this.grid.ids(), index, { inTrash: this.inTrash });
   }
 
-  // ---------- Barra laterale ----------
+  // ---------- Sidebar ----------
 
   private navItem(label: string, ic: IconName, key: string, onclick: () => void, extra?: HTMLElement) {
     const active = key === navKey(this.view);
     return h("button", { class: `nav-item${active ? " active" : ""}`, "data-nav": key, "aria-current": active ? "page" : null, onclick }, h("span", { class: "nav-icon" }, icon(ic)), h("span", { class: "nav-label" }, label), extra ?? null);
   }
 
-  /** Evidenzia la voce attiva senza ricostruire la barra (e senza perderne lo scroll). */
+  /** Highlights the active item without rebuilding the sidebar (and without losing its scroll). */
   private markActive() {
     if (!this.sidebar.querySelector(".nav-scroll")) { this.renderSidebar(); return; }
     const key = navKey(this.view);
     for (const el of this.sidebar.querySelectorAll<HTMLElement>("[data-nav]")) {
       const on = el.dataset.nav === key;
       el.classList.toggle("active", on);
-      // Voce attiva anche per i lettori di schermo.
+      // Active item for screen readers too.
       if (on) el.setAttribute("aria-current", "page"); else el.removeAttribute("aria-current");
     }
   }
 
-  /** L'album o la cartella e tutto ciò che contiene (dove non lo si può spostare). */
+  /** The album or folder and everything it contains (where it cannot be moved). */
   private subtree(id: number): Set<number> {
     const inside = new Set<number>([id]);
     let grew = true;
@@ -625,7 +625,7 @@ class App {
     const children = new Map<number | null, Album[]>();
     const ids = new Set(this.albums.map((a) => a.id));
     for (const a of this.albums) {
-      // Un album il cui genitore non esiste più va al primo livello.
+      // An album whose parent no longer exists goes to the top level.
       const k = a.parent_id !== null && ids.has(a.parent_id) ? a.parent_id : null;
       if (!children.has(k)) children.set(k, []);
       children.get(k)!.push(a);
@@ -638,7 +638,7 @@ class App {
           a.is_folder ? undefined : h("span", { class: "nav-count" }, String(a.count)));
         item.style.paddingLeft = `${10 + depth * 14}px`;
         item.addEventListener("contextmenu", (e) => { e.preventDefault(); this.albumMenu(e, a); });
-        // Album e cartelle si trascinano dentro una cartella; le foto su un album.
+        // Albums and folders are dragged into a folder; photos onto an album.
         item.addEventListener("pointerdown", (e) => beginDrag(e, () => ({ data: { kind: "album", ids: [a.id] }, label: a.name })));
         dropTarget(item, {
           over: (d) => {
@@ -673,7 +673,7 @@ class App {
       h("div", {}, t("footer.items", { count: s.assets, size: formatBytes(s.stored_bytes) })),
       saved > 0 ? h("div", { class: "muted" }, t("footer.saved", { size: formatBytes(saved), pct: Math.round((100 * saved) / s.orig_bytes) })) : "",
       this.facesLine ? h("div", { class: "muted" }, this.facesLine) : "",
-      // Niente regione live: il testo cambia ogni mezzo secondo durante un giro.
+      // No live region: the text changes every half second during a run.
       this.backupLine ? h("div", { class: "muted" }, this.backupLine) : "",
       this.backupWarn ? h("button", { class: "link danger-text", onclick: () => void backupDialog() }, this.backupWarn) : "",
       h("div", { class: "row footer-links" },
@@ -682,7 +682,7 @@ class App {
     );
   }
 
-  /** Cambio di libreria: non mentre un'operazione lavora su quella aperta. */
+  /** Library switch: not while an operation works on the open one. */
   private switchLibrary() {
     if (this.jobs.canStart("any")) void this.welcome(true);
   }
@@ -701,23 +701,23 @@ class App {
     return f ? t(f.label) : t("nav.photos");
   }
 
-  /** Per la vista Persone: cambia la vista attuale senza ricaricarla. */
+  /** For the People view: changes the current view without reloading it. */
   setView(v: View) { this.view = v; }
 
   /**
-   * Esegue un'azione sulla libreria e segnala gli errori. Se riesce, la
-   * griglia si aggiorna sul posto con `local` (senza rileggere migliaia di
-   * elementi), resta com'è con `refresh: false`, altrimenti si ricarica la
-   * vista. Si ricarica comunque se l'azione fallisce, se nel frattempo si è
-   * cambiata vista o se una lettura della vista partita prima dell'azione
-   * avrebbe riportato elementi tolti. Le statistiche si aggiornano con calma.
+   * Runs an action on the library and reports errors. On success the
+   * grid updates in place with `local` (without re-reading thousands of
+   * items), stays as it is with `refresh: false`, otherwise the view is
+   * reloaded. It is reloaded anyway if the action fails, if the view
+   * changed meanwhile, or if a view read started before the action
+   * would bring back removed items. Stats are updated lazily.
    */
   async act(fn: () => Promise<unknown>, opts: ActOpts = {}) {
     const view = this.view;
     let ok = true;
     try { await fn(); } catch (e) { ok = false; void dialog.alert(t("common.opFailed"), errorText(e)); }
     const stale = this.refreshing !== 0;
-    if (stale) this.refreshSeq++; // la sua risposta non va mostrata
+    if (stale) this.refreshSeq++; // its response must not be shown
     if (opts.info) await this.reloadInfo();
     if (opts.albums) await this.loadAlbums(false).catch(noop);
     this.statsSoon();
@@ -732,21 +732,21 @@ class App {
   private get inFavorites() { return this.view.kind === "filter" && this.view.filter === "favorites"; }
   private get inTrash() { return this.view.kind === "filter" && this.view.filter === "trash"; }
 
-  /** Toglie elementi dalla griglia e, nella vista "luogo" della mappa, anche dal suo elenco. */
+  /** Removes items from the grid and, in the map's "place" view, from its list too. */
   private removeFromView(ids: number[]) {
     const v = this.view;
     if (v.kind === "ids") { const gone = new Set(ids); v.ids = v.ids.filter((x) => !gone.has(x)); }
     this.grid.remove(ids);
   }
 
-  /** `painted`: il cuore nella griglia è già stato aggiornato. */
+  /** `painted`: the heart in the grid has already been updated. */
   private favoriteIds(ids: number[], v: boolean, painted = false) {
     if (!painted) this.grid.patch(ids, { fav: v });
     const leave = this.inFavorites && !v;
     return this.act(() => api.setFavorite(ids, v), { local: () => { if (leave) this.grid.remove(ids); } });
   }
   private favorite(v: boolean) { return this.favoriteIds(this.sel(), v); }
-  /** Nascondere, eliminare o ripristinare: in ogni vista gli elementi escono dalla griglia. */
+  /** Hide, delete or restore: in every view the items leave the grid. */
   private hide(v: boolean) {
     const s = this.sel();
     return this.act(() => api.setHidden(s, v), { albums: true, local: () => this.removeFromView(s) });
@@ -756,14 +756,14 @@ class App {
     return this.act(() => api.trash(s, restore), { albums: true, info: restore, local: () => this.removeFromView(s) });
   }
 
-  /** Dopo il visualizzatore: si aggiorna solo ciò che è cambiato. */
+  /** After the viewer: update only what changed. */
   private async afterViewer(changes: Map<number, Set<ChangeKind>>) {
     if (!changes.size) return;
     this.statsSoon();
     const has = (k: ChangeKind) => [...changes.values()].some((s) => s.has(k));
     if (has("trash")) void this.loadAlbums(false).catch(noop);
-    // Data cambiata (l'ordine può cambiare), preferiti tolti nella vista
-    // Preferiti, volti corretti nella vista di una persona: si ricarica.
+    // Date changed (the order may change), favorites removed in the
+    // Favorites view, faces fixed in a person's view: reload.
     if (has("date") || (this.inFavorites && has("fav")) || (this.view.kind === "person" && has("other"))) {
       await this.refresh(true);
       return;
@@ -776,7 +776,7 @@ class App {
     }
   }
 
-  /** Eliminazione definitiva della selezione (dal cestino) o di tutto il cestino. */
+  /** Permanent deletion of the selection (from the trash) or of the whole trash. */
   private async purge(all: boolean) {
     const ids = this.sel();
     const n = all ? this.grid.length : ids.length;
@@ -788,26 +788,26 @@ class App {
     if (!ok) return;
     let res: [number, number] = [0, 0];
     const gone = all ? this.grid.ids().slice() : ids;
-    // `info`: la cache delle immagini cambia generazione dopo un'eliminazione.
+    // `info`: the image cache changes generation after a deletion.
     await this.act(async () => { res = all ? await api.emptyTrash() : await api.purge(ids); },
       { albums: true, info: true, local: () => this.grid.remove(gone) });
     if (res[0]) void dialog.alert(t("purge.done"), t("purge.doneMsg", { count: res[0], size: formatBytes(res[1]) }));
   }
 
-  // Elementi della barra creati una volta sola: cambiare selezione aggiorna
-  // solo testi e pulsanti, senza ricostruire tutto (e senza interrompere il
-  // trascinamento del cursore dello zoom).
+  // Toolbar elements created only once: changing the selection updates
+  // only texts and buttons, without rebuilding everything (and without
+  // interrupting a drag of the zoom slider).
   private tbTitle = h("h2", { "data-tauri-drag-region": "" });
   private tbCount = h("span", { class: "muted" });
   private tbActions = h("div", { class: "tb-actions" });
   private tbKey = "";
   private searchInput = h("input", { type: "search", class: "search-input", placeholder: t("search.placeholder"), spellcheck: false });
   private searchTimer = 0;
-  /** Vista da cui si è partiti a cercare: ci si torna svuotando il campo. */
+  /** View the search started from: clearing the field returns to it. */
   private beforeSearch: View | null = null;
   private zoomInput = h("input", { type: "range", min: String(MIN_THUMB), max: String(MAX_THUMB), class: "zoom", title: t("tb.zoom") });
 
-  /** Ascoltatori della barra: una volta sola (la barra si ricostruisce dopo il cambio di libreria). */
+  /** Toolbar listeners: only once (the toolbar is rebuilt after a library switch). */
   private bindToolbar() {
     this.zoomInput.addEventListener("input", () => this.grid.setSize(parseFloat(this.zoomInput.value)));
     this.searchInput.addEventListener("input", () => {
@@ -818,7 +818,7 @@ class App {
       if (e.key === "Escape") { this.searchInput.value = ""; this.search(""); this.grid.el.focus(); }
       else if (e.key === "Enter") { clearTimeout(this.searchTimer); this.search(this.searchInput.value); }
     });
-    // Cmd/Ctrl+F porta alla ricerca.
+    // Cmd/Ctrl+F goes to search.
     document.addEventListener("keydown", (e) => {
       if ((e.metaKey || e.ctrlKey) && keyCode(e) === "KeyF" && !this.viewer.isOpen && !document.querySelector(".dlg-back")) {
         e.preventDefault(); this.searchInput.focus(); this.searchInput.select();
@@ -848,7 +848,7 @@ class App {
   }
 
   renderToolbar() {
-    if (!this.info) return; // schermata iniziale o libreria non raggiungibile
+    if (!this.info) return; // welcome screen or library unreachable
     if (!this.toolbar.contains(this.tbTitle)) this.buildToolbar();
     const n = this.grid.selection.size;
     const isMap = this.view.kind === "map" || this.view.kind === "people";
@@ -903,8 +903,8 @@ class App {
   }
 
   /**
-   * Data e ora: per un solo elemento si sceglie il valore, per più elementi
-   * si spostano tutti della stessa quantità (es. fotocamera con l'ora sbagliata).
+   * Date and time: for a single item the value is chosen, for several items
+   * they are all shifted by the same amount (e.g. camera with the wrong time).
    */
   private async editDate(ids: number[]) {
     if (!ids.length) return;
@@ -912,7 +912,7 @@ class App {
       let current: number;
       try { current = (await api.asset(ids[0])).taken_at; } catch (e) { return dialog.alert(t("common.opFailed"), errorText(e)); }
       const ts = await askDate(current);
-      // La data cambia l'ordine: si ricarica la vista.
+      // The date changes the order: reload the view.
       if (ts !== null) await this.act(() => api.setTakenAt(ids, ts));
       return;
     }
@@ -921,16 +921,16 @@ class App {
   }
 
   /**
-   * Posizione: la stessa per tutti gli elementi scelti (es. una raffica). La
-   * mappa parte dalla posizione del primo che ne ha una; con più elementi si
-   * chiede conferma, perché la posizione che hanno adesso viene sostituita.
-   * Cambia solo il catalogo, mai gli originali.
+   * Location: the same for all chosen items (e.g. a burst). The
+   * map starts from the location of the first one that has one; with several
+   * items it asks for confirmation, because their current location is replaced.
+   * Only the catalog changes, never the originals.
    */
   private async editLocation(ids: number[]) {
     if (!ids.length) return;
     let start: [number, number] | null = null;
-    // Solo un punto di partenza per la mappa: un elemento che non si legge
-    // (es. appena eliminato) non ferma la modifica.
+    // Only a starting point for the map: an item that cannot be read
+    // (e.g. just deleted) does not stop the edit.
     const some = await Promise.allSettled(ids.slice(0, 20).map((id) => api.asset(id)));
     for (const r of some) {
       if (r.status === "fulfilled" && r.value.lat != null && r.value.lon != null) { start = [r.value.lat, r.value.lon]; break; }
@@ -938,7 +938,7 @@ class App {
     let r: [number, number] | "remove" | null;
     try {
       const { pickLocation } = await import("./map");
-      // Con più elementi "Togli" c'è sempre: qualcuno oltre i primi 20 può avere una posizione.
+      // With several items "Remove" is always there: one beyond the first 20 may have a location.
       r = await pickLocation(start?.[0] ?? null, start?.[1] ?? null, ids.length > 1 || start != null);
     } catch (e) { return dialog.alert(t("common.opFailed"), errorText(e)); }
     if (r === null) return;
@@ -949,19 +949,19 @@ class App {
         : await dialog.confirm(t("loc.applyQ", { count: ids.length }), t("loc.applyMsg"), t("loc.apply"));
       if (!ok) return;
     }
-    // La posizione non cambia l'ordine della vista: niente ricarica.
+    // The location does not change the view order: no reload.
     await this.act(() => api.setLocation(ids, lat, lon), { refresh: false });
   }
 
   /**
-   * Miglioramento automatico di più elementi: per ognuno luce e colore si
-   * calcolano dalla sua foto e sostituiscono quelli di prima (ritaglio e
-   * rotazione restano). Cambia solo il catalogo; i video si saltano.
+   * Auto enhance of several items: for each one light and color are
+   * computed from its photo and replace the previous ones (crop and
+   * rotation stay). Only the catalog changes; videos are skipped.
    */
   private async enhanceSel(ids: number[]) {
     if (!ids.length) return;
-    // Le regolazioni di luce e colore fatte a mano si sostituiscono e non si
-    // recuperano: conferma come per un'azione che toglie qualcosa.
+    // Manual light and color adjustments are replaced and cannot be
+    // recovered: confirm as for an action that removes something.
     const ok = await dialog.confirm(t("auto.q", { count: ids.length }), t("auto.msg"), t("auto.ok"), true);
     if (!ok) return;
     const res = await this.jobs.run("enhance", {
@@ -971,7 +971,7 @@ class App {
       run: () => api.autoAdjustMany(ids),
       failed: "auto.failed",
     });
-    // Anche dopo un errore o uno Stop, quelle già fatte hanno miniature nuove.
+    // Even after an error or a Stop, those already done have new thumbnails.
     try { this.grid.update(await api.gridIds(ids)); } catch { await this.refresh(true); }
     if (!res) return;
     const r = res.value;
@@ -984,7 +984,7 @@ class App {
     }
   }
 
-  /** Backup del catalogo: elenco, backup immediato, ripristino. */
+  /** Catalog backups: list, immediate backup, restore. */
   private async backupsDialog(): Promise<void> {
     const list = await api.backups().catch(() => []);
     const label = backupLabel;
@@ -1012,9 +1012,9 @@ class App {
   }
 
   /**
-   * Verifica della libreria: ricontrolla ogni originale e, se richiesto,
-   * rigenera anteprime e miniature. Gira in sottofondo: l'app resta
-   * utilizzabile. Il registro completo va nella cartella logs della libreria.
+   * Library verification: rechecks every original and, if requested,
+   * regenerates previews and thumbnails. Runs in the background: the app stays
+   * usable. The full log goes into the library's logs folder.
    */
   private async verifyLibrary() {
     if (!this.jobs.canStart("rebuild")) return;
@@ -1037,13 +1037,13 @@ class App {
       run: () => api.rebuildLibrary(regenerate),
       failed: "verify.failed",
     });
-    // Anteprime e miniature rigenerate: la cache delle immagini va rinnovata.
+    // Previews and thumbnails regenerated: the image cache must be renewed.
     if (regenerate) await this.reloadInfo();
     if (!r) return;
     const { bad, bad_count, unreadable, unreadable_count, log_file, mark_error, log_error } = r.value;
-    // Interrotta da Stop qui o dal backend (es. uscita): in entrambi i casi non è completa.
+    // Interrupted by Stop here or by the backend (e.g. quit): in both cases it is not complete.
     const stopped = r.stopped || r.value.cancelled;
-    // Gli elenchi arrivano troncati: il totale vero viene dai contatori, il resto è nel registro.
+    // Lists arrive truncated: the real total comes from the counters, the rest is in the log.
     const listOf = (items: string[], total: number) => {
       const l = fmtList(items, 10, total);
       if (total > items.length) l.more = `\n${t("verify.andMoreLog", { count: total - Math.min(10, items.length) })}`;
@@ -1072,9 +1072,9 @@ class App {
     }
   }
 
-  /** Opzioni → Cerca originali non collegati (senza rifare la verifica). */
+  /** Options → Find unlinked originals (without redoing the verification). */
   private async findOrphans() {
-    // Durante un import i file appena copiati non sono ancora nel catalogo.
+    // During an import the just-copied files are not in the catalog yet.
     if (!this.jobs.canStart("any")) return;
     let found: [number, number];
     try { found = await api.orphans(); } catch (e) { return dialog.alert(t("orphans.searchFailed"), errorText(e)); }
@@ -1082,7 +1082,7 @@ class App {
     else await dialog.alert(t("orphans.none"), t("orphans.noneMsg"));
   }
 
-  /** Originali presenti su disco ma non nel catalogo: recuperarli o eliminarli. */
+  /** Originals on disk but not in the catalog: recover or delete them. */
   private async handleOrphans(n: number, bytes: number) {
     const choice = await dialog.choose(
       t("orphans.title", { count: n }),
@@ -1105,10 +1105,10 @@ class App {
     }
   }
 
-  /** Fa scegliere una libreria .photoslibrary ovunque (anche su un disco esterno). */
+  /** Lets the user pick a .photoslibrary library anywhere (even on an external disk). */
   private async pickAppleLibrary(): Promise<string | null> {
     const mac = navigator.userAgent.includes("Mac");
-    // Su macOS la libreria è un "pacchetto": si sceglie come un file.
+    // On macOS the library is a "package": it is picked like a file.
     const sel = mac
       ? await open({ title: t("apple.pickTitle"), filters: [{ name: t("apple.filterName"), extensions: ["photoslibrary"] }] })
       : await open({ directory: true, title: t("apple.pickTitleDir") });
@@ -1127,7 +1127,7 @@ class App {
     const sel = this.sel();
     const v = this.view;
     const entries: MenuEntry[] = [
-      // Apre l'elemento cliccato, non il primo della selezione.
+      // Opens the clicked item, not the first of the selection.
       [t("ctx.open"), () => this.openViewer(index)],
       [t("ctx.addToAlbum"), () => this.albumPicker(e, sel)],
     ];
@@ -1165,7 +1165,7 @@ class App {
   }
 
   private albumMenu(e: MouseEvent, a: Album) {
-    // Cartelle in cui si può spostare: non se stessa né le sue sottocartelle.
+    // Folders it can be moved into: not itself nor its subfolders.
     const inside = this.subtree(a.id);
     const targets = this.albums.filter((x) => x.is_folder && !inside.has(x.id) && x.id !== a.parent_id);
     const entries: MenuEntry[] = [];
@@ -1215,7 +1215,7 @@ class App {
     try { return { ...def, ...JSON.parse(getPref("exportOptions") ?? "{}") }; } catch { return def; }
   })();
 
-  /** Finestra con le opzioni di export, poi scelta della cartella e avanzamento. */
+  /** Dialog with the export options, then folder choice and progress. */
   private async exportSel(ids: number[]) {
     if (!ids.length) return;
     const o = { ...this.exportOpts };
@@ -1264,7 +1264,7 @@ class App {
     await this.runExport(() => api.export(ids, dir, o));
   }
 
-  /** Tutta la libreria: originali, cartelle per data, .xmp e video delle Live Photo. */
+  /** The whole library: originals, folders by date, .xmp and Live Photo videos. */
   private async exportLibrary() {
     if (!this.info || !this.jobs.canStart("export")) return;
     const dir = await open({ directory: true, title: t("exportLib.pickDir") });
@@ -1285,12 +1285,12 @@ class App {
     if (ok) await this.runExport(() => api.exportLibrary(dir, edited.checked));
   }
 
-  /** Avanzamento dell'export (Stop compreso) e riepilogo finale. */
+  /** Export progress (Stop included) and final summary. */
   private async runExport(fn: () => Promise<ExportProgress>) {
     const res = await this.jobs.run("export", {
       label: t("export.running"),
       cancel: api.cancelExport,
-      // Prima si preparano i nomi dei file (`done` conta quelli pronti), poi si esporta.
+      // First the file names are prepared (`done` counts the ready ones), then export runs.
       listen: (panel) => api.onExportProgress((p) => panel.set(p.done, p.total,
         p.preparing ? t("export.preparing") : t("export.progress", { done: p.done, total: p.total }))),
       run: fn,
@@ -1332,7 +1332,7 @@ class App {
     if (r) {
       let msg = t("apple.summary", { albums: r.albums, live: r.live_photos, edited: r.edited });
       if (r.missing_originals) msg += `\n\n${t("apple.missing", { count: r.missing_originals })}`;
-      // File della libreria di Foto senza elemento: mai ignorati in silenzio.
+      // Photos library files with no item: never silently ignored.
       if (r.unmatched.length) {
         msg += `\n\n${t("apple.unmatched", { count: r.unmatched.length, ...fmtList(r.unmatched, 5) })}`;
         if (r.progress.log_file) msg += `\n${t("importErr.where", { path: r.progress.log_file })}`;
@@ -1341,20 +1341,20 @@ class App {
     }
   }
 
-  /** Dopo un import: interruzione, foto tornate dal cestino, file non verificati, errori. */
+  /** After an import: interruption, photos back from the trash, unverified files, errors. */
   private async afterImport(res: Progress | { progress: Progress }) {
     const p = "progress" in res ? res.progress : res;
     const msgs = [p.cancelled ? t("import.stopped", { count: p.imported }) : "", p.restored ? t("import.restored", { count: p.restored }) : "",
       p.repaired ? t("import.repaired", { count: p.repaired }) : ""];
     if (msgs.some(Boolean)) notice(msgs.filter(Boolean).join(" "));
-    // Avvisi sull'import nel suo insieme (backup non fatto, registro non scritto…).
+    // Warnings about the import as a whole (backup not made, log not written…).
     p.warnings.forEach(showWarning);
     const bad = p.unverified;
     if (bad.length) {
       await dialog.alert(t("import.unverifiedTitle", { count: bad.length }),
         t("import.unverifiedMsg", { count: bad.length, ...fmtList(bad) }));
     }
-    // Cartelle non leggibili (permessi, Accesso completo al disco su macOS).
+    // Unreadable folders (permissions, Full Disk Access on macOS).
     const dirs = p.unreadable_dirs;
     if (p.unreadable) {
       const { list, more } = fmtList(dirs, 5, p.unreadable);
@@ -1363,7 +1363,7 @@ class App {
     await this.reportImportErrors(p);
   }
 
-  /** Se qualche file non è stato importato, dice quali e perché. */
+  /** If some files were not imported, tells which ones and why. */
   private async reportImportErrors(p: Progress) {
     if (!p.failed) return;
     const { list, more } = fmtList(p.errors, 8, p.failed);
@@ -1375,12 +1375,12 @@ class App {
   }
 
   /**
-   * Import in sottofondo. `fn(force)`: con `force` il backend importa anche se
-   * stima che lo spazio libero non basti (lo si chiede all'utente).
+   * Background import. `fn(force)`: with `force` the backend imports even if
+   * it estimates that free space is not enough (the user is asked).
    */
   private async runImport<T extends Progress | { progress: Progress }>(fn: (force: boolean) => Promise<T>, force = false): Promise<T | null> {
     let lastRefresh = Date.now();
-    /** Messaggio dell'errore "spazio insufficiente", se è questo che ha fermato l'import. */
+    /** Message of the "insufficient space" error, if that is what stopped the import. */
     let noSpace: string | null = null;
     let refreshing = false;
     const r = await this.jobs.run("import", {
@@ -1396,8 +1396,8 @@ class App {
           t("import.errors", { count: p.failed }),
           `${formatBytes(p.bytes_in)} → ${formatBytes(p.bytes_stored)}${saved > 0 ? ` (−${saved}%)` : ""}`,
         ].filter(Boolean).join(" · ");
-        // Aggiorna la griglia ogni tanto durante l'import: mai mentre si
-        // scorre, e meno spesso quanto più è grande la libreria.
+        // Refreshes the grid now and then during import: never while
+        // scrolling, and less often the larger the library.
         const k = this.view.kind;
         if (!refreshing && k !== "map" && k !== "people" && !this.viewer.isOpen && !this.grid.busy
             && Date.now() - lastRefresh > importRefreshMs(this.grid.length)) {
@@ -1414,7 +1414,7 @@ class App {
       },
     });
     if (noSpace !== null) {
-      // La stima può essere pessimista (doppioni, spazio che macOS libera da sé): decide l'utente.
+      // The estimate can be pessimistic (duplicates, space macOS frees by itself): the user decides.
       const go = await dialog.confirm(t("import.noSpaceTitle"), `${noSpace}\n\n${t("import.noSpaceNote")}`, t("import.anyway"));
       return go ? this.runImport(fn, true) : null;
     }
@@ -1425,15 +1425,15 @@ class App {
   }
 }
 
-// La lingua va caricata prima di costruire l'interfaccia.
+// The language must be loaded before building the UI.
 initLang().finally(() => new App().start());
 
 /**
- * Nome leggibile di un backup del catalogo: data e motivo. I suffissi dei
- * nomi dei file sono fissi (scritti dal backend in italiano); "giornaliero"
- * non si crea più (ora "automatico"), ma i vecchi backup restano in elenco.
+ * Readable name of a catalog backup: date and reason. The file name
+ * suffixes are fixed (written by the backend in Italian); "giornaliero"
+ * is no longer created (now "automatico"), but old backups stay listed.
  */
-/** Inizio dell'etichetta dei backup fatti prima di una migrazione del catalogo ("prima-della-v4"). */
+/** Start of the label of backups made before a catalog migration ("prima-della-v4"). */
 const BEFORE_UPDATE = "prima-della-v";
 
 function backupLabel(n: string): string {
@@ -1441,7 +1441,7 @@ function backupLabel(n: string): string {
   if (!m) return n;
   const kind: Record<string, Key> = {
     "prima-dell-import": "backup.beforeImport", automatico: "backup.auto",
-    // Legacy: nome dei backup automatici delle versioni precedenti.
+    // Legacy: name of automatic backups from earlier versions.
     giornaliero: "backup.auto",
     manuale: "backup.manual", "prima-del-ripristino": "backup.beforeRestore", danneggiato: "backup.corrupt",
   };
@@ -1450,7 +1450,7 @@ function backupLabel(n: string): string {
   return `${fmtShortDate(Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]) / 1000)} — ${why}`;
 }
 
-/** Elenco dei backup (lista per i lettori di schermo), con un pulsante Ripristina per ognuno. */
+/** Backup list (a list for screen readers), with a Restore button for each. */
 function backupList(list: readonly BackupInfo[], pick: (name: string) => void): HTMLElement {
   return h("ul", { class: "backup-list" }, ...list.map((b) => {
     const label = backupLabel(b.name);
@@ -1462,9 +1462,9 @@ function backupList(list: readonly BackupInfo[], pick: (name: string) => void): 
 
 
 /**
- * Messaggio con, se c'è un file di registro, dove si trova e il pulsante
- * "Mostra registro" (che lo apre nel Finder/Esplora risorse). `extra`:
- * etichetta di un pulsante in più a sinistra. Restituisce il pulsante premuto.
+ * Message with, if there is a log file, where it is and the
+ * "Show log" button (which reveals it in Finder/Explorer). `extra`:
+ * label of an extra button on the left. Returns the pressed button.
  */
 async function alertWithLog(title: string, message: string, logFile: string | null, extra?: string): Promise<"extra" | "log" | "ok"> {
   const where = logFile ? `\n\n${t("importErr.where", { path: logFile })}` : "";
@@ -1478,11 +1478,11 @@ async function alertWithLog(title: string, message: string, logFile: string | nu
   return v;
 }
 
-/** Avvisi già mostrati in questa sessione (anche se chiusi): ognuno una volta sola. */
+/** Warnings already shown in this session (even if closed): each only once. */
 const warningsShown = new Set<string>();
 let warningsBox: HTMLElement | null = null;
 
-/** Avviso visibile finché l'utente non lo chiude; non blocca l'app. */
+/** Warning visible until the user closes it; does not block the app. */
 function showWarning(msg: string) {
   if (!msg || warningsShown.has(msg)) return;
   warningsShown.add(msg);
@@ -1495,7 +1495,7 @@ function showWarning(msg: string) {
 }
 
 
-/** Testo da copiare: gli errori (tutti quelli mostrati) con un riepilogo. */
+/** Text to copy: the errors (all those shown) with a summary. */
 function logText(p: Progress): string {
   const tail = p.failed > p.errors.length ? `\n${t("importErr.fullListIn", { path: p.log_file ?? "" })}` : "";
   return `PhotoApp — ${t("importErr.title", { count: p.failed })}\n${p.errors.join("\n")}${tail}`;

@@ -1,4 +1,4 @@
-// Icone lineari SVG (24x24, tratto 1.8) per un aspetto uniforme su ogni sistema.
+// Line SVG icons (24x24, stroke 1.8) for a uniform look on every system.
 const P = {
   library: '<rect x="3" y="3" width="7.5" height="7.5" rx="1.5"/><rect x="13.5" y="3" width="7.5" height="7.5" rx="1.5"/><rect x="3" y="13.5" width="7.5" height="7.5" rx="1.5"/><rect x="13.5" y="13.5" width="7.5" height="7.5" rx="1.5"/>',
   heart: '<path d="M12 20.5s-7.5-4.6-9.2-9.3C1.6 7.8 3.9 4.5 7.3 4.5c2 0 3.6 1.1 4.7 2.8 1.1-1.7 2.7-2.8 4.7-2.8 3.4 0 5.7 3.3 4.5 6.7-1.7 4.7-9.2 9.3-9.2 9.3z"/>',
@@ -23,7 +23,7 @@ const P = {
   screenshot: '<path d="M4 8V5.5A1.5 1.5 0 015.5 4H8M16 4h2.5A1.5 1.5 0 0120 5.5V8M20 16v2.5a1.5 1.5 0 01-1.5 1.5H16M8 20H5.5A1.5 1.5 0 014 18.5V16"/><rect x="8" y="8" width="8" height="8" rx="1"/>',
   search: '<circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5L21 21"/>',
   close: '<path d="M6 6l12 12M18 6L6 18"/>',
-  // Bacchetta con scintille (miglioramento automatico).
+  // Wand with sparkles (auto enhance).
   wand: '<path d="M4 20L15 9"/><path d="M13.5 7.5l3 3"/><path d="M18 3v3M16.5 4.5h3M20.5 9v2M19.5 10h2M9 3.5v2M8 4.5h2"/>',
   play: '<path fill="currentColor" stroke="none" d="M8 5.5v13l10.5-6.5z"/>',
 } as const satisfies Record<string, string>;
@@ -33,10 +33,10 @@ export type IconName = keyof typeof P;
 const cache = new Map<string, SVGSVGElement>();
 
 /**
- * Icona SVG. Il markup si interpreta una volta sola per nome e dimensione:
- * le chiamate successive clonano il nodo già pronto.
- * `shadow`: contorno scuro disegnato sotto (per le icone sopra le foto),
- * molto più leggero di un `filter: drop-shadow` per ogni cella.
+ * SVG icon. The markup is parsed only once per name and size: later calls
+ * clone the ready node.
+ * `shadow`: dark outline drawn underneath (for icons over photos), much
+ * lighter than a `filter: drop-shadow` for every cell.
  */
 export function icon(name: IconName, size = 18, shadow = false): SVGSVGElement {
   const key = `${name}:${size}:${shadow ? 1 : 0}`;

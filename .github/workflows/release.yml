@@ -1,17 +1,17 @@
-# Compila PhotoApp per macOS (Apple Silicon + Intel), Windows e Linux e crea
-# una release in bozza su GitHub. Si avvia con un tag `v*`; prima i controlli
-# (versione = tag, traduzioni, tipi, clippy, tutti i test come in ci.yml): se
-# falliscono non si compila. `npm ci --ignore-scripts`: nessuno script di
-# installazione delle dipendenze gira (l'unico, di fsevents, non serve).
-# Le azioni di terzi sono fissate a un commit (il commento dice la versione).
+# Builds PhotoApp for macOS (Apple Silicon + Intel), Windows and Linux and
+# creates a draft release on GitHub. Triggered by a `v*` tag; the checks run
+# first (version = tag, translations, types, clippy, all tests as in ci.yml):
+# if they fail nothing is built. `npm ci --ignore-scripts`: no dependency
+# install script runs (the only one, from fsevents, is not needed).
+# Third-party actions are pinned to a commit (the comment gives the version).
 name: release
 
 on:
   push:
     tags: ["v*"]
 
-# Per difetto solo lettura; la scrittura (creare la release) solo nel job
-# che la crea.
+# Read-only by default; write access (to create the release) only in the job
+# that creates it.
 permissions:
   contents: read
 
@@ -22,14 +22,14 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - name: Versione = tag (Cargo, package.json)
+      - name: Version = tag (Cargo, package.json)
         run: |
           cargo_v=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
           npm_v=$(node -p "require('./package.json').version")
           echo "Cargo $cargo_v, package.json $npm_v, tag ${GITHUB_REF_NAME}"
           test "$cargo_v" = "$npm_v"
           test "v$cargo_v" = "${GITHUB_REF_NAME}"
-      - name: Dipendenze Linux
+      - name: Linux dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
@@ -46,8 +46,8 @@ jobs:
       - run: npm run check:i18n
       - run: npx tsc --noEmit
       - run: npm run build
-      # Come in ci.yml: photocore in release per la velocità, poi il resto
-      # del workspace e clippy.
+      # As in ci.yml: photocore in release for speed, then the rest of the
+      # workspace and clippy.
       - run: cargo test -p photocore --release
       - run: cargo test --workspace --exclude photocore
       - run: cargo clippy --workspace --all-targets -- -D warnings
@@ -72,7 +72,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - name: Dipendenze Linux
+      - name: Linux dependencies
         if: matrix.platform == 'ubuntu-22.04'
         run: |
           sudo apt-get update
@@ -95,25 +95,25 @@ jobs:
       - uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0.6.2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # Firma degli aggiornamenti automatici (chiave senza password).
+          # Signing of automatic updates (key without password).
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
         with:
           tagName: ${{ github.ref_name }}
           releaseName: "PhotoApp ${{ github.ref_name }}"
           releaseBody: |
-            PhotoApp ${{ github.ref_name }}. Le build non sono firmate (niente account sviluppatore).
+            PhotoApp ${{ github.ref_name }}. The builds are not signed (no developer account).
 
-            **macOS** (Apple Silicon: `aarch64`, Intel: `x64`): al primo avvio clic destro sull'app → Apri → Apri.
-            Se macOS la dice «danneggiata»: `xattr -dr com.apple.quarantine /Applications/PhotoApp.app`.
-            Per importare da Apple Foto concedi l'Accesso completo al disco (Impostazioni di Sistema → Privacy e sicurezza).
+            **macOS** (Apple Silicon: `aarch64`, Intel: `x64`): on first launch right-click the app → Open → Open.
+            If macOS says it is "damaged": `xattr -dr com.apple.quarantine /Applications/PhotoApp.app`.
+            To import from Apple Photos, grant Full Disk Access (System Settings → Privacy & Security).
 
-            **Windows**: SmartScreen → Ulteriori informazioni → Esegui comunque.
-            **Linux**: AppImage, .deb o .rpm.
+            **Windows**: SmartScreen → More info → Run anyway.
+            **Linux**: AppImage, .deb or .rpm.
 
-            Su Windows e Linux le miniature dei video richiedono `ffmpeg` nel PATH (le foto HEIC no).
-            Dalla 0.1.2 l'app si aggiorna da sola: all'avvio propone le nuove versioni.
-            Windows e Linux non sono ancora stati provati a fondo: segnala i problemi nelle Issues.
+            On Windows and Linux, video thumbnails require `ffmpeg` in the PATH (HEIC photos do not).
+            Since 0.1.2 the app updates itself: at startup it offers new versions.
+            Windows and Linux have not been tested thoroughly yet: please report problems in the Issues.
           releaseDraft: true
           includeUpdaterJson: true
           args: ${{ matrix.args }}

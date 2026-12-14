@@ -1,5 +1,5 @@
-// Visualizzatore a schermo intero: foto/video/Live Photo, pannello info,
-// editing di base (WebGL) e apertura in editor RAW esterni.
+// Full-screen viewer: photo/video/Live Photo, info panel,
+// basic editing (WebGL) and opening in external RAW editors.
 import { api, media, h, fmtFull, fmtDuration, formatBytes, fmtShot, fmtDec, fmtCoords, keyCode, type AssetDetail, type Editor } from "./api";
 import { icon } from "./icons";
 import { dialog } from "./dialog";
@@ -8,10 +8,10 @@ import { t, type Key } from "./i18n";
 import { askDate } from "./dates";
 import { GlRenderer, DEFAULT_ADJ, FULL_CROP, SLIDERS, AUTO_KEYS, parseAdj, isIdentity, cloneAdj, type Adjustments } from "./editor";
 
-/** Cosa è cambiato in un elemento mentre era aperto (per aggiornare la griglia). */
+/** What changed in an item while it was open (to update the grid). */
 export type ChangeKind = "fav" | "trash" | "edit" | "date" | "other";
 
-/** Elemento precaricato: dettagli e immagine già decodificata. */
+/** Preloaded item: details and already decoded image. */
 interface Entry {
   detailP: Promise<AssetDetail>;
   detail?: AssetDetail;
@@ -20,10 +20,10 @@ interface Entry {
   ready: boolean;
 }
 
-/** Attesa dopo l'ultimo tasto tenuto premuto prima di caricare la foto intera. */
+/** Wait after the last held-down key before loading the full photo. */
 const REPEAT_SETTLE_MS = 120;
 
-/** Proporzioni proposte per il ritaglio (larghezza/altezza; 0 = libero). Le etichette "edit.*" sono chiavi di traduzione. */
+/** Aspect ratios offered for cropping (width/height; 0 = free). The "edit.*" labels are translation keys. */
 const RATIOS: [string, number | "orig"][] = [["edit.ratioFree", 0], ["edit.ratioOriginal", "orig"], ["edit.ratioSquare", 1], ["4:3", 4 / 3], ["3:2", 3 / 2], ["16:9", 16 / 9], ["3:4", 3 / 4], ["9:16", 9 / 16]];
 
 export class Viewer {
@@ -34,9 +34,9 @@ export class Viewer {
   private favBtn: HTMLButtonElement;
   private trashBtn: HTMLButtonElement;
   private shareBtn: HTMLButtonElement;
-  /** Condivisione in preparazione (un RAW da sviluppare può richiedere secondi). */
+  /** Share being prepared (a RAW to develop can take seconds). */
   private sharing = false;
-  /** Aperto dal cestino: niente "Elimina" (si ripristina o si elimina dalla griglia). */
+  /** Opened from the trash: no "Delete" (restore or delete from the grid). */
   private inTrash = false;
   private trashing = false;
   private closing = false;
@@ -46,29 +46,29 @@ export class Viewer {
   private mode: "none" | "info" | "edit" = "none";
   private gl?: GlRenderer;
   private adj: Adjustments = cloneAdj(DEFAULT_ADJ);
-  /** Luce e colore di prima del miglioramento automatico: se c'è, è attivo e un clic lo toglie. */
+  /** Light and color before auto enhance: if set, it is active and a click removes it. */
   private autoPrev: Pick<Adjustments, (typeof AUTO_KEYS)[number]> | null = null;
-  /** Elementi per cui il miglioramento automatico è in calcolo. */
+  /** Items for which auto enhance is being computed. */
   private autoBusy = new Set<number>();
-  /** Sotto-modalità ritaglio: si vede tutta la foto con il riquadro sopra. */
+  /** Crop sub-mode: the whole photo is shown with the frame on top. */
   private cropping = false;
   private cropRatio: number | "orig" = 0;
   private cropBox?: HTMLDivElement;
-  // Zoom del visualizzatore (fuori dalla modifica).
+  // Viewer zoom (outside editing).
   private zoom = 1;
   private panX = 0;
   private panY = 0;
   private editors: Editor[] = [];
   private loadToken = 0;
   private cache = new Map<number, Entry>();
-  /** Verso di scorrimento: si precarica una foto in più da quella parte. */
+  /** Browsing direction: one extra photo is preloaded on that side. */
   private dir: 1 | -1 = 1;
   private fullTimer = 0;
   private wheelTimer = 0;
   private changes = new Map<number, Set<ChangeKind>>();
   onClose: (changes: Map<number, Set<ChangeKind>>) => void = () => {};
   onShowOnMap: (lat: number, lon: number) => void = () => {};
-  /** Dati già noti dalla griglia (data, versione) per mostrare subito qualcosa. */
+  /** Data already known from the grid (date, version) to show something right away. */
   peek: (id: number) => { takenAt: number; ver: number } | null = () => null;
 
   constructor() {
@@ -91,10 +91,10 @@ export class Viewer {
     this.side = h("div", { class: "v-side" });
     const prev = h("button", { class: "v-nav left", "aria-label": t("v.prev"), onclick: () => this.go(-1) }, icon("back", 26));
     const next = h("button", { class: "v-nav right", "aria-label": t("v.next"), onclick: () => this.go(1) }, icon("back", 26));
-    // Finestra modale per i lettori di schermo: il nome è il titolo (data e file).
+    // Modal window for screen readers: the name is the title (date and file).
     this.el = h("div", { class: "viewer hidden", role: "dialog", "aria-modal": "true", "aria-labelledby": "v-title", tabindex: "-1" }, top, h("div", { class: "v-body" }, h("div", { class: "v-main" }, this.stage, prev, next), this.side));
-    // Fase di cattura: quando il visualizzatore è aperto, i tasti non
-    // arrivano alla griglia sottostante.
+    // Capture phase: when the viewer is open, keys do not
+    // reach the grid underneath.
     window.addEventListener("keydown", (e) => this.onKey(e), true);
     window.addEventListener("resize", () => this.placeCropBox());
     this.setupZoom();
@@ -104,7 +104,7 @@ export class Viewer {
   get isOpen() { return !this.el.classList.contains("hidden"); }
 
   open(ids: readonly number[], index: number, opts: { inTrash?: boolean } = {}) {
-    // Copia: eliminare dal visualizzatore non deve toccare l'elenco della griglia.
+    // Copy: deleting from the viewer must not touch the grid's list.
     this.ids = ids.slice();
     this.index = index;
     this.cur = undefined;
@@ -119,13 +119,13 @@ export class Viewer {
     this.load();
   }
 
-  /** Elementi resi inerti all'apertura: alla chiusura si ripristinano solo loro. */
+  /** Elements made inert on open: on close only they are restored. */
   private madeInert: HTMLElement[] = [];
 
   /**
-   * Il resto dell'app sotto il visualizzatore: né tastiera né lettori di
-   * schermo lo raggiungono. Restano attivi i lavori in corso (pulsante Stop)
-   * e gli avvisi; un elemento già inerte per altri motivi resta com'era.
+   * The rest of the app under the viewer: neither keyboard nor screen
+   * readers reach it. Running jobs (Stop button) and warnings stay
+   * active; an element already inert for other reasons stays as it was.
    */
   private setBackgroundInert(on: boolean) {
     if (!on) {
@@ -141,7 +141,7 @@ export class Viewer {
     }
   }
 
-  /** Chiude il visualizzatore; se le modifiche non si salvano resta aperto (non si perdono). */
+  /** Closes the viewer; if the edits cannot be saved it stays open (they are not lost). */
   async close() {
     if (this.closing || !this.isOpen) return;
     this.closing = true;
@@ -151,7 +151,7 @@ export class Viewer {
       this.closing = false;
     }
     if (!this.isOpen) return;
-    this.loadToken++; // annulla i caricamenti in corso
+    this.loadToken++; // cancels the loads in progress
     clearTimeout(this.fullTimer);
     this.el.classList.add("hidden");
     this.setBackgroundInert(false);
@@ -170,15 +170,15 @@ export class Viewer {
     k.add(kind);
   }
 
-  /** Svuota la scena fermando davvero i video (altrimenti continuano a scaricare). */
+  /** Empties the stage, really stopping videos (otherwise they keep downloading). */
   private clearStage(...nodes: Node[]) {
     for (const v of this.stage.querySelectorAll("video")) stopVideo(v);
     this.stage.replaceChildren(...nodes);
   }
 
-  // ---------- Precaricamento ----------
+  // ---------- Preloading ----------
 
-  /** Dettagli e immagine decodificata di un elemento: una sola richiesta per foto. */
+  /** Details and decoded image of an item: a single request per photo. */
   private entry(id: number): Entry {
     const old = this.cache.get(id);
     if (old) return old;
@@ -191,17 +191,17 @@ export class Viewer {
       img.decoding = "async";
       img.src = media.view(d.id, d.edited_hash ?? "");
       e.img = img;
-      try { await img.decode(); } catch { /* naturalWidth resta 0: gestito da chi la mostra */ }
+      try { await img.decode(); } catch { /* naturalWidth stays 0: handled by whoever shows it */ }
       e.ready = true;
       return img;
     });
-    // In caso di errore si riprova alla prossima richiesta.
+    // On error, retry at the next request.
     e.imgP.catch(() => { if (this.cache.get(id) === e) this.cache.delete(id); });
     this.cache.set(id, e);
     return e;
   }
 
-  /** Tiene in memoria la foto attuale, le vicine e una in più nel verso di marcia. */
+  /** Keeps in memory the current photo, its neighbors and one more in the browsing direction. */
   private prefetch() {
     const want = new Set<number>();
     for (const d of [0, -1, 1, 2 * this.dir]) {
@@ -210,7 +210,7 @@ export class Viewer {
     }
     for (const [id, e] of this.cache) {
       if (want.has(id)) continue;
-      // Download non più necessario: si interrompe.
+      // Download no longer needed: stop it.
       if (e.img && !e.img.isConnected) e.img.removeAttribute("src");
       this.cache.delete(id);
     }
@@ -222,33 +222,33 @@ export class Viewer {
     this.cache.clear();
   }
 
-  /** Dopo una modifica: la prossima volta si rilegge tutto. */
+  /** After an edit: next time everything is read again. */
   private invalidate(id: number) {
     const e = this.cache.get(id);
     if (e?.img && !e.img.isConnected) e.img.removeAttribute("src");
     this.cache.delete(id);
   }
 
-  // ---------- Caricamento ----------
+  // ---------- Loading ----------
 
   private async go(d: number, repeat = false) {
     if (this.index + d < 0 || this.index + d >= this.ids.length) return;
-    // Modifiche non salvate: si resta sulla foto (l'errore è già stato mostrato).
+    // Unsaved edits: stay on the photo (the error has already been shown).
     if (this.mode === "edit" && !(await this.saveEdit())) return;
     const n = this.index + d;
     if (n < 0 || n >= this.ids.length) return;
     this.index = n;
     this.dir = d > 0 ? 1 : -1;
-    // Finché la nuova foto non è caricata, Elimina/Preferito non agiscono
-    // sulla precedente (con il tasto tenuto premuto si vede solo la miniatura).
+    // Until the new photo is loaded, Delete/Favorite do not act
+    // on the previous one (with the key held down only the thumbnail shows).
     this.cur = undefined;
     if (repeat && this.mode !== "edit") this.quickShow();
     else this.load();
   }
 
   /**
-   * Tasto tenuto premuto: solo miniatura e titolo, senza richieste al
-   * backend; la foto intera si carica quando ci si ferma.
+   * Key held down: only thumbnail and title, with no requests to the
+   * backend; the full photo loads when browsing stops.
    */
   private quickShow() {
     clearTimeout(this.fullTimer);
@@ -259,7 +259,7 @@ export class Viewer {
     this.fullTimer = window.setTimeout(() => this.load(), REPEAT_SETTLE_MS);
   }
 
-  /** Miniatura (già nella cache del webview) e data presa dalla griglia. */
+  /** Thumbnail (already in the webview cache) and date taken from the grid. */
   private showPlaceholder(id: number): boolean {
     const p = this.peek(id);
     if (!p) return false;
@@ -280,7 +280,7 @@ export class Viewer {
     );
   }
 
-  /** Regione annunciata dai lettori di schermo: "n di N", dopo una breve pausa (tasto tenuto premuto). */
+  /** Region announced by screen readers: "n of N", after a short pause (key held down). */
   private live = h("div", { class: "live-region sr-only", role: "status", "aria-live": "polite", "aria-atomic": "true" });
   private liveTimer = 0;
   private announcePosition() {
@@ -305,8 +305,8 @@ export class Viewer {
     const id = this.ids[this.index];
     const ent = this.entry(id);
     this.prefetch();
-    // Finché la foto non è decodificata si vede la miniatura ingrandita
-    // (la foto precedente non resta a schermo con il titolo sbagliato).
+    // Until the photo is decoded the enlarged thumbnail is shown
+    // (the previous photo does not stay on screen with the wrong title).
     if (!ent.ready) this.showPlaceholder(id);
     const a = ent.detail ?? await ent.detailP;
     if (token !== this.loadToken) return;
@@ -341,7 +341,7 @@ export class Viewer {
     this.renderSide();
   }
 
-  /** Lato lungo utile per la texture di modifica: la scena in pixel reali, con margine per lo zoom. */
+  /** Usable long side for the edit texture: the stage in real pixels, with headroom for zoom. */
   private textureLimit(): number {
     const r = this.stage.getBoundingClientRect();
     return Math.max(r.width, r.height, 800) * devicePixelRatio * 2;
@@ -360,7 +360,7 @@ export class Viewer {
     badge.addEventListener("mousedown", play);
     badge.addEventListener("mouseup", stop);
     badge.addEventListener("mouseleave", stop);
-    // Da tastiera come con il mouse: Invio o Spazio tenuti premuti.
+    // From the keyboard as with the mouse: Enter or Space held down.
     const isPlayKey = (e: KeyboardEvent) => e.key === "Enter" || e.key === " ";
     badge.addEventListener("keydown", (e) => { if (isPlayKey(e)) { e.preventDefault(); if (!e.repeat) play(); } });
     badge.addEventListener("keyup", (e) => { if (isPlayKey(e)) { e.preventDefault(); stop(); } });
@@ -368,7 +368,7 @@ export class Viewer {
     this.stage.append(badge);
   }
 
-  /** Renderer WebGL, o `null` se il sistema non supporta WebGL2. */
+  /** WebGL renderer, or `null` if the system does not support WebGL2. */
   private ensureGl(): GlRenderer | null {
     if (!this.gl) {
       try { this.gl = new GlRenderer(); } catch { return null; }
@@ -376,14 +376,14 @@ export class Viewer {
     return this.gl;
   }
 
-  /** Ridisegna al massimo una volta per fotogramma (cursori trascinati). */
+  /** Redraws at most once per frame (dragged sliders). */
   private renderRaf = 0;
   private redraw() {
     if (this.renderRaf) return;
     this.renderRaf = requestAnimationFrame(() => { this.renderRaf = 0; this.drawGl(); });
   }
 
-  /** Disegna con le regolazioni; durante il ritaglio mostra tutta la foto. */
+  /** Draws with the adjustments; while cropping it shows the whole photo. */
   private drawGl() {
     this.gl?.render(this.adj, this.cropping ? null : this.adj.crop);
     if (this.cropping) requestAnimationFrame(() => this.placeCropBox());
@@ -394,12 +394,12 @@ export class Viewer {
     this.resetZoom();
     this.mode = m;
     this.el.classList.toggle("with-side", m !== "none");
-    // La foto è già in memoria: si riusa (passa al canvas WebGL) senza riscaricarla.
+    // The photo is already in memory: reuse it (moves to the WebGL canvas) without downloading it again.
     if (m === "edit" && this.cur && this.cur.kind !== "video") this.load();
     else this.renderSide();
   }
 
-  /** Volti riconosciuti nella foto: clic per dare o correggere il nome. */
+  /** Faces recognized in the photo: click to give or fix the name. */
   private async renderFaces(id: number, box: HTMLElement) {
     const faces = await api.assetFaces(id).catch(() => []);
     if (!faces.length || this.cur?.id !== id) return;
@@ -430,7 +430,7 @@ export class Viewer {
     if (!a || this.mode === "none") { this.side.replaceChildren(); return; }
     if (this.mode === "info") {
       const saved = a.orig_size > 0 ? Math.round(100 * (1 - a.stored_size / a.orig_size)) : 0;
-      // Titolo e didascalia: si salvano uscendo dal campo.
+      // Title and caption: saved when leaving the field.
       const title = h("input", { class: "side-title", value: a.title ?? "", placeholder: t("info.titlePh"), spellcheck: false });
       const caption = h("textarea", { class: "side-caption", placeholder: t("info.captionPh"), rows: 2 }, a.caption ?? "");
       const saveText = async () => {
@@ -463,7 +463,7 @@ export class Viewer {
         if (!v) continue;
         list.append(h("dt", {}, k), v instanceof HTMLElement && v.tagName === "DD" ? v : h("dd", {}, v));
       }
-      // Dati di scatto: per le foto importate prima della 0.1.2 si leggono ora dal file.
+      // Shot data: for photos imported before 0.1.2 it is read now from the file.
       if (a.kind !== "video") {
         if (a.exif_read) { if (!fmtShot(a.shot)) shot.previousElementSibling?.remove(), shot.remove(); }
         else api.shotInfo(a.id).then((si) => {
@@ -481,7 +481,7 @@ export class Viewer {
       }
       geo.append(h("button", { class: "btn", onclick: () => this.editLocation() }, a.lat != null ? t("info.editLocation") : t("info.addLocation")));
       if (a.has_apple_edit) {
-        // Versione modificata in Apple Foto: si può tornare all'originale (e viceversa).
+        // Version edited in Apple Photos: can switch back to the original (and vice versa).
         const showingEdit = a.edited_hash !== null;
         geo.append(h("button", { class: "btn", onclick: async () => {
           try { await api.setUseOriginal(a.id, showingEdit); } catch (e) { dialog.alert(t("common.opFailed"), errorText(e)); return; }
@@ -495,11 +495,11 @@ export class Viewer {
       this.side.replaceChildren(h("h3", {}, t("info.title")), title, caption, list, people, geo);
       return;
     }
-    // Modalità modifica.
+    // Edit mode.
     const panel = h("div", { class: "edit" });
-    // Miglioramento automatico: valori nei cursori, da cambiare a piacere.
-    // Durante il calcolo resta raggiungibile (aria-disabled, non disabled),
-    // così il fuoco non si perde.
+    // Auto enhance: values go into the sliders, to change at will.
+    // During the computation it stays reachable (aria-disabled, not disabled),
+    // so focus is not lost.
     const busy = this.autoBusy.has(a.id);
     panel.append(h("button", {
       class: `btn auto-btn${this.autoPrev ? " primary" : ""}`,
@@ -509,7 +509,7 @@ export class Viewer {
       title: t("edit.autoHint"),
       onclick: () => void this.toggleAuto(),
     }, icon("wand", 15), t("edit.auto")));
-    // Il calcolo in corso si annuncia a parte: il nome del pulsante non cambia.
+    // The running computation is announced separately: the button name does not change.
     panel.append(h("span", { class: "sr-only", role: "status" }, busy ? t("edit.autoWorking") : ""));
     let group = "";
     for (const s of SLIDERS) {
@@ -529,7 +529,7 @@ export class Viewer {
       });
       panel.append(h("label", { class: "slider" }, h("span", {}, t(s.label)), val, input));
     }
-    // Ritaglio e raddrizzamento.
+    // Crop and straighten.
     const deg = (v: number) => `${fmtDec(v, 1)}°`;
     const angleVal = h("span", { class: "val" }, deg(this.adj.angle));
     const angle = h("input", { type: "range", min: "-45", max: "45", step: "0.1", value: String(this.adj.angle) });
@@ -573,17 +573,17 @@ export class Viewer {
     this.side.replaceChildren(h("h3", {}, t("edit.title")), panel);
   }
 
-  /** Rotazione di 90°: il ritaglio ruota con la foto. */
+  /** 90° rotation: the crop rotates with the photo. */
   private rotate(deg: 90 | 270) {
-    // Con la foto riflessa la rotazione interna va al contrario per girare
-    // nel verso del pulsante.
+    // With the photo flipped the internal rotation goes the opposite way to turn
+    // in the button's direction.
     this.adj.rot = (this.adj.rot + (this.adj.flip ? 360 - deg : deg)) % 360;
     const [x, y, w, hh] = this.adj.crop;
     this.adj.crop = deg === 90 ? [1 - y - hh, x, hh, w] : [y, 1 - x - w, hh, w];
     this.drawGl();
   }
 
-  // ---------- Ritaglio ----------
+  // ---------- Crop ----------
 
   private startCrop() {
     if (!this.gl || !this.stage.contains(this.gl.canvas)) return;
@@ -602,7 +602,7 @@ export class Viewer {
     this.drawGl();
   }
 
-  /** Rapporto larghezza/altezza richiesto, in frazioni dell'immagine. */
+  /** Requested width/height ratio, in fractions of the image. */
   private ratioInFractions(): number | null {
     if (!this.gl || !this.cropRatio) return null;
     const [ow, oh] = this.gl.orientedSize(this.adj);
@@ -610,7 +610,7 @@ export class Viewer {
     return (r * oh) / ow;
   }
 
-  /** Adatta il ritaglio alle proporzioni scelte, il più grande possibile e centrato. */
+  /** Fits the crop to the chosen ratio, as large as possible and centered. */
   private applyRatio() {
     const k = this.ratioInFractions();
     if (k === null) return;
@@ -668,8 +668,8 @@ export class Viewer {
         if (handle.includes("n")) t = Math.min(Math.max(t + dy, 0), b - MIN);
         if (handle.includes("s")) b = Math.max(Math.min(b + dy, 1), t + MIN);
         if (k !== null) {
-          // Proporzioni bloccate: comanda il lato trascinato, l'altro si adegua
-          // restando dentro la foto.
+          // Locked ratio: the dragged side leads, the other adapts
+          // while staying inside the photo.
           let nw = rr - l, nh = b - t;
           if (handle === "n" || handle === "s") nw = nh * k; else nh = nw / k;
           const maxW = handle.includes("w") ? rr : 1 - l, maxH = handle.includes("n") ? b : 1 - t;
@@ -705,14 +705,14 @@ export class Viewer {
     this.stage.classList.toggle("zoomed", this.zoom > 1);
   }
 
-  /** Ingrandimento in cui un pixel della foto è un pixel dello schermo. */
+  /** Magnification at which one photo pixel is one screen pixel. */
   private actualSize(el: HTMLElement): number {
     const natural = el instanceof HTMLImageElement ? el.naturalWidth : (el as HTMLCanvasElement).width;
     const shown = el.getBoundingClientRect().width / this.zoom;
     return Math.max(1, (natural / devicePixelRatio) / shown);
   }
 
-  /** Zoom attorno al punto (cx, cy) dello schermo. */
+  /** Zoom around the screen point (cx, cy). */
   private zoomAt(next: number, cx: number, cy: number) {
     const el = this.zoomTarget();
     if (!el) return;
@@ -729,7 +729,7 @@ export class Viewer {
     this.applyZoom();
   }
 
-  /** La foto non si allontana dai bordi oltre il necessario. */
+  /** The photo does not move away from the edges more than needed. */
   private clampPan(el: HTMLElement) {
     const r = el.getBoundingClientRect(), sr = this.stage.getBoundingClientRect();
     const w = (r.width / (this.zoom || 1)) * this.zoom, hh = r.height;
@@ -741,19 +741,19 @@ export class Viewer {
   private setupZoom() {
     this.stage.addEventListener("wheel", (e) => {
       if (!this.zoomTarget()) return;
-      // Pinch e scorrimento arrivano a decine al secondo: niente transizione,
-      // altrimenti l'immagine insegue il dito in ritardo.
+      // Pinch and scroll arrive dozens of times per second: no transition,
+      // otherwise the image lags behind the finger.
       if (e.ctrlKey || e.metaKey || this.zoom > 1) {
         this.stage.classList.add("panning");
         clearTimeout(this.wheelTimer);
         this.wheelTimer = window.setTimeout(() => this.stage.classList.remove("panning"), 150);
       }
-      // Pinch sul trackpad (arriva come ctrl+rotella) o rotella con ctrl/cmd.
+      // Trackpad pinch (arrives as ctrl+wheel) or wheel with ctrl/cmd.
       if (e.ctrlKey || e.metaKey) {
         e.preventDefault();
         this.zoomAt(this.zoom * Math.exp(-e.deltaY * 0.01), e.clientX, e.clientY);
       } else if (this.zoom > 1) {
-        // Ingrandita: due dita / rotella spostano la foto.
+        // Zoomed in: two fingers / wheel move the photo.
         e.preventDefault();
         this.panX -= e.deltaX; this.panY -= e.deltaY;
         this.clampPan(this.zoomTarget()!);
@@ -780,9 +780,9 @@ export class Viewer {
   }
 
   /**
-   * Bacchetta magica: calcola luce e colore dalla foto e li mette nei
-   * cursori; un secondo clic rimette i valori di prima. Si salva come ogni
-   * altra modifica, all'uscita dall'editor.
+   * Magic wand: computes light and color from the photo and puts them in the
+   * sliders; a second click restores the previous values. It is saved like any
+   * other edit, when leaving the editor.
    */
   private async toggleAuto() {
     const a = this.cur;
@@ -795,8 +795,8 @@ export class Viewer {
     }
     this.autoBusy.add(a.id);
     this.renderAutoSide();
-    // Si misura solo la parte che resta con la geometria attuale (anche se
-    // non ancora salvata).
+    // Measure only the part that remains with the current geometry (even if
+    // not saved yet).
     const { rot, flip, angle, crop } = this.adj;
     let v: Awaited<ReturnType<typeof api.autoAdjust>>;
     try {
@@ -810,7 +810,7 @@ export class Viewer {
       return;
     }
     this.autoBusy.delete(a.id);
-    // Nel frattempo si è passati a un'altra foto o si è usciti dall'editor.
+    // Meanwhile the user moved to another photo or left the editor.
     if (this.cur !== a || this.mode !== "edit") return;
     const prev = {} as Record<(typeof AUTO_KEYS)[number], number>;
     for (const k of AUTO_KEYS) { prev[k] = this.adj[k]; this.adj[k] = v[k]; }
@@ -818,8 +818,8 @@ export class Viewer {
     this.renderAutoSide();
   }
 
-  /** Ridisegna pannello e foto dopo la bacchetta; il fuoco torna sul suo
-   *  pulsante solo se era lì (o perso), non se intanto si usa un cursore. */
+  /** Redraws panel and photo after the wand; focus returns to its
+   *  button only if it was there (or lost), not if a slider is in use meanwhile. */
   private renderAutoSide() {
     const act = document.activeElement;
     const keep = !act || act === document.body || (act as HTMLElement).classList?.contains("auto-btn");
@@ -828,7 +828,7 @@ export class Viewer {
     this.drawGl();
   }
 
-  /** Salva le regolazioni della foto attuale; falso (con avviso) se non riesce. */
+  /** Saves the adjustments of the current photo; false (with an alert) if it fails. */
   private async saveEdit(): Promise<boolean> {
     const a = this.cur;
     if (!a || a.kind === "video") return true;
@@ -879,7 +879,7 @@ export class Viewer {
     const a = this.cur;
     if (!a) return;
     const paint = () => {
-      if (this.cur?.id !== a.id) return; // nel frattempo si è passati a un'altra foto
+      if (this.cur?.id !== a.id) return; // meanwhile the user moved to another photo
       this.paintFav(a.favorite);
     };
     a.favorite = !a.favorite;
@@ -895,10 +895,10 @@ export class Viewer {
   }
 
   /**
-   * Condivide la foto mostrata: RAW e foto modificate escono come JPEG con
-   * lo sviluppo e le modifiche, le altre come originale. Su macOS si apre la
-   * finestra di condivisione del sistema sotto il pulsante; altrove il file
-   * si mostra nel gestore dei file.
+   * Shares the shown photo: RAW and edited photos go out as JPEG with
+   * development and edits applied, the others as the original. On macOS the
+   * system share sheet opens under the button; elsewhere the file is
+   * shown in the file manager.
    */
   private async share() {
     const a = this.cur;
@@ -917,14 +917,14 @@ export class Viewer {
   }
 
   private async trash() {
-    // Solo la foto mostrata e caricata (`cur` si azzera cambiando foto).
+    // Only the shown and loaded photo (`cur` is cleared when changing photo).
     const a = this.cur;
     if (!a || this.inTrash || this.trashing) return;
     this.trashing = true;
     try { await api.trash([a.id]); } catch (e) { dialog.alert(t("v.deleteFailed"), errorText(e)); return; } finally { this.trashing = false; }
     this.mark(a.id, "trash");
     this.invalidate(a.id);
-    // Nel frattempo si può essere passati ad altro: si toglie per id.
+    // Meanwhile the user may have moved on: remove by id.
     const i = this.ids.indexOf(a.id);
     if (i < 0) return;
     this.ids.splice(i, 1);
@@ -938,22 +938,22 @@ export class Viewer {
   private onKey(e: KeyboardEvent) {
     if (!this.isOpen) return;
     const target = e.target as HTMLElement;
-    // Campi di testo e dialoghi gestiscono i propri tasti; il pulsante Live
-    // Invio e Spazio (riproduzione tenendoli premuti); i lavori in corso e
-    // gli avvisi (fuori dal visualizzatore) i loro.
+    // Text fields and dialogs handle their own keys; the Live button handles
+    // Enter and Space (playback while held down); running jobs and
+    // warnings (outside the viewer) handle theirs.
     if (target.closest?.("input:not([type=range]),textarea,select,[contenteditable],.dlg-back,.panels,.warnings") || document.querySelector(".dlg-back")) return;
     if (target.closest?.(".live-badge") && (e.key === "Enter" || e.key === " ")) return;
     e.stopPropagation();
     if (e.metaKey || e.ctrlKey || e.altKey) return;
     const onRange = target.matches?.("input[type=range]") ?? false;
-    // Lettere anche con tastiere non latine (keyCode); i simboli dello zoom per carattere.
+    // Letters also with non-Latin keyboards (keyCode); zoom symbols by character.
     const zoomBy = (k: number) => { const r = this.stage.getBoundingClientRect(); this.zoomAt(this.zoom * k, r.left + r.width / 2, r.top + r.height / 2); };
     switch (e.key === "+" || e.key === "=" ? "Equal" : e.key === "-" ? "Minus" : keyCode(e)) {
       case "Escape": if (this.cropping) this.endCrop(); else if (this.zoom > 1) this.resetZoom(); else void this.close(); break;
       case "Equal": case "NumpadAdd": zoomBy(1.5); break;
       case "Minus": case "NumpadSubtract": zoomBy(1 / 1.5); break;
       case "Digit0": case "Numpad0": this.resetZoom(); break;
-      // Sui cursori le frecce cambiano il valore, non la foto.
+      // On sliders the arrows change the value, not the photo.
       case "ArrowLeft": if (onRange) return; if (this.zoom === 1) void this.go(-1, e.repeat); break;
       case "ArrowRight": if (onRange) return; if (this.zoom === 1) void this.go(1, e.repeat); break;
       case "KeyF": void this.toggleFav(); break;
@@ -967,8 +967,8 @@ export class Viewer {
 }
 
 /**
- * Testo alternativo della foto: titolo o didascalia scritti dall'utente,
- * altrimenti data e luogo (il nome del file non descrive la foto).
+ * Alt text of the photo: title or caption written by the user,
+ * otherwise date and place (the file name does not describe the photo).
  */
 function altText(d: AssetDetail): string {
   const own = d.title?.trim() || d.caption?.trim();
@@ -978,8 +978,8 @@ function altText(d: AssetDetail): string {
 }
 
 /**
- * Trascinamento con il puntatore catturato da `el`: `move` a ogni spostamento,
- * `end` al rilascio (o se il sistema annulla il gesto).
+ * Drag with the pointer captured by `el`: `move` on every movement,
+ * `end` on release (or if the system cancels the gesture).
  */
 function capturePointer(el: HTMLElement, down: PointerEvent, move: (e: PointerEvent) => void, end?: () => void) {
   el.setPointerCapture(down.pointerId);
@@ -994,7 +994,7 @@ function capturePointer(el: HTMLElement, down: PointerEvent, move: (e: PointerEv
   el.addEventListener("pointercancel", up);
 }
 
-/** Ferma un video e ne libera la connessione (rimuovere l'elemento non basta). */
+/** Stops a video and frees its connection (removing the element is not enough). */
 function stopVideo(v: HTMLVideoElement) {
   v.pause();
   v.removeAttribute("src");

@@ -1,13 +1,13 @@
-//! Segreti della copia di sicurezza nel portachiavi del sistema (Portachiavi
-//! di macOS, Gestione credenziali di Windows, Secret Service su Linux). Mai
-//! su file e mai verso l'interfaccia: i comandi li ricevono e li salvano, le
-//! letture servono ai giri, al ripristino e al controllo del bucket S3.
+//! Backup secrets in the system keychain (macOS Keychain, Windows Credential
+//! Manager, Secret Service on Linux). Never on file and never sent to the UI:
+//! commands receive and store them; reads serve backup runs, restore and the
+//! S3 bucket check.
 
 use photobackup::connect::{SecretKind, Secrets};
 use photobackup::secrecy::{ExposeSecret, SecretString};
 use photocore::tr;
 
-/// Servizio delle voci nel portachiavi (una per destinazione e segreto).
+/// Service of the keychain entries (one per destination and secret).
 const SERVICE: &str = "io.github.giogandola98.photoapp.backup";
 
 pub struct Keychain;
@@ -16,14 +16,14 @@ fn entry(dest: &str, kind: SecretKind) -> anyhow::Result<keyring::Entry> {
     keyring::Entry::new(SERVICE, &kind.account(dest)).map_err(unavailable)
 }
 
-/// Errore del portachiavi senza dettagli che potrebbero contenere il segreto.
+/// Keychain error without details that could contain the secret.
 fn unavailable(e: keyring::Error) -> anyhow::Error {
     let kind = match &e {
-        keyring::Error::NoStorageAccess(_) => "accesso negato",
-        keyring::Error::PlatformFailure(_) => "errore del sistema",
-        _ => "errore",
+        keyring::Error::NoStorageAccess(_) => "access denied",
+        keyring::Error::PlatformFailure(_) => "system error",
+        _ => "error",
     };
-    log::warn!("portachiavi: {kind}");
+    log::warn!("keychain: {kind}");
     anyhow::anyhow!(tr!(BackupKeychainUnavailable))
 }
 
@@ -40,8 +40,8 @@ impl Secrets for Keychain {
         entry(dest, kind)?
             .set_password(value.expose_secret())
             .map_err(unavailable)?;
-        // Riletto: su Linux senza Secret Service attivo il salvataggio può
-        // "riuscire" senza che il segreto resti.
+        // Read back: on Linux without a running Secret Service, saving can
+        // "succeed" without the secret being kept.
         match self.get(dest, kind)? {
             Some(back) if back.expose_secret() == value.expose_secret() => Ok(()),
             _ => anyhow::bail!(tr!(BackupKeychainUnavailable)),

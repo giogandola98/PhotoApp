@@ -1,5 +1,5 @@
-// Preferenze salvate nel webview, tutte sotto il prefisso "photoapp.".
-// Le chiavi delle versioni precedenti si spostano alla prima lettura.
+// Preferences saved in the webview, all under the "photoapp." prefix.
+// Keys from previous versions are moved on first read.
 
 const LEGACY: Record<string, string> = {
   updateSkip: "update-skip",
@@ -24,5 +24,5 @@ export function getPref(name: string): string | null {
 }
 
 export function setPref(name: string, value: string) {
-  try { localStorage.setItem(`photoapp.${name}`, value); } catch { /* spazio esaurito: pazienza */ }
+  try { localStorage.setItem(`photoapp.${name}`, value); } catch { /* storage full: never mind */ }
 }

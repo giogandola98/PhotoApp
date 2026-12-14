@@ -1,19 +1,19 @@
-//! Ripristino da una copia di sicurezza in formato repository (cartella
-//! cifrata, S3) in una cartella nuova e vuota, o con un ripristino interrotto
-//! della stessa libreria: mai dentro una libreria esistente. Lo specchio non
-//! passa di qui: è già una libreria che si apre.
+//! Restore from a backup in repository format (encrypted folder, S3) into a
+//! new, empty folder, or one holding an interrupted restore of the same
+//! library: never inside an existing library. The mirror does not go through
+//! here: it is already a library that opens.
 //!
-//! La destinazione non è fidata. Ogni byte scaricato si confronta con
-//! l'impronta scritta nel manifesto (autenticato, se la copia è cifrata) o
-//! nell'indice che il manifesto cita; il catalogo si controlla prima di
-//! aprirlo come libreria; i nomi e i percorsi si controllano prima di
-//! scrivere; alla fine ogni originale si verifica contro il suo hash.
+//! The destination is not trusted. Every downloaded byte is compared with the
+//! fingerprint written in the manifest (authenticated, if the backup is
+//! encrypted) or in the index the manifest references; the catalog is
+//! checked before opening it as a library; names and paths are checked
+//! before writing; at the end every original is verified against its hash.
 //!
-//! Un ripristino interrotto riprende: la cartella tiene un marcatore
-//! (`.photoapp-restore/`) e gli originali già scritti con la dimensione
-//! giusta non si riscaricano (si verificano comunque alla fine). Se nel
-//! frattempo la copia ha fatto altri giri, catalogo e copie di lavoro si
-//! riscaricano dal manifesto nuovo.
+//! An interrupted restore resumes: the folder keeps a marker
+//! (`.photoapp-restore/`) and originals already written with the right size
+//! are not downloaded again (they are still verified at the end). If the
+//! backup has done more runs in the meantime, the catalog and working copies
+//! are downloaded again from the new manifest.
 
 use crate::crypto::{self, Keys};
 use crate::engine::{BackupError, Index, IndexEntry, Marker};
@@ -29,25 +29,26 @@ use std::io::{BufReader, BufWriter, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Cartella di lavoro dentro la cartella del ripristino (tolta alla fine).
+/// Working folder inside the restore folder (removed at the end).
 pub const WORK_DIR: &str = ".photoapp-restore";
-/// Marcatore del ripristino in corso: libreria e manifesto della copia.
+/// Marker of the restore in progress: library and manifest of the backup.
 const WORK_MARKER: &str = "restore.json";
-/// Tetti ai byte scaricati e decompressi: un catalogo o un indice ostile non
-/// deve riempire il disco o la memoria (il manifesto ne dà solo l'impronta).
+/// Caps on downloaded and decompressed bytes: a hostile catalog or index
+/// must not fill the disk or the memory (the manifest only gives its
+/// fingerprint).
 const CATALOG_MAX: u64 = 16 << 30;
 const INDEX_MAX: u64 = 1 << 30;
-/// Margine di spazio libero oltre ai byte da scaricare.
+/// Free space margin on top of the bytes to download.
 const SPACE_MARGIN: u64 = 512 << 20;
 
-/// Come si sblocca una copia cifrata.
+/// How an encrypted backup is unlocked.
 pub enum Credential {
     Password(SecretString),
-    /// Il file della chiave di recupero (o solo la riga `AGE-SECRET-KEY-1…`).
+    /// The recovery key file (or just the `AGE-SECRET-KEY-1…` line).
     RecoveryKey(SecretString),
 }
 
-/// Copia aperta e sbloccata, pronta per il ripristino.
+/// Backup opened and unlocked, ready for the restore.
 pub struct Source {
     layout: Layout,
     identity: Option<age::x25519::Identity>,
@@ -56,20 +57,20 @@ pub struct Source {
     index: Vec<IndexEntry>,
 }
 
-/// Cosa c'è nella copia, per la procedura guidata.
+/// What the backup contains, for the wizard.
 #[derive(Debug, Clone, Serialize)]
 pub struct Summary {
     pub encrypted: bool,
-    /// Data dell'ultimo giro (secondi Unix).
+    /// Date of the last run (Unix seconds).
     pub updated_at: i64,
-    /// Falso se l'ultimo giro non ha copiato tutto.
+    /// False if the last run did not copy everything.
     pub complete: bool,
     pub objects: u64,
-    /// Byte da scaricare (sulla destinazione).
+    /// Bytes to download (on the destination).
     pub bytes: u64,
 }
 
-/// Fase del ripristino, per la barra di avanzamento.
+/// Restore phase, for the progress bar.
 #[derive(Debug, Clone, Copy, Serialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum Phase {
@@ -87,54 +88,55 @@ pub struct Progress {
     pub bytes: u64,
 }
 
-/// Resoconto del ripristino.
+/// Restore report.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Report {
     pub originals: u64,
     pub edits: u64,
     pub bytes: u64,
-    /// Originali citati dal catalogo che la copia non ha (copia non completa).
+    /// Originals referenced by the catalog that the backup lacks (incomplete
+    /// backup).
     pub missing: u64,
-    /// File che non si sono potuti scaricare o che non hanno passato la
-    /// verifica (hash dell'originale o nome sulla destinazione).
+    /// Files that could not be downloaded or that failed verification (hash
+    /// of the original or name on the destination).
     pub failed: Vec<String>,
-    /// Copie di lavoro saltate: nome non valido nell'indice o che questo
-    /// sistema non accetta (copia fatta su un altro sistema operativo).
+    /// Working copies skipped: name invalid in the index or not accepted by
+    /// this system (backup made on another operating system).
     pub skipped: u64,
-    /// Vero se l'utente ha annullato: si può riprendere.
+    /// True if the user cancelled: it can be resumed.
     pub cancelled: bool,
 }
 
-/// Lavoro in corso nella cartella: si riprende solo la stessa libreria.
+/// Work in progress in the folder: only the same library is resumed.
 #[derive(Serialize, Deserialize, PartialEq, Clone)]
 struct WorkMarker {
     library_id: String,
     seq: u64,
-    /// Catalogo e copie di lavoro ancora da aggiornare a questo manifesto
-    /// (ripresa dopo altri giri della copia, non ancora finita): resta vero
-    /// anche se il ripristino si interrompe di nuovo.
+    /// Catalog and working copies still to be updated to this manifest
+    /// (resume after more runs of the backup, not finished yet): stays true
+    /// even if the restore is interrupted again.
     #[serde(default)]
     refresh: bool,
 }
 
-/// La chiave dal file di recupero (o la chiave da sola).
+/// The key from the recovery file (or the key alone).
 fn recovery_token(text: &str) -> Option<&str> {
     text.split_whitespace()
         .find(|w| w.starts_with("AGE-SECRET-KEY-1"))
 }
 
-/// Apre la copia: descrizione, chiave (con la password o la chiave di
-/// recupero, se cifrata), manifesto e indice, tutti controllati. `pinned`:
-/// la chiave pubblica fissata in locale per una destinazione configurata.
+/// Opens the backup: description, key (with the password or the recovery
+/// key, if encrypted), manifest and index, all checked. `pinned`: the public
+/// key pinned locally for a configured destination.
 pub fn open(remote: &dyn Remote, cred: Option<&Credential>, pinned: Option<&str>) -> Result<Source> {
     remote.probe()?;
     let Some((library_id, recipient)) = layout::describe(remote)? else {
         return Err(BackupError::Missing.into());
     };
-    // La descrizione non è autenticata: chi può scrivere sulla destinazione
-    // può togliere la chiave e far passare una copia sua per buona. Una
-    // destinazione configurata deve dichiarare la chiave fissata; con una
-    // password o una chiave di recupero ci si aspetta una copia cifrata.
+    // The description is not authenticated: whoever can write to the
+    // destination can remove the key and pass off a backup of their own as
+    // genuine. A configured destination must declare the pinned key; with a
+    // password or a recovery key an encrypted backup is expected.
     if let Some(p) = pinned {
         match recipient.as_deref() {
             Some(r) if r == p => {}
@@ -158,7 +160,7 @@ pub fn open(remote: &dyn Remote, cred: Option<&Credential>, pinned: Option<&str>
                     .ok_or(BackupError::WrongPassword)?,
                 None => return Err(BackupError::WrongPassword.into()),
             };
-            // Una chiave di recupero di un'altra copia non apre questa.
+            // A recovery key of another backup does not open this one.
             if !crypto::identity_matches(&id, r) {
                 return Err(BackupError::WrongPassword.into());
             }
@@ -168,7 +170,7 @@ pub fn open(remote: &dyn Remote, cred: Option<&Credential>, pinned: Option<&str>
     let layout = Layout::Repository(identity.as_ref().map(Keys::from_identity));
     let head = layout.read_head(remote)?.ok_or(BackupError::Missing)?;
     let (Some(name), Some(hash)) = (head.index.as_deref(), head.index_hash.as_deref()) else {
-        // Creata ma mai arrivata alla fine di un giro: niente da ripristinare.
+        // Created but never reached the end of a run: nothing to restore.
         return Err(BackupError::Missing.into());
     };
     if head.catalog.is_none() || head.catalog_hash.is_none() {
@@ -213,8 +215,8 @@ impl Source {
     }
 }
 
-/// Scrittore che calcola BLAKE3 e conta i byte, e si ferma all'annullamento
-/// o oltre `cap` byte.
+/// Writer that computes BLAKE3 and counts bytes, and stops on cancellation
+/// or beyond `cap` bytes.
 struct Hashing<'a, W: Write> {
     inner: W,
     hasher: blake3::Hasher,
@@ -226,10 +228,10 @@ struct Hashing<'a, W: Write> {
 impl<W: Write> Write for Hashing<'_, W> {
     fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
         if self.cancel.load(Ordering::SeqCst) {
-            return Err(std::io::Error::other("ripristino annullato"));
+            return Err(std::io::Error::other("restore cancelled"));
         }
         if self.n.saturating_add(b.len() as u64) > self.cap {
-            return Err(std::io::Error::other("file più grande del previsto"));
+            return Err(std::io::Error::other("file larger than expected"));
         }
         let k = self.inner.write(b)?;
         self.hasher.update(&b[..k]);
@@ -241,9 +243,9 @@ impl<W: Write> Write for Hashing<'_, W> {
     }
 }
 
-/// Scarica `name` in `file`, al massimo `cap` byte, controlla BLAKE3 dei
-/// byte ricevuti (dal manifesto o dall'indice) e restituisce il file
-/// riavvolto. Con la dimensione dall'indice, `cap` è quella dimensione.
+/// Downloads `name` into `file`, at most `cap` bytes, checks the BLAKE3 of
+/// the received bytes (from the manifest or the index) and returns the file
+/// rewound. With the size from the index, `cap` is that size.
 fn download(
     remote: &dyn Remote,
     name: &str,
@@ -272,7 +274,7 @@ fn download(
     Ok(file)
 }
 
-/// Byte in chiaro di un file scaricato e già controllato.
+/// Plaintext bytes of a downloaded and already checked file.
 fn plain<'a>(
     f: File,
     id: Option<&'a age::x25519::Identity>,
@@ -290,10 +292,11 @@ fn plain<'a>(
     })
 }
 
-/// Copia `src` in `dest` passando da un file temporaneo accanto, con fsync:
-/// un file finale c'è tutto o non c'è. Più di `cap` byte è un errore.
+/// Copies `src` into `dest` through a temporary file next to it, with fsync:
+/// a final file is either complete or absent. More than `cap` bytes is an
+/// error.
 fn write_atomic(dest: &Path, src: &mut dyn Read, cap: u64) -> Result<u64> {
-    let dir = dest.parent().context("percorso del ripristino")?;
+    let dir = dest.parent().context("restore path")?;
     fs::create_dir_all(dir)?;
     let tmp = dir.join(format!(
         ".{}.tmp",
@@ -325,24 +328,24 @@ fn write_atomic(dest: &Path, src: &mut dyn Read, cap: u64) -> Result<u64> {
     }
 }
 
-/// File che i sistemi mettono da soli in una cartella: non la rendono
-/// "non vuota".
+/// Files that operating systems put in a folder on their own: they do not
+/// make it "not empty".
 fn is_system_file(name: &str) -> bool {
     name.starts_with('.') || name.eq_ignore_ascii_case("desktop.ini") || name.eq_ignore_ascii_case("Thumbs.db")
 }
 
-/// Cosa fare nella cartella scelta.
+/// What to do in the chosen folder.
 #[derive(Debug, PartialEq)]
 enum Resume {
-    /// Cartella vuota, o ripresa dello stesso manifesto.
+    /// Empty folder, or resume of the same manifest.
     Same,
-    /// Ripresa della stessa libreria, ma la copia ha fatto altri giri:
-    /// catalogo e copie di lavoro si riscaricano.
+    /// Resume of the same library, but the backup has done more runs: the
+    /// catalog and working copies are downloaded again.
     Newer,
 }
 
-/// La cartella scelta va bene: vuota (a parte i file di sistema), oppure
-/// con un ripristino interrotto della stessa libreria.
+/// The chosen folder is fine: empty (apart from system files), or holding an
+/// interrupted restore of the same library.
 fn prepare_target(target: &Path, marker: &WorkMarker) -> Result<Resume> {
     fs::create_dir_all(target)?;
     let work = target.join(WORK_DIR);
@@ -355,8 +358,8 @@ fn prepare_target(target: &Path, marker: &WorkMarker) -> Result<Resume> {
         }
         Some(c) if c.library_id == marker.library_id => Resume::Newer,
         _ => {
-            // Mai scrivere dentro una libreria o una cartella con altri file
-            // (anche un ripristino interrotto di un'altra libreria).
+            // Never write inside a library or a folder with other files
+            // (including an interrupted restore of another library).
             for e in fs::read_dir(target)? {
                 let name = e?.file_name();
                 let name = name.to_string_lossy();
@@ -381,9 +384,9 @@ fn write_marker(work: &Path, m: &WorkMarker) -> Result<()> {
     Ok(())
 }
 
-/// Oggetti di un catalogo che eseguono codice: trigger, viste e tabelle
-/// virtuali (le sole tabelle senza pagina radice), come (tipo, nome, sql).
-/// Si riconoscono dalla struttura, non dal testo SQL.
+/// Catalog objects that run code: triggers, views and virtual tables (the
+/// only tables without a root page), as (type, name, sql). They are
+/// recognized by structure, not by SQL text.
 fn schema_objects(c: &rusqlite::Connection) -> Result<Vec<(String, String, Option<String>)>> {
     let mut st = c.prepare(
         "SELECT type, name, sql FROM sqlite_master
@@ -396,10 +399,10 @@ fn schema_objects(c: &rusqlite::Connection) -> Result<Vec<(String, String, Optio
     Ok(v)
 }
 
-/// Controlla il catalogo scaricato prima di aprirlo come libreria: integro,
-/// di una versione che l'app conosce e, se la copia non è cifrata (quindi
-/// non autenticata), senza trigger, viste o tabelle virtuali diverse da
-/// quelle che l'app stessa crea.
+/// Checks the downloaded catalog before opening it as a library: intact, of
+/// a version the app knows and, if the backup is not encrypted (hence not
+/// authenticated), without triggers, views or virtual tables other than
+/// those the app itself creates.
 fn check_catalog(path: &Path, scratch: &Path, authenticated: bool) -> Result<()> {
     let bad = || anyhow::anyhow!(photocore::tr!(InvalidBackup));
     let c = rusqlite::Connection::open_with_flags(
@@ -413,8 +416,8 @@ fn check_catalog(path: &Path, scratch: &Path, authenticated: bool) -> Result<()>
     if ok != "ok" {
         return Err(bad());
     }
-    // Versione letta su questa connessione (con trusted_schema spento), non
-    // con l'apertura normale della libreria.
+    // Version read on this connection (with trusted_schema off), not with the
+    // normal opening of the library.
     let version: Option<i64> = c
         .query_row(
             "SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'schema_version'",
@@ -430,7 +433,7 @@ fn check_catalog(path: &Path, scratch: &Path, authenticated: bool) -> Result<()>
     if authenticated {
         return Ok(());
     }
-    // Schema di riferimento: un catalogo nuovo creato dall'app.
+    // Reference schema: a new catalog created by the app.
     let fresh = scratch.join("schema.db");
     let clean = || {
         for f in ["schema.db", "schema.db-wal", "schema.db-shm"] {
@@ -443,13 +446,13 @@ fn check_catalog(path: &Path, scratch: &Path, authenticated: bool) -> Result<()>
     clean();
     let known = known?;
     if schema_objects(&c)?.iter().any(|o| !known.contains(o)) {
-        log::warn!("ripristino: catalogo con oggetti dello schema sconosciuti");
+        log::warn!("restore: catalog with unknown schema objects");
         return Err(bad());
     }
     Ok(())
 }
 
-/// Originali citati dal catalogo: hash, codec e dimensione.
+/// Originals referenced by the catalog: hash, codec and size.
 fn catalog_blobs(path: &Path) -> Result<Vec<(String, Codec, u64)>> {
     let c = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     c.execute_batch("PRAGMA trusted_schema = OFF;")?;
@@ -461,7 +464,7 @@ fn catalog_blobs(path: &Path) -> Result<Vec<(String, Codec, u64)>> {
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut out = Vec::with_capacity(rows.len());
     for (hash, codec, size) in rows {
-        // Nomi solo esadecimali: diventano percorsi sul disco.
+        // Hex-only names: they become paths on the disk.
         if !is_valid_hash(&hash) {
             bail!(photocore::tr!(InvalidBackup));
         }
@@ -471,7 +474,7 @@ fn catalog_blobs(path: &Path) -> Result<Vec<(String, Codec, u64)>> {
     Ok(out)
 }
 
-/// Percorso nella libreria di una copia di lavoro (`edits/…`), controllato.
+/// Path in the library of a working copy (`edits/…`), checked.
 fn edit_path(target: &Path, rel: &str) -> Option<PathBuf> {
     if !rel.starts_with("edits/") || check_rel(rel).is_err() {
         return None;
@@ -479,8 +482,8 @@ fn edit_path(target: &Path, rel: &str) -> Option<PathBuf> {
     Some(rel.split('/').fold(target.to_path_buf(), |p, part| p.join(part)))
 }
 
-/// Esito di un file: errore della destinazione (il ripristino si ferma e si
-/// riprende) o di questo file soltanto.
+/// Outcome of a file: error of the destination (the restore stops and is
+/// resumed) or of this file only.
 enum Step {
     Done(u64),
     Cancelled,
@@ -492,26 +495,26 @@ fn step(remote: &dyn Remote, target: &Path, res: Result<u64>, cancel: &AtomicBoo
         Ok(n) => Ok(Step::Done(n)),
         Err(_) if cancel.load(Ordering::SeqCst) => Ok(Step::Cancelled),
         Err(e) if crate::engine::is_unreachable(&e) => Err(e),
-        // Destinazione sparita o disco pieno: tutti i file seguenti
-        // fallirebbero uno a uno. Ci si ferma e si riprende.
+        // Destination gone or disk full: all the following files would fail
+        // one by one. Stop and resume later.
         Err(e) if remote.probe().is_err() => {
-            log::warn!("ripristino: destinazione non raggiungibile ({what}): {e:#}");
+            log::warn!("restore: destination not reachable ({what}): {e:#}");
             Err(BackupError::Unreachable.into())
         }
         Err(_) if photocore::store::free_space(target).is_some_and(|f| f < SPACE_MARGIN / 4) => {
             Err(BackupError::NoSpace.into())
         }
         Err(e) => {
-            log::warn!("ripristino: {what}: {e:#}");
+            log::warn!("restore: {what}: {e:#}");
             Ok(Step::Failed)
         }
     }
 }
 
-/// Ripristina la copia in `target` (cartella nuova e vuota, o con un
-/// ripristino interrotto della stessa copia). Alla fine `target` è una
-/// libreria apribile, con lo stesso identificativo della libreria d'origine:
-/// la copia di sicurezza può continuare da lì.
+/// Restores the backup into `target` (new, empty folder, or one holding an
+/// interrupted restore of the same backup). At the end `target` is a library
+/// that can be opened, with the same identifier as the source library: the
+/// backup can continue from there.
 pub fn restore(
     remote: &dyn Remote,
     src: &Source,
@@ -532,8 +535,8 @@ pub fn restore(
     let work = target.join(WORK_DIR);
     let id = src.identity.as_ref();
 
-    // 1. Catalogo (dal manifesto), controllato prima di tutto il resto. Su
-    // una ripresa dopo altri giri della copia si sostituisce con il nuovo.
+    // 1. Catalog (from the manifest), checked before everything else. On a
+    // resume after more runs of the backup it is replaced with the new one.
     on(&Progress {
         phase: Phase::Catalog,
         done: 0,
@@ -542,8 +545,8 @@ pub fn restore(
     });
     let db = target.join("library.db");
     if resume == Resume::Newer || !db.exists() {
-        let name = src.head.catalog.as_deref().context("catalogo")?;
-        let hash = src.head.catalog_hash.as_deref().context("catalogo")?;
+        let name = src.head.catalog.as_deref().context("catalog")?;
+        let hash = src.head.catalog_hash.as_deref().context("catalog")?;
         let staged = work.join("library.db");
         let res = (|| -> Result<()> {
             let f = download(remote, name, hash, CATALOG_MAX, tempfile::tempfile_in(&work)?, cancel)?;
@@ -566,7 +569,7 @@ pub fn restore(
     let path_of = |hash: &str| store_root.join(&hash[..2]).join(hash);
     let present = |hash: &str, size: u64| fs::metadata(path_of(hash)).is_ok_and(|m| m.len() == size);
 
-    // 2. Copie di lavoro dall'indice (nomi e percorsi controllati).
+    // 2. Working copies from the index (names and paths checked).
     let mut edits: Vec<(&IndexEntry, PathBuf)> = Vec::new();
     for e in src.index.iter().filter(|e| e.missing_since.is_none()) {
         let Some(rel) = e.plain.as_deref().filter(|p| !is_valid_hash(p)) else {
@@ -575,13 +578,13 @@ pub fn restore(
         match edit_path(target, rel) {
             Some(p) if e.name == src.layout.edit_name(rel) => edits.push((e, p)),
             _ => {
-                log::warn!("ripristino: copia di lavoro con un nome non valido");
+                log::warn!("restore: working copy with an invalid name");
                 rep.skipped += 1;
             }
         }
     }
 
-    // Spazio: quello che manca ancora da scaricare, più un margine.
+    // Space: what is still left to download, plus a margin.
     let needed = blobs
         .iter()
         .filter(|(h, _, size)| !present(h, *size))
@@ -592,7 +595,7 @@ pub fn restore(
         return Err(BackupError::NoSpace.into());
     }
 
-    // 3. Originali: dall'indice, per hash in chiaro.
+    // 3. Originals: from the index, by plaintext hash.
     let by_plain: HashMap<&str, &IndexEntry> = src
         .index
         .iter()
@@ -618,8 +621,8 @@ pub fn restore(
             rep.missing += 1;
             continue;
         };
-        // Il nome deve essere quello che la chiave dà a questo originale:
-        // un indice non può far scrivere un altro file al suo posto.
+        // The name must be the one the key gives to this original: an index
+        // cannot make another file be written in its place.
         if e.name != src.layout.blob_name(hash) {
             rep.failed.push(hash.clone());
             continue;
@@ -647,8 +650,8 @@ pub fn restore(
         }
     }
 
-    // 4. Copie di lavoro degli editor esterni. Su una ripresa dopo altri giri
-    // si riscaricano tutte: possono essere cambiate.
+    // 4. Working copies of external editors. On a resume after more runs
+    // they are all downloaded again: they may have changed.
     let total = edits.len() as u64;
     let mut edits_failed = false;
     for (i, (e, dest)) in edits.iter().enumerate() {
@@ -668,16 +671,16 @@ pub fn restore(
         }
         let res = (|| -> Result<u64> {
             let f = download(remote, &e.name, &e.hash, e.size, tempfile::tempfile_in(&work)?, cancel)?;
-            // Un file in chiaro non è più grande di quello cifrato.
+            // A plaintext file is not larger than the encrypted one.
             write_atomic(dest, &mut plain(f, id, false)?, e.size)?;
             Ok(e.size)
         })();
-        // Nome che questo sistema non accetta (copia fatta altrove): resta
-        // tale a ogni ripresa, si salta come i nomi non validi.
+        // Name this system does not accept (backup made elsewhere): it stays
+        // so at every resume, skip it like invalid names.
         let rel = e.plain.as_deref().unwrap_or_default();
         let res = match res {
             Err(err) if !crate::engine::portable_name(rel) && crate::engine::is_name_refused(&err) => {
-                log::warn!("ripristino: copia di lavoro con un nome che questo sistema non accetta: {err:#}");
+                log::warn!("restore: working copy with a name this system does not accept: {err:#}");
                 rep.skipped += 1;
                 continue;
             }
@@ -699,8 +702,8 @@ pub fn restore(
         }
     }
 
-    // Catalogo e copie di lavoro aggiornati: una ripresa non li riscarica
-    // (una copia di lavoro non scaricata può essere quella vecchia).
+    // Catalog and working copies updated: a resume does not download them
+    // again (a working copy not downloaded may be the old one).
     if resume == Resume::Newer && !edits_failed {
         write_marker(
             &work,
@@ -712,7 +715,7 @@ pub fn restore(
         )?;
     }
 
-    // 5. Verifica completa: ogni originale contro il suo hash.
+    // 5. Full verification: every original against its hash.
     let store = BlobStore::new(&store_root)?;
     let total = blobs.len() as u64;
     for (i, (hash, codec, _)) in blobs.iter().enumerate() {
@@ -732,14 +735,14 @@ pub fn restore(
         }
         let bad = match store.verify(hash, *codec) {
             Ok(true) => false,
-            // Byte sbagliati: al prossimo tentativo si riscarica.
+            // Wrong bytes: downloaded again on the next attempt.
             Ok(false) => {
                 let _ = fs::remove_file(&path);
                 true
             }
-            // Non si è potuto leggere: il file resta, si riprova.
+            // Could not be read: the file stays, retry.
             Err(e) => {
-                log::warn!("ripristino: verifica non riuscita ({hash}): {e:#}");
+                log::warn!("restore: verification failed ({hash}): {e:#}");
                 true
             }
         };
@@ -751,10 +754,10 @@ pub fn restore(
         }
     }
     if rep.failed.is_empty() {
-        // Finito: niente marcatore, la cartella è una libreria qualsiasi. Se
-        // la cartella di lavoro non si toglie la libreria è comunque intera.
+        // Done: no marker, the folder is an ordinary library. If the working
+        // folder cannot be removed the library is still complete.
         if let Err(e) = fs::remove_dir_all(&work) {
-            log::warn!("ripristino: cartella di lavoro non tolta: {e:#}");
+            log::warn!("restore: working folder not removed: {e:#}");
         }
         photocore::store::sync_dir(target);
     }
@@ -794,16 +797,16 @@ mod tests {
         .unwrap();
         drop(c);
         assert!(check_catalog(&db, dir.path(), false).is_err());
-        // Una copia cifrata è autenticata dal manifesto.
+        // An encrypted backup is authenticated by the manifest.
         check_catalog(&db, dir.path(), true).unwrap();
     }
 
     #[test]
     fn the_reference_schema_is_the_current_one() {
-        // Lo schema di riferimento per i cataloghi non autenticati è quello
-        // di un catalogo nuovo: se la versione cambia, un catalogo copiato da
-        // una versione precedente può avere trigger diversi e verrebbe
-        // rifiutato. Aggiornare questo test dopo averci pensato.
+        // The reference schema for unauthenticated catalogs is that of a new
+        // catalog: if the version changes, a catalog backed up by an earlier
+        // version may have different triggers and would be refused. Update
+        // this test after thinking it through.
         assert_eq!(photocore::db::SCHEMA_VERSION, 5);
     }
 
@@ -867,19 +870,20 @@ mod tests {
             refresh: false,
         };
         assert_eq!(prepare_target(&t, &m).unwrap(), Resume::Same);
-        // Stessa libreria, manifesto più nuovo: si riprende.
+        // Same library, newer manifest: resume.
         let newer = WorkMarker {
             library_id: "lib".into(),
             seq: 7,
             refresh: false,
         };
         assert_eq!(prepare_target(&t, &newer).unwrap(), Resume::Newer);
-        // Interrotto prima di aver aggiornato catalogo e copie di lavoro:
-        // la ripresa li aggiorna ancora.
+        // Interrupted before updating the catalog and working copies: the
+        // resume still updates them.
         assert_eq!(prepare_target(&t, &newer).unwrap(), Resume::Newer);
         write_marker(&t.join(WORK_DIR), &newer).unwrap();
         assert_eq!(prepare_target(&t, &newer).unwrap(), Resume::Same);
-        // Un'altra libreria no.
+        // Another library: no.
+
         let other = WorkMarker {
             library_id: "altra".into(),
             seq: 7,

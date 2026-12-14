@@ -1,15 +1,15 @@
-//! Una libreria è una cartella autosufficiente (spostabile su un disco esterno):
+//! A library is a self-contained folder (it can be moved to an external disk):
 //!
 //! ```text
 //! Foto.photoapp/
-//!   library.db          catalogo SQLite
-//!   originals/ab/<hash> originali (eventualmente compressi lossless)
-//!   cache/thumbs/…      miniature, rigenerabili
-//!   cache/previews/…    anteprime grandi, rigenerabili
-//!   edits/<id>/…        copie di lavoro e file di modifiche degli editor esterni
-//!   backups/            copie del solo catalogo (mai originali né cache)
-//!   logs/               registri di import, verifiche e app
-//!   library.lock        chi ha la libreria aperta (pid e computer)
+//!   library.db          SQLite catalog
+//!   originals/ab/<hash> originals (possibly losslessly compressed)
+//!   cache/thumbs/…      thumbnails, regenerable
+//!   cache/previews/…    large previews, regenerable
+//!   edits/<id>/…        working copies and edit files of external editors
+//!   backups/            copies of the catalog only (never originals or cache)
+//!   logs/               import, verification and app logs
+//!   library.lock        who has the library open (pid and computer)
 //! ```
 
 use crate::auto;
@@ -29,60 +29,59 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuar
 
 pub struct Library {
     pub root: PathBuf,
-    /// Connessioni di sola lettura per le richieste dell'interfaccia.
-    /// Dichiarate prima di `db`, quindi chiuse prima: l'ultima connessione a
-    /// chiudersi è quella di scrittura, che riporta il WAL nel catalogo e
-    /// toglie `-wal` e `-shm` (una di sola lettura non può farlo).
+    /// Read-only connections for UI requests.
+    /// Declared before `db`, hence closed first: the last connection to
+    /// close is the write one, which checkpoints the WAL into the catalog and
+    /// removes `-wal` and `-shm` (a read-only one cannot do that).
     readers: Vec<Mutex<Db>>,
-    /// Unica connessione di scrittura.
+    /// The only write connection.
     db: Mutex<Db>,
     pub store: BlobStore,
-    /// Import (condiviso) ed eliminazione definitiva (esclusiva) non si
-    /// sovrappongono: un import che trova un originale già presente non deve
-    /// vederselo cancellare da un purge prima di aver scritto il catalogo.
+    /// Import (shared) and permanent deletion (exclusive) do not overlap:
+    /// an import that finds an original already present must not see it
+    /// deleted by a purge before it has written the catalog.
     store_gate: RwLock<()>,
-    /// Anteprime grandi create da quando la libreria è aperta: ogni tanto
-    /// si controlla lo spazio della loro cache.
+    /// Large previews created since the library was opened: every so often
+    /// the size of their cache is checked.
     previews_made: AtomicUsize,
-    /// Righe scritte dalla connessione di scrittura fino all'ultimo backup
-    /// automatico (o all'apertura): se il contatore è cresciuto il catalogo è
-    /// cambiato.
+    /// Rows written by the write connection up to the last automatic backup
+    /// (or to opening): if the counter has grown, the catalog has changed.
     changes_mark: AtomicU64,
-    /// Stato del raggruppamento dei volti tenuto tra un'analisi e l'altra
-    /// (con il contatore delle modifiche alle persone a cui vale): i volti
-    /// senza persona non si riconfrontano tutti tra loro a ogni import.
+    /// Face clustering state kept between one analysis and the next (with
+    /// the people-change counter it is valid for): faces without a person are
+    /// not all compared with each other again at every import.
     face_cluster: Mutex<Option<(u64, faces::Clusterer)>>,
-    /// Volti eliminati mentre un'analisi tiene il raggruppamento fuori da
-    /// `face_cluster` (`Some` per tutta l'analisi): l'analisi li toglie dal
-    /// suo raggruppamento a ogni blocco e prima di rimetterlo in cache. Si
-    /// prende sempre dopo `face_cluster`, mai al contrario.
+    /// Faces deleted while an analysis holds the clustering outside
+    /// `face_cluster` (`Some` for the whole analysis): the analysis removes
+    /// them from its clustering at every batch and before putting it back in
+    /// the cache. Always taken after `face_cluster`, never the other way
+    /// round.
     face_forget_pending: Mutex<Option<Vec<crate::db::RemovedFace>>>,
-    /// Blocco della libreria (un solo processo alla volta), condiviso tra
-    /// le aperture nello stesso processo. Dichiarato dopo le connessioni:
-    /// l'istanza smette di contare tra quelle in vita (vedi
-    /// `LibraryLock::live`) solo dopo averle chiuse tutte.
+    /// Library lock (one process at a time), shared between the openings in
+    /// the same process. Declared after the connections: the instance stops
+    /// counting among the live ones (see `LibraryLock::live`) only after
+    /// closing all of them.
     lock: LiveLock,
-    /// Un backup del catalogo alla volta (automatico, prima di un import,
-    /// manuale): due `VACUUM INTO` insieme raddoppiano lavoro e spazio.
+    /// One catalog backup at a time (automatic, before an import, manual):
+    /// two `VACUUM INTO` together double the work and the space.
     backup_gate: Mutex<()>,
-    /// La libreria sta per essere chiusa o il suo catalogo sostituito
-    /// (ripristino di un backup): la manutenzione ancora in corso su questa
-    /// istanza non deve più eliminare, pulire né fare backup.
+    /// The library is about to be closed or its catalog replaced (restore of
+    /// a backup): maintenance still running on this instance must no longer
+    /// delete, clean up or back up.
     closed: AtomicBool,
-    /// Generazione del catalogo all'apertura (vedi `catalog_generation`):
-    /// se nel frattempo è stato sostituito, alla chiusura non si scrive nulla.
+    /// Catalog generation at opening (see `catalog_generation`): if it has
+    /// been replaced in the meantime, nothing is written at closing.
     generation: u64,
-    /// Istanza lasciata andare (chiusura non riuscita in tempo, al suo posto
-    /// ne è stata aperta un'altra sulla stessa cartella): alla fine non
-    /// chiude la sessione, che ora è di quella nuova.
+    /// Instance let go (closing did not finish in time, another one was
+    /// opened on the same folder in its place): at the end it does not close
+    /// the session, which now belongs to the new one.
     abandoned: AtomicBool,
-    /// Valore casuale scelto all'apertura (vedi `catalog_mark`).
+    /// Random value chosen at opening (see `catalog_mark`).
     session: u64,
 }
 
-/// Fine di un'analisi dei volti, comunque vada: i volti eliminati non si
-/// accumulano più (il raggruppamento non rimesso in cache si ricostruisce
-/// dal catalogo).
+/// End of a face analysis, however it goes: deleted faces no longer pile up
+/// (a clustering not put back in the cache is rebuilt from the catalog).
 struct PendingForgetGuard<'a>(&'a Library);
 
 impl Drop for PendingForgetGuard<'_> {
@@ -91,89 +90,89 @@ impl Drop for PendingForgetGuard<'_> {
     }
 }
 
-/// File su disco con i byte originali; se temporaneo viene cancellato al drop.
+/// File on disk with the original bytes; if temporary it is deleted on drop.
 pub struct Materialized {
     pub path: PathBuf,
     _tmp: Option<tempfile::TempPath>,
 }
 
-/// Spazio massimo della cache delle anteprime grandi (si rigenerano).
+/// Maximum size of the large preview cache (they are regenerated).
 pub const PREVIEW_CACHE_MAX: u64 = 2 * 1024 * 1024 * 1024;
 
-/// Elementi eliminati per volta svuotando il cestino (vedi `empty_trash`).
+/// Items deleted per batch when emptying the trash (see `empty_trash`).
 const EMPTY_TRASH_BATCH: usize = 500;
 
-/// Ogni quante anteprime nuove si controlla lo spazio della loro cache.
+/// After how many new previews the size of their cache is checked.
 const PREVIEW_TRIM_EVERY: usize = 200;
 
-/// Lato lungo dell'immagine su cui si calcola il miglioramento automatico
-/// quando manca la miniatura di base: basta per le statistiche.
+/// Long side of the image the auto enhancement is computed on when the base
+/// thumbnail is missing: enough for the statistics.
 const AUTO_SIZE: u32 = 768;
 
-/// Resoconto del miglioramento automatico di più elementi.
+/// Report of the auto enhancement of several items.
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct AutoReport {
     pub total: usize,
     pub done: usize,
-    /// Video, che non hanno regolazioni.
+    /// Videos, which have no adjustments.
     pub skipped: usize,
     pub failed: usize,
-    /// I primi errori (al massimo 100), con il nome del file.
+    /// The first errors (at most 100), with the file name.
     pub errors: Vec<String>,
     pub cancelled: bool,
 }
 
-/// Copie di lavoro degli editor esterni non toccate da così tanto vengono
-/// tolte (si ricreano dall'originale quando servono; vedi
-/// `Library::expire_edit_copies` per cosa resta).
+/// External editor working copies untouched for this long are removed (they
+/// are recreated from the original when needed; see
+/// `Library::expire_edit_copies` for what stays).
 pub const EDIT_COPY_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(14 * 86_400);
 
-/// File temporanei più vecchi di così sono resti di operazioni interrotte.
+/// Temporary files older than this are leftovers of interrupted operations.
 const STALE_TEMP_SECS: u64 = 3600;
 
-/// Etichetta del backup fatto prima del ripristino di un altro (nome dei
-/// file su disco: non va cambiata).
+/// Label of the backup made before restoring another one (name of files on
+/// disk: must not change).
 const BACKUP_BEFORE_RESTORE: &str = "prima-del-ripristino";
 
-/// Ogni quanto si fa il backup automatico del catalogo (se è cambiato).
+/// How often the automatic catalog backup is made (if it has changed).
 pub const AUTO_BACKUP_EVERY: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
 
-/// Chiavi in `meta`: il catalogo è cambiato dopo l'ultimo backup automatico
-/// ("1"/"0"); una sessione è aperta ("1" all'apertura, "0" alla chiusura:
-/// se all'apertura vale ancora "1" l'app si è chiusa male).
+/// Keys in `meta`: the catalog changed after the last automatic backup
+/// ("1"/"0"); a session is open ("1" at opening, "0" at closing: if it is
+/// still "1" at opening, the app did not shut down cleanly).
 const META_CHANGED: &str = "changed_since_auto_backup";
 const META_SESSION: &str = "session_open";
 
-/// Oltre questa memoria lo stato del raggruppamento dei volti non si tiene
-/// tra un'analisi e l'altra (si ricostruisce dal catalogo).
+/// Above this memory the face clustering state is not kept between one
+/// analysis and the next (it is rebuilt from the catalog).
 const FACE_CACHE_MAX_BYTES: usize = 200 * 1024 * 1024;
 
-/// Chiavi in `meta` sui backup automatici non riusciti: l'ultimo errore e
-/// quanti di fila. L'età dell'ultimo riuscito si legge dai file nella
-/// cartella dei backup (vedi `newest_auto_backup_age`).
+/// Keys in `meta` about failed automatic backups: the last error and how
+/// many in a row. The age of the last successful one is read from the files
+/// in the backup folder (see `newest_auto_backup_age`).
 const META_AUTO_BACKUP_ERROR: &str = "auto_backup_error";
 const META_AUTO_BACKUP_FAILURES: &str = "auto_backup_failures";
 
-/// Senza un backup automatico riuscito da più di così, e con backup falliti,
-/// l'interfaccia avvisa.
+/// With no successful automatic backup for longer than this, and with failed
+/// backups, the UI warns.
 pub const AUTO_BACKUP_WARN_AFTER: std::time::Duration = std::time::Duration::from_secs(3 * 86_400);
 
-/// Generazioni dei cataloghi aperti in questo processo, per cartella della
-/// libreria: il ripristino di un backup la fa avanzare, così un'istanza
-/// vecchia ancora in vita sa che il file non è più il suo.
+/// Generations of the catalogs open in this process, per library folder:
+/// restoring a backup advances it, so an old instance still alive knows the
+/// file is no longer its own.
 static CATALOG_GENERATIONS: Mutex<Vec<(PathBuf, u64)>> = Mutex::new(Vec::new());
 
 fn catalog_key(root: &Path) -> PathBuf {
     root.canonicalize().unwrap_or_else(|_| root.to_path_buf())
 }
 
-/// Segno nella cache: miniature e ritagli dei volti rotti dalla 0.1.4 alla
-/// 0.1.5 già tolti. Il nome cambia se cambia ciò che la pulizia toglie.
+/// Marker in the cache: thumbnails and face crops broken from 0.1.4 to 0.1.5
+/// already removed. The name changes if what the cleanup removes changes.
 const THUMB_FIX_MARKER: &str = "cache/.thumbs-huffman-fix-2";
 
-/// Nome di una miniatura derivata, da togliere nella pulizia una tantum:
-/// `<hash>-<versione>.jpg` (con regolazioni) e, se `all`, anche
-/// `<hash>.jpg`. Il filtro è stretto: niente che l'app non abbia scritto.
+/// Name of a derived thumbnail, to remove in the one-off cleanup:
+/// `<hash>-<version>.jpg` (with adjustments) and, if `all`, also
+/// `<hash>.jpg`. The filter is strict: nothing the app did not write.
 fn is_thumb_derivative(name: &str, all: bool) -> bool {
     let Some(stem) = name.strip_suffix(".jpg") else {
         return false;
@@ -188,26 +187,26 @@ fn is_thumb_derivative(name: &str, all: bool) -> bool {
     }
 }
 
-/// Toglie, una volta sola, ciò che le versioni dalla 0.1.4 alla 0.1.5
-/// ricavavano rileggendo miniature con il decodificatore di `image` (righe
-/// verdi): miniature con regolazioni (`<hash>-<versione>.jpg`), tutte le
-/// miniature piccole (a volte ricavate dalla normale) e i ritagli dei volti.
-/// Si rigenerano quando servono. Le miniature normali di base restano: il
-/// loro contenuto è corretto. Tocca solo la cache, mai originali o
-/// catalogo, e non segue collegamenti simbolici.
+/// Removes, once only, what versions 0.1.4 to 0.1.5 derived by re-reading
+/// thumbnails with the `image` decoder (green lines): thumbnails with
+/// adjustments (`<hash>-<version>.jpg`), all small thumbnails (sometimes
+/// derived from the normal one) and face crops. They are regenerated when
+/// needed. Normal base thumbnails stay: their content is correct. Touches
+/// only the cache, never originals or catalog, and does not follow symbolic
+/// links.
 fn drop_unreadable_thumb_derivatives(root: &Path) {
     let marker = root.join(THUMB_FIX_MARKER);
     if marker.exists() {
         return;
     }
     let mut ok = true;
-    // Errori di lettura: la cartella che manca va bene, il resto no (si
-    // riprova alla prossima apertura invece di scrivere il segno).
+    // Read errors: a missing folder is fine, the rest is not (retried at the
+    // next opening instead of writing the marker).
     let mut read = |p: &Path| match std::fs::read_dir(p) {
         Ok(it) => it.filter_map(|e| e.map_err(|_| ok = false).ok()).collect::<Vec<_>>(),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(e) => {
-            log::warn!("cache delle miniature non letta ({}): {e}", p.display());
+            log::warn!("thumbnail cache not read ({}): {e}", p.display());
             ok = false;
             Vec::new()
         }
@@ -215,8 +214,8 @@ fn drop_unreadable_thumb_derivatives(root: &Path) {
     let mut doomed = Vec::new();
     for (cache, all) in [("cache/thumbs", false), ("cache/thumbs-s", true)] {
         let dir = root.join(cache);
-        // `symlink_metadata` e `DirEntry::file_type` non seguono i
-        // collegamenti: una cartella collegata altrove non si tocca.
+        // `symlink_metadata` and `DirEntry::file_type` do not follow links:
+        // a folder linked elsewhere is not touched.
         if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
             continue;
         }
@@ -241,26 +240,26 @@ fn drop_unreadable_thumb_derivatives(root: &Path) {
         }
     }
     if failed > 0 {
-        log::warn!("{failed} miniature da rigenerare non tolte");
+        log::warn!("{failed} thumbnails to regenerate not removed");
         ok = false;
     }
     match std::fs::remove_dir_all(root.join("cache/faces")) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => {
-            log::warn!("ritagli dei volti non tolti: {e}");
+            log::warn!("face crops not removed: {e}");
             ok = false;
         }
     }
-    // Se qualcosa non si è tolto si riprova alla prossima apertura.
+    // If something was not removed, retry at the next opening.
     if ok {
         if let Err(e) = std::fs::write(&marker, b"") {
-            log::warn!("segno della pulizia delle miniature non scritto: {e}");
+            log::warn!("thumbnail cleanup marker not written: {e}");
         }
     }
 }
 
-/// Generazione attuale del catalogo di `root`.
+/// Current generation of the catalog of `root`.
 fn catalog_generation(root: &Path) -> u64 {
     let key = catalog_key(root);
     let g = CATALOG_GENERATIONS
@@ -269,7 +268,7 @@ fn catalog_generation(root: &Path) -> u64 {
     g.iter().find(|(k, _)| *k == key).map_or(0, |(_, v)| *v)
 }
 
-/// Il catalogo di `root` è stato sostituito.
+/// The catalog of `root` has been replaced.
 fn bump_catalog_generation(root: &Path) {
     let key = catalog_key(root);
     let mut g = CATALOG_GENERATIONS
@@ -281,9 +280,9 @@ fn bump_catalog_generation(root: &Path) {
     }
 }
 
-/// Miniatura della cache già pronta. Se c'è ma non si legge (file troncato
-/// da un arresto, formato inatteso) si toglie, così si rigenera invece di
-/// fallire a ogni richiesta: è solo cache.
+/// Cached thumbnail already available. If it exists but cannot be read (file
+/// truncated by a crash, unexpected format) it is removed, so it is
+/// regenerated instead of failing at every request: it is only cache.
 fn open_cached_or_drop(p: &Path) -> Option<image::DynamicImage> {
     if !thumbs::usable(p) {
         return None;
@@ -291,7 +290,7 @@ fn open_cached_or_drop(p: &Path) -> Option<image::DynamicImage> {
     match thumbs::open_cached(p) {
         Ok(img) => Some(img),
         Err(e) => {
-            log::warn!("miniatura illeggibile {}, si rifà: {e:#}", p.display());
+            log::warn!("unreadable thumbnail {}, redoing it: {e:#}", p.display());
             let _ = std::fs::remove_file(p);
             None
         }
@@ -302,42 +301,43 @@ impl Library {
     pub fn open(root: impl Into<PathBuf>) -> Result<Self> {
         let root = root.into();
         std::fs::create_dir_all(root.join("cache"))?;
-        // Prima di tutto il blocco: un altro processo potrebbe lavorarci.
-        // Da qui l'istanza conta tra quelle in vita (vedi `LibraryLock::live`);
-        // se l'apertura non riesce smette di contare quando `lock` si chiude.
+        // The lock first of all: another process might be working on it.
+        // From here the instance counts among the live ones (see
+        // `LibraryLock::live`); if opening fails it stops counting when
+        // `lock` is closed.
         let lock = LibraryLock::acquire(&root)?;
-        // File preparati per condividere (copie di foto dell'utente): tolti
-        // alla prossima apertura della libreria; ogni condivisione toglie
-        // anche quelli di più di un'ora prima (vedi `share.rs` dell'app).
+        // Files prepared for sharing (copies of the user's photos): removed
+        // at the next opening of the library; every share also removes those
+        // older than one hour (see the app's `share.rs`).
         match std::fs::remove_dir_all(root.join("cache").join("share")) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => log::warn!("cartella delle condivisioni non svuotata: {e}"),
+            Err(e) => log::warn!("share folder not emptied: {e}"),
         }
-        // Generazione letta subito, prima di aprire il catalogo: un ripristino
-        // che lo sostituisce da qui in poi la fa avanzare, e questa istanza
-        // lo saprà (vedi `is_closed`).
+        // Generation read right away, before opening the catalog: a restore
+        // that replaces it from here on advances it, and this instance will
+        // know (see `is_closed`).
         let generation = catalog_generation(&root);
         let path = root.join("library.db");
-        // Una copia di sicurezza ancora senza catalogo (primo giro non
-        // finito) non si apre: diventerebbe una libreria vuota con gli
-        // originali sparsi.
+        // A backup copy still without a catalog (first run not finished) is
+        // not opened: it would become an empty library with scattered
+        // originals.
         if root.join(BACKUP_MARKER).exists() && !path.exists() {
             anyhow::bail!("{}", tr!(BackupMirrorIncomplete));
         }
-        // Dopo il rifiuto qui sopra: una copia che non si apre resta com'è.
+        // After the refusal above: a copy that is not opened stays as it is.
         drop_unreadable_thumb_derivatives(&root);
         let db = Db::open(&path).context(tr!(OpeningCatalog))?;
         detach_backup_mirror(&root, &db)?;
-        // Prima di ogni altra attività (nessun lettore ancora aperto): un
-        // catalogo con molto spazio libero dopo grandi eliminazioni si compatta.
+        // Before any other activity (no reader open yet): a catalog with a
+        // lot of free space after large deletions is compacted.
         match db.vacuum_if_fragmented() {
-            Ok(true) => log::info!("catalogo compattato"),
+            Ok(true) => log::info!("catalog compacted"),
             Ok(false) => {}
-            Err(e) => log::warn!("compattazione del catalogo non riuscita: {e:#}"),
+            Err(e) => log::warn!("catalog compaction failed: {e:#}"),
         }
-        // Chiusura mancata la volta scorsa: le modifiche di quella sessione
-        // non sono state contate, si considera il catalogo cambiato.
+        // Missed closing last time: the changes of that session were not
+        // counted, the catalog is considered changed.
         if db.meta_get(META_SESSION)?.as_deref() == Some("1") {
             db.meta_set(META_CHANGED, "1")?;
         }
@@ -363,26 +363,26 @@ impl Library {
             generation,
             abandoned: AtomicBool::new(false),
             session: {
-                // Casuale per ogni apertura (vedi `catalog_mark`).
+                // Random for every opening (see `catalog_mark`).
                 use std::hash::{BuildHasher, Hasher};
                 std::collections::hash_map::RandomState::new().build_hasher().finish()
             },
         })
     }
 
-    /// Impronta dello stato del catalogo: cambia a ogni scrittura fatta da
-    /// questa istanza (e a ogni apertura). Due valori uguali vogliono dire
-    /// catalogo non cambiato nel frattempo; scritture di altri processi
-    /// sulla stessa libreria non si vedono (non ce ne sono: vedi `lock`).
+    /// Fingerprint of the catalog state: changes at every write made by this
+    /// instance (and at every opening). Two equal values mean the catalog has
+    /// not changed in the meantime; writes by other processes on the same
+    /// library are not seen (there are none: see `lock`).
     pub fn catalog_mark(&self) -> String {
         format!("{:016x}:{}", self.session, self.db().total_changes())
     }
 
-    /// Lavori da fare dopo l'apertura, da chiamare in background (l'apertura
-    /// resta rapida, anche all'avvio dell'app): copie di lavoro spostate da
-    /// `cache/edit` (vedi `migrate_edit_dir`) e originali eliminati rimasti
-    /// sul disco (vedi `retry_pending_deletes`). Niente se la libreria è
-    /// già in chiusura. Restituisce gli originali cancellati.
+    /// Work to do after opening, to call in the background (opening stays
+    /// fast, also at app startup): working copies moved from `cache/edit`
+    /// (see `migrate_edit_dir`) and deleted originals left on disk (see
+    /// `retry_pending_deletes`). Nothing if the library is already closing.
+    /// Returns the deleted originals.
     pub fn after_open_maintenance(&self) -> usize {
         if self.is_closed() {
             return 0;
@@ -393,34 +393,33 @@ impl Library {
         }
         let n = self.retry_pending_deletes();
         if n > 0 {
-            log::info!("{n} originali eliminati rimasti sul disco cancellati");
+            log::info!("{n} deleted originals left on disk removed");
         }
         n
     }
 
-    /// Lascia andare questa istanza (vedi `abandoned`): la chiude e alla
-    /// fine non scrive più la chiusura della sessione.
+    /// Lets this instance go (see `abandoned`): closes it, and at the end it
+    /// no longer writes the session closing.
     pub fn abandon(&self) {
         self.abandoned.store(true, Ordering::SeqCst);
         self.close();
     }
 
-    /// Cartella delle copie di lavoro per gli editor esterni e dei loro file
-    /// di modifiche (fuori da `cache/`, che resta tutta rigenerabile).
+    /// Folder of the working copies for external editors and their edit
+    /// files (outside `cache/`, which stays fully regenerable).
     pub fn edits_dir(&self) -> PathBuf {
         self.root.join("edits")
     }
 
-    /// Il catalogo è cambiato dopo l'ultimo backup automatico?
+    /// Has the catalog changed after the last automatic backup?
     fn changed_since_auto_backup(&self) -> bool {
         let db = self.db();
         db.meta_get(META_CHANGED).ok().flatten().as_deref() != Some("0")
             || db.total_changes() > self.changes_mark.load(Ordering::SeqCst)
     }
 
-    /// Età del backup automatico più recente (`None` se non ce n'è). Un
-    /// backup con la data nel futuro (orologio spostato) non conta come
-    /// recente.
+    /// Age of the most recent automatic backup (`None` if there is none). A
+    /// backup dated in the future (clock moved) does not count as recent.
     fn newest_auto_backup_age(&self) -> Option<std::time::Duration> {
         let dir = crate::db::backup_dir(&self.db_path());
         let suffix = format!("-{}.db", crate::db::AUTO_BACKUP_LABEL);
@@ -436,30 +435,30 @@ impl Library {
             .min()
     }
 
-    /// C'è un backup automatico delle ultime 24 ore e da allora il catalogo
-    /// non è cambiato: il backup prima di un import piccolo si può saltare
-    /// (vedi `import::ImportGuard`).
+    /// There is an automatic backup from the last 24 hours and the catalog
+    /// has not changed since: the backup before a small import can be skipped
+    /// (see `import::ImportGuard`).
     pub fn recent_auto_backup(&self) -> bool {
         self.newest_auto_backup_age()
             .is_some_and(|a| a < AUTO_BACKUP_EVERY)
             && !self.changed_since_auto_backup()
     }
 
-    /// Copia del catalogo nella cartella dei backup, uno alla volta (vedi
-    /// `backup_gate`), su una connessione propria: l'interfaccia non aspetta.
+    /// Copy of the catalog into the backup folder, one at a time (see
+    /// `backup_gate`), on its own connection: the UI does not wait.
     pub fn backup_catalog(&self, label: &str) -> Result<PathBuf> {
         let _gate = self.backup_gate.lock().unwrap_or_else(|e| e.into_inner());
         let path = self.db_path();
         Db::open_reader(&path)?.backup(&path, label)
     }
 
-    /// Copia coerente del catalogo in `dest` (che non deve esistere), per la
-    /// copia di sicurezza: `VACUUM INTO` da una connessione propria di sola
-    /// lettura, poi controllo di integrità della copia. Una copia che non lo
-    /// supera viene tolta e il giro si ferma: mai mandare altrove un catalogo
-    /// rovinato. Uno alla volta con gli altri backup (vedi `backup_gate`).
+    /// Consistent copy of the catalog into `dest` (which must not exist), for
+    /// the backup copy: `VACUUM INTO` from its own read-only connection, then
+    /// an integrity check of the copy. A copy that fails it is removed and
+    /// the run stops: never send a damaged catalog elsewhere. One at a time
+    /// with the other backups (see `backup_gate`).
     pub fn snapshot_catalog(&self, dest: &Path) -> Result<()> {
-        anyhow::ensure!(!dest.exists(), "{} esiste già", dest.display());
+        anyhow::ensure!(!dest.exists(), "{} already exists", dest.display());
         let _gate = self.backup_gate.lock().unwrap_or_else(|e| e.into_inner());
         let src = Db::open_reader(&self.db_path())?;
         if let Err(e) = src.vacuum_into(dest) {
@@ -474,21 +473,21 @@ impl Library {
         Ok(())
     }
 
-    /// Da tenere mentre si leggono originali fuori da un import (copia di
-    /// sicurezza): nessuna eliminazione definitiva li cancella nel mentre.
+    /// To hold while reading originals outside an import (backup copy): no
+    /// permanent deletion removes them in the meantime.
     pub fn store_read_guard(&self) -> RwLockReadGuard<'_, ()> {
         self.store_gate.read().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Backup automatico del **solo catalogo** (`library.db`, copiato con
-    /// `VACUUM INTO`): mai originali né cache, che restano dove sono. Si fa
-    /// se l'ultimo ha più di 24 ore (o non c'è) e il catalogo da allora è
-    /// cambiato: una libreria che nessuno tocca non accumula copie. Si salta
-    /// se un altro backup è in corso (es. quello prima di un import) o se la
-    /// libreria si sta chiudendo. Se ne tengono 3 (`AUTO_BACKUPS_KEPT`).
-    /// Gli esiti (errore, quanti falliti di fila) restano nel catalogo, per
-    /// l'avviso nell'interfaccia (vedi `auto_backup_warning`). Restituisce il
-    /// backup creato.
+    /// Automatic backup of the **catalog only** (`library.db`, copied with
+    /// `VACUUM INTO`): never originals or cache, which stay where they are.
+    /// Made if the last one is older than 24 hours (or there is none) and the
+    /// catalog has changed since: a library nobody touches does not pile up
+    /// copies. Skipped if another backup is running (e.g. the one before an
+    /// import) or if the library is closing. 3 are kept
+    /// (`AUTO_BACKUPS_KEPT`). The outcomes (error, how many failed in a row)
+    /// stay in the catalog, for the warning in the UI (see
+    /// `auto_backup_warning`). Returns the backup created.
     pub fn auto_backup_if_due(&self) -> Result<Option<PathBuf>> {
         if self.is_closed() {
             return Ok(None);
@@ -512,8 +511,8 @@ impl Library {
                 return Err(e);
             }
         };
-        // Il segno "non cambiato" vale per ciò che c'era prima della copia:
-        // quanto scritto nel frattempo resta contato come cambiamento.
+        // The "not changed" mark applies to what was there before the copy:
+        // whatever was written in the meantime still counts as a change.
         let db = self.db();
         let pre = db.total_changes();
         db.meta_set(META_CHANGED, "0")?;
@@ -524,7 +523,7 @@ impl Library {
         Ok(Some(made))
     }
 
-    /// Ricorda nel catalogo un backup automatico non riuscito.
+    /// Records a failed automatic backup in the catalog.
     fn note_auto_backup_failure(&self, e: &anyhow::Error) {
         let db = self.db();
         let n: u64 = meta_number(&db, META_AUTO_BACKUP_FAILURES);
@@ -532,13 +531,13 @@ impl Library {
             .meta_set(META_AUTO_BACKUP_FAILURES, &(n + 1).to_string())
             .and_then(|_| db.meta_set(META_AUTO_BACKUP_ERROR, &format!("{e:#}")));
         if let Err(err) = res {
-            log::warn!("esito del backup automatico non registrato: {err:#}");
+            log::warn!("automatic backup outcome not recorded: {err:#}");
         }
     }
 
-    /// Avviso per l'interfaccia: i backup automatici falliscono e non ce n'è
-    /// uno riuscito da più di [`AUTO_BACKUP_WARN_AFTER`]. Il messaggio
-    /// contiene l'ultimo errore.
+    /// Warning for the UI: automatic backups are failing and there has been
+    /// no successful one for longer than [`AUTO_BACKUP_WARN_AFTER`]. The
+    /// message contains the last error.
     pub fn auto_backup_warning(&self) -> Option<String> {
         let db = self.reader();
         let failures: u64 = meta_number(&db, META_AUTO_BACKUP_FAILURES);
@@ -548,7 +547,7 @@ impl Library {
         let error = match db.meta_get(META_AUTO_BACKUP_ERROR) {
             Ok(v) => v.unwrap_or_default(),
             Err(e) => {
-                log::warn!("ultimo errore dei backup automatici non letto: {e:#}");
+                log::warn!("last automatic backup error not read: {e:#}");
                 String::new()
             }
         };
@@ -562,24 +561,23 @@ impl Library {
         Some(tr!(AutoBackupFailing, count = failures, error = error))
     }
 
-    /// Avviso per l'interfaccia se il file system della libreria non sa
-    /// bloccare i file (alcuni dischi di rete): due computer potrebbero
-    /// aprirla insieme.
+    /// Warning for the UI if the library's file system cannot lock files
+    /// (some network disks): two computers might open it together.
     pub fn lock_warning(&self) -> Option<String> {
         self.lock.warning.clone()
     }
 
-    /// Riprova a cancellare gli originali eliminati il cui file non si era
-    /// potuto togliere (Windows: file aperto da un altro programma). Un
-    /// contenuto che il catalogo conosce (reimportato nel frattempo, o un
-    /// backup ripristinato che lo usa ancora) non si tocca mai: si dimentica
-    /// solo la richiesta. Se il catalogo non risponde, la richiesta resta e
-    /// il file pure. Restituisce i file tolti.
+    /// Retries deleting removed originals whose file could not be deleted
+    /// (Windows: file open in another program). Content the catalog knows
+    /// (re-imported in the meantime, or a restored backup that still uses
+    /// it) is never touched: only the request is forgotten. If the catalog
+    /// does not answer, the request stays and so does the file. Returns the
+    /// files removed.
     pub fn retry_pending_deletes(&self) -> usize {
         let pending = match self.db().pending_deletes() {
             Ok(p) => p,
             Err(e) => {
-                log::warn!("eliminazioni da riprovare non lette: {e:#}");
+                log::warn!("deletions to retry not read: {e:#}");
                 return 0;
             }
         };
@@ -593,7 +591,7 @@ impl Library {
             let gone = match self.delete_blob_if_unreferenced(&gate, &hash) {
                 Err(e) => {
                     log::warn!(
-                        "originale {hash}: catalogo non leggibile, eliminazione rimandata: {e:#}"
+                        "original {hash}: catalog not readable, deletion postponed: {e:#}"
                     );
                     continue;
                 }
@@ -601,54 +599,53 @@ impl Library {
                     n += 1;
                     true
                 }
-                // Di nuovo in uso (il file resta), già sparito o hash non
-                // valido (mai un percorso): la richiesta si dimentica.
+                // In use again (the file stays), already gone or invalid hash
+                // (never a path): the request is forgotten.
                 Ok(BlobDelete::Referenced | BlobDelete::Missing | BlobDelete::InvalidHash) => true,
                 Ok(BlobDelete::Retry) => false,
             };
             if gone {
                 if let Err(e) = self.db().remove_pending_delete(&hash) {
-                    log::warn!("eliminazione da riprovare non tolta: {e:#}");
+                    log::warn!("deletion to retry not removed: {e:#}");
                 }
             } else {
                 left += 1;
             }
         }
         if left > 0 {
-            log::warn!("{left} originali eliminati ancora da cancellare: si riproverà");
+            log::warn!("{left} removed originals still to delete: will retry");
         }
         n
     }
 
-    /// Segna la libreria come in chiusura (vedi `closed`). Le connessioni
-    /// al catalogo restano aperte finché l'istanza vive: per questo un
-    /// ripristino aspetta che non ne resti nessuna (vedi `restore_backup`).
+    /// Marks the library as closing (see `closed`). The connections to the
+    /// catalog stay open as long as the instance lives: this is why a restore
+    /// waits until none is left (see `restore_backup`).
     pub fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
     }
 
-    /// La libreria è in chiusura o il suo catalogo è stato sostituito.
+    /// The library is closing or its catalog has been replaced.
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::SeqCst) || catalog_generation(&self.root) != self.generation
     }
 
-    /// Chiude la sessione nel catalogo (le modifiche di questa sessione
-    /// contano per il prossimo backup automatico; la sessione risulta chiusa
-    /// bene). Va chiamata anche all'uscita dell'app, che può terminare il
-    /// processo senza far girare `Drop`. Prima si scrive "catalogo
-    /// cambiato": se non riesce, la sessione resta aperta, così la prossima
-    /// apertura lo considera cambiato comunque. Niente se il catalogo è
-    /// stato sostituito da un ripristino.
+    /// Closes the session in the catalog (the changes of this session count
+    /// for the next automatic backup; the session is recorded as cleanly
+    /// closed). Must also be called at app exit, which may end the process
+    /// without running `Drop`. "Catalog changed" is written first: if that
+    /// fails, the session stays open, so the next opening considers it
+    /// changed anyway. Nothing if the catalog was replaced by a restore.
     pub fn close_session(&self) {
         if catalog_generation(&self.root) != self.generation
             || self.abandoned.load(Ordering::SeqCst)
         {
             return;
         }
-        // File system senza blocchi: il file di blocco si svuota, così la
-        // prossima apertura non avvisa di un'altra istanza che non c'è più.
-        // Solo se nessun'altra istanza di questo processo è ancora in vita
-        // (questa conta finché non è chiusa del tutto).
+        // File system without locks: the lock file is emptied, so the next
+        // opening does not warn about another instance that no longer exists.
+        // Only if no other instance of this process is still alive (this one
+        // counts until it is fully closed).
         if self.lock.live.load(Ordering::SeqCst) <= 1 {
             self.lock.clear_if_unlocked();
         }
@@ -656,15 +653,15 @@ impl Library {
         if db.total_changes() > self.changes_mark.load(Ordering::SeqCst) {
             if let Err(e) = db.meta_set(META_CHANGED, "1") {
                 log::warn!(
-                    "segno di catalogo cambiato non scritto, la sessione resta aperta: {e:#}"
+                    "catalog-changed mark not written, the session stays open: {e:#}"
                 );
                 return;
             }
         }
         if let Err(e) = db.meta_set(META_SESSION, "0") {
-            log::warn!("chiusura della sessione non scritta: {e:#}");
+            log::warn!("session closing not written: {e:#}");
         }
-        // Il segno appena scritto non conta come cambiamento.
+        // The mark just written does not count as a change.
         self.changes_mark
             .store(db.total_changes(), Ordering::SeqCst);
     }
@@ -673,19 +670,19 @@ impl Library {
         self.root.join("library.db")
     }
 
-    /// Backup disponibili, dal più recente: (nome del file, byte).
+    /// Available backups, most recent first: (file name, bytes).
     pub fn backups(&self) -> Vec<(String, u64)> {
         backups_in(&self.root)
     }
 
-    /// Backup del catalogo della libreria in `root`, senza aprirla (es. un
-    /// catalogo che non si apre più): (nome, byte), dal più recente.
+    /// Catalog backups of the library in `root`, without opening it (e.g. a
+    /// catalog that no longer opens): (name, bytes), most recent first.
     pub fn backups_at(root: &Path) -> Vec<(String, u64)> {
         backups_in(root)
     }
 
-    /// Dati di scatto: per gli elementi importati prima della v2 del catalogo
-    /// vengono letti dal file la prima volta che servono, poi ricordati.
+    /// Shooting data: for items imported before catalog v2 they are read from
+    /// the file the first time they are needed, then remembered.
     pub fn shot_info(&self, a: &AssetDetail) -> Result<crate::db::ShotInfo> {
         if a.exif_read || a.kind == "video" {
             return Ok(a.shot.clone());
@@ -702,38 +699,37 @@ impl Library {
         Ok(s)
     }
 
-    /// Da tenere per tutta la scrittura di un blocco di import.
+    /// To hold for the whole write of an import batch.
     pub(crate) fn import_guard(&self) -> RwLockReadGuard<'_, ()> {
         self.store_gate.read().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Accesso esclusivo all'archivio degli originali: nessun blocco di
-    /// import è a metà (un file scritto o ritrovato ma non ancora
-    /// registrato nel catalogo). Serve per cancellare originali (vedi
+    /// Exclusive access to the originals store: no import batch is halfway
+    /// (a file written or found again but not yet recorded in the catalog).
+    /// Needed to delete originals (see
     /// [`delete_blob_if_unreferenced`](Self::delete_blob_if_unreferenced)).
     pub(crate) fn store_exclusive(&self) -> RwLockWriteGuard<'_, ()> {
         self.store_gate.write().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Unico punto in cui si cancella un file da `originals/`. Con
-    /// l'archivio in mano in modo esclusivo (`_gate`, vedi
-    /// [`store_exclusive`](Self::store_exclusive)) e con la connessione di
-    /// scrittura del catalogo tenuta per tutto il tempo, così nessuno può
-    /// registrare quel contenuto tra il controllo e la cancellazione: il
-    /// file si cancella solo se in quel momento nessuna riga di `blobs` ha
-    /// quell'hash e nessun elemento lo usa come originale o come modifica.
-    /// Se la cancellazione non riesce (Windows: file aperto) la si registra
-    /// per riprovarla alla prossima apertura (vedi
-    /// [`retry_pending_deletes`](Self::retry_pending_deletes)). Un errore
-    /// del catalogo lascia il file dov'è.
+    /// The only place where a file is deleted from `originals/`. With the
+    /// store held exclusively (`_gate`, see
+    /// [`store_exclusive`](Self::store_exclusive)) and with the catalog write
+    /// connection held the whole time, so nobody can record that content
+    /// between the check and the deletion: the file is deleted only if at
+    /// that moment no row of `blobs` has that hash and no item uses it as
+    /// original or as edit. If the deletion fails (Windows: file open) it is
+    /// recorded to retry it at the next opening (see
+    /// [`retry_pending_deletes`](Self::retry_pending_deletes)). A catalog
+    /// error leaves the file where it is.
     pub(crate) fn delete_blob_if_unreferenced(
         &self,
         _gate: &RwLockWriteGuard<'_, ()>,
         hash: &str,
     ) -> Result<BlobDelete> {
-        // Un hash non valido non diventa mai un percorso da cancellare.
+        // An invalid hash never becomes a path to delete.
         if !crate::store::is_valid_hash(hash) {
-            log::warn!("hash non valido, nessun file cancellato: {hash:?}");
+            log::warn!("invalid hash, no file deleted: {hash:?}");
             return Ok(BlobDelete::InvalidHash);
         }
         let db = self.db();
@@ -744,39 +740,38 @@ impl Library {
             Ok(()) => BlobDelete::Deleted,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => BlobDelete::Missing,
             Err(e) => {
-                log::warn!("originale {hash} non cancellato, si riproverà: {e}");
+                log::warn!("original {hash} not deleted, will retry: {e}");
                 if let Err(e) = db.add_pending_delete(hash) {
-                    log::warn!("eliminazione da riprovare non registrata: {e:#}");
+                    log::warn!("deletion to retry not recorded: {e:#}");
                 }
                 BlobDelete::Retry
             }
         })
     }
 
-    /// Contatore per invalidare le immagini in cache nell'interfaccia.
+    /// Counter to invalidate cached images in the UI.
     pub fn cache_gen(&self) -> Result<i64> {
         self.reader().cache_gen()
     }
 
-    /// Rimette un backup al posto del catalogo. Va chiamato a libreria
-    /// chiusa: se in questo processo c'è ancora in vita un'istanza di
-    /// `Library` su questa cartella, anche già chiusa con `close` o lasciata
-    /// andare con `abandon`, il ripristino si rifiuta (libreria occupata).
-    /// Le sue connessioni tengono aperti i file del catalogo: su Windows non
-    /// si potrebbero togliere né sostituire. Il catalogo
-    /// attuale viene conservato tra i backup ("prima-del-ripristino"; se non
-    /// si apre, una sua copia grezza "danneggiato" con WAL e indice). Un
-    /// backup fatto da una versione più nuova di PhotoApp, non leggibile o
-    /// che non è un catalogo si rifiuta prima di toccare nulla. Il backup si
-    /// prepara accanto al catalogo (con il suo WAL, se ne ha uno; date del
-    /// cestino, eliminazioni da riprovare, contatori) e solo alla fine prende
-    /// il posto di `library.db`: un errore prima di quel punto lascia il
-    /// catalogo attuale com'era.
+    /// Puts a backup in place of the catalog. Must be called with the library
+    /// closed: if in this process there is still a live `Library` instance
+    /// on this folder, even one already closed with `close` or let go with
+    /// `abandon`, the restore refuses (library busy). Its connections keep
+    /// the catalog files open: on Windows they could be neither removed nor
+    /// replaced. The current catalog is kept among the backups
+    /// ("prima-del-ripristino"; if it does not open, a raw copy of it
+    /// "danneggiato" with WAL and index). A backup made by a newer version of
+    /// PhotoApp, unreadable or not a catalog is refused before touching
+    /// anything. The backup is prepared next to the catalog (with its WAL, if
+    /// it has one; trash dates, deletions to retry, counters) and only at the
+    /// end takes the place of `library.db`: an error before that point leaves
+    /// the current catalog as it was.
     pub fn restore_backup(root: &Path, name: &str) -> Result<()> {
         let path = root.join("library.db");
         let dir = crate::db::backup_dir(&path);
-        // Solo un backup della cartella dei backup, per nome: niente percorsi
-        // né altri file.
+        // Only a backup from the backup folder, by name: no paths and no
+        // other files.
         if name.contains(['/', '\\']) || !name.starts_with("library-") || !name.ends_with(".db") {
             anyhow::bail!(tr!(InvalidBackup));
         }
@@ -784,18 +779,18 @@ impl Library {
             backups_in(root).iter().any(|(n, _)| n == name),
             tr!(BackupNotFound, name = name)
         );
-        // Mai sotto un altro processo che ha la libreria aperta (anche su un
-        // altro computer, libreria su disco di rete), né sotto un'istanza
-        // ancora in vita in questo processo.
+        // Never under another process that has the library open (even on
+        // another computer, library on a network disk), nor under an instance
+        // still alive in this process.
         let _lock = LibraryLock::acquire_unshared(root)?;
         let src = dir.join(name);
-        // Il backup scelto non si elimina finché il ripristino non è finito:
-        // i backup fatti qui sotto ("prima-del-ripristino", "danneggiato")
-        // fanno pulizia nella loro famiglia, che può essere la sua.
+        // The chosen backup is not deleted until the restore is finished:
+        // the backups made below ("prima-del-ripristino", "danneggiato")
+        // prune their own family, which may be its family.
         let _protected = crate::db::ProtectedBackup::new(&src);
 
-        // Il backup deve essere un catalogo leggibile, e di una versione che
-        // questa app sa aprire, prima di toccare nulla.
+        // The backup must be a readable catalog, of a version this app can
+        // open, before touching anything.
         {
             let b = Db::open_reader(&src)?;
             if b.schema_version()?
@@ -809,41 +804,40 @@ impl Library {
             b.stats().context(tr!(BackupNotCatalog))?;
         }
         std::fs::create_dir_all(&dir)?;
-        // Catalogo, WAL e indice attuali copiati da parte insieme, prima che
-        // qualunque apertura li tocchi: aprendo (e chiudendo) un catalogo
-        // rovinato SQLite può scartare il WAL, e le ultime modifiche possono
-        // essere solo lì.
+        // Current catalog, WAL and index copied aside together, before any
+        // opening touches them: when opening (and closing) a damaged catalog
+        // SQLite may discard the WAL, and the latest changes may be only
+        // there.
         let aside = AsideCopy::make(root, &dir)?;
-        // Il contatore delle cache non deve tornare indietro: le immagini
-        // dell'interfaccia sono in cache per id, e gli id del backup possono
-        // indicare altri elementi.
-        // Anche l'identificativo della libreria resta quello attuale: un
-        // backup fatto prima della 0.1.6 non lo ha (ne riceverebbe uno nuovo
-        // a caso) e le copie di sicurezza, legate a quello attuale, la
-        // rifiuterebbero come un'altra libreria.
+        // The cache counter must not go back: UI images are cached by id, and
+        // the backup's ids may point to other items.
+        // The library identifier also stays the current one: a backup made
+        // before 0.1.6 does not have one (it would get a new random one) and
+        // the backup copies, tied to the current one, would refuse it as
+        // another library.
         let (old_gen, old_id) = if path.exists() {
             match Db::open_reader(&path) {
                 Ok(db) => (
                     db.cache_gen().unwrap_or_else(|e| {
                         log::warn!(
-                            "ripristino: contatore delle cache del catalogo attuale non letto, si riparte da 0: {e:#}"
+                            "restore: cache counter of the current catalog not read, starting from 0: {e:#}"
                         );
                         0
                     }),
                     db.library_id()
-                        .inspect_err(|e| log::warn!("ripristino: identificativo attuale non letto: {e:#}"))
+                        .inspect_err(|e| log::warn!("restore: current identifier not read: {e:#}"))
                         .ok(),
                 ),
                 Err(e) => {
-                    log::warn!("ripristino: catalogo attuale non letto: {e:#}");
+                    log::warn!("restore: current catalog not read: {e:#}");
                     (0, None)
                 }
             }
         } else {
             (0, None)
         };
-        // Catalogo attuale illeggibile (spesso il motivo del ripristino):
-        // l'identificativo dal backup più recente che lo ha.
+        // Current catalog unreadable (often the reason for the restore): the
+        // identifier from the most recent backup that has it.
         let old_id = old_id.or_else(|| {
             backups_in(root).iter().find_map(|(n, _)| {
                 Db::open_reader(&dir.join(n)).ok()?.library_id().ok()
@@ -851,21 +845,22 @@ impl Library {
         });
         if old_id.is_none() {
             log::warn!(
-                "ripristino: identificativo della libreria non trovato, resta quello del backup: le copie di sicurezza potrebbero non riconoscerla"
+                "restore: library identifier not found, the backup's one stays: backup copies might not recognize it"
             );
         }
-        // Il backup, con il suo WAL e il suo indice se ne ha (copia grezza di
-        // un catalogo danneggiato), si prepara accanto al catalogo prima di
-        // fare altri backup: da qui non dipende più dal file scelto.
+        // The backup, with its WAL and index if it has them (raw copy of a
+        // damaged catalog), is prepared next to the catalog before making
+        // other backups: from here on it no longer depends on the chosen
+        // file.
         let tmp = root.join(RESTORE_TEMPS[0]);
         if let Err(e) = prepare_restored(&src, &tmp, old_gen, old_id.as_deref()) {
             remove_restore_temps(root);
             return Err(e);
         }
-        // Il catalogo attuale finisce tra i backup. Se non si apre o non si
-        // copia (rovinato), se ne conserva la copia grezza fatta sopra. Se
-        // invece manca lo spazio per il backup, il ripristino si ferma: il
-        // catalogo attuale non va sostituito senza averlo messo da parte.
+        // The current catalog goes among the backups. If it does not open or
+        // cannot be copied (damaged), the raw copy made above is kept. If
+        // instead there is no space for the backup, the restore stops: the
+        // current catalog must not be replaced without setting it aside.
         if path.exists() {
             let saved = Db::open(&path).and_then(|db| {
                 db.backup(&path, BACKUP_BEFORE_RESTORE)?;
@@ -873,11 +868,11 @@ impl Library {
             });
             match saved {
                 Ok(db) => {
-                    // Tutto il WAL nel file principale prima di toglierlo:
-                    // se più avanti WAL e indice si tolgono ma la rinomina
-                    // non riesce, il catalogo attuale resta intero. Nessun
-                    // altro ha il catalogo aperto (blocco esclusivo), quindi
-                    // deve riuscire; se no ci si ferma qui.
+                    // The whole WAL into the main file before removing it:
+                    // if later WAL and index are removed but the rename
+                    // fails, the current catalog stays whole. Nobody else has
+                    // the catalog open (exclusive lock), so it must succeed;
+                    // otherwise stop here.
                     let done = db.checkpoint_truncate();
                     drop(db);
                     if let Err(e) = done.and_then(|()| ensure_wal_checkpointed(&path)) {
@@ -890,10 +885,10 @@ impl Library {
                         remove_restore_temps(root);
                         return Err(e);
                     }
-                    // Catalogo rovinato: il suo WAL (con le ultime modifiche)
-                    // resta nella copia grezza, sincronizzata sul disco prima
-                    // che WAL e indice si tolgano.
-                    log::warn!("catalogo attuale non apribile, ne resta una copia grezza: {e:#}");
+                    // Damaged catalog: its WAL (with the latest changes)
+                    // stays in the raw copy, synced to disk before WAL and
+                    // index are removed.
+                    log::warn!("current catalog cannot be opened, a raw copy of it stays: {e:#}");
                     if let Err(e) = aside.keep_as_damaged(&dir) {
                         remove_restore_temps(root);
                         return Err(e);
@@ -904,11 +899,11 @@ impl Library {
         }
         install_restored(root, &tmp, &path)?;
         crate::store::sync_dir(root);
-        // I ritagli dei volti sono per id di volto: quelli del backup possono
-        // indicare altri volti. Si rigenerano.
+        // Face crops are per face id: those of the backup may point to other
+        // faces. They are regenerated.
         if let Err(e) = std::fs::remove_dir_all(root.join("cache/faces")) {
             if e.kind() != std::io::ErrorKind::NotFound {
-                log::warn!("ritagli dei volti non tolti dopo il ripristino: {e}");
+                log::warn!("face crops not removed after the restore: {e}");
             }
         }
         Ok(())
@@ -918,7 +913,7 @@ impl Library {
         self.db.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Una connessione di sola lettura libera (o la prima, aspettandola).
+    /// A free read-only connection (or the first one, waiting for it).
     pub fn reader(&self) -> MutexGuard<'_, Db> {
         for r in &self.readers {
             match r.try_lock() {
@@ -930,9 +925,9 @@ impl Library {
         self.readers[0].lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// File in cache per un hash: `<cache>/<primi 2>/<hash>.jpg`. Un hash
-    /// non valido (catalogo manomesso o rovinato) dà un nome fisso dentro la
-    /// cache, mai un percorso altrove.
+    /// Cache file for a hash: `<cache>/<first 2>/<hash>.jpg`. An invalid hash
+    /// (tampered or damaged catalog) gives a fixed name inside the cache,
+    /// never a path elsewhere.
     fn cache_file(&self, cache: &str, hash: &str) -> PathBuf {
         if !crate::store::is_valid_hash(hash) {
             return self.root.join(cache).join("__").join("hash-non-valido.jpg");
@@ -947,8 +942,8 @@ impl Library {
         self.cache_file("cache/thumbs", hash)
     }
 
-    /// Miniatura piccola (lato lungo `thumbs::SMALL_THUMB`): stesso nome della
-    /// normale, in un'altra cartella.
+    /// Small thumbnail (long side `thumbs::SMALL_THUMB`): same name as the
+    /// normal one, in another folder.
     pub fn small_thumb_path(&self, hash: &str) -> PathBuf {
         self.cache_file("cache/thumbs-s", hash)
     }
@@ -963,12 +958,12 @@ impl Library {
             .ok_or_else(|| anyhow!(tr!(AssetNotFound, id = id)))
     }
 
-    /// Codec con cui è salvato un originale (Raw se il catalogo non lo conosce).
+    /// Codec an original is stored with (Raw if the catalog does not know it).
     pub fn codec_of(&self, hash: &str) -> Result<Codec> {
         Ok(self.reader().blob_codec(hash)?.unwrap_or(Codec::Raw))
     }
 
-    /// Rende disponibile l'originale come file (senza copia se non è compresso).
+    /// Makes the original available as a file (no copy if not compressed).
     pub fn materialize(&self, hash: &str, ext: &str) -> Result<Materialized> {
         let codec = self.codec_of(hash)?;
         if codec == Codec::Raw {
@@ -978,8 +973,8 @@ impl Library {
             });
         }
         let data = self.store.read(hash, codec)?;
-        // Estensione dal catalogo (può essere rovinato o manomesso): solo
-        // lettere e cifre, mai separatori nel nome del temporaneo.
+        // Extension from the catalog (it may be damaged or tampered with):
+        // only letters and digits, never separators in the temp file name.
         let ext = crate::export::safe_ext(ext, "bin");
         let mut tmp = tempfile::Builder::new()
             .suffix(&format!(".{ext}"))
@@ -992,11 +987,11 @@ impl Library {
         })
     }
 
-    /// Contenuto da mostrare: la versione modificata se presente, con il suo
-    /// tipo e l'orientamento da applicare (le modifiche sono già raddrizzate).
+    /// Content to show: the edited version if present, with its kind and the
+    /// orientation to apply (edits are already upright).
     fn display(a: &AssetDetail) -> (String, String, Kind, Option<u16>) {
         match (&a.edited_hash, &a.edited_ext) {
-            // Una modifica di un video (render di Apple Foto) è un video.
+            // An edit of a video (Apple Photos render) is a video.
             (Some(h), Some(e)) => {
                 let kind = if crate::meta::VIDEO_EXT.contains(&e.as_str()) {
                     Kind::Video
@@ -1014,8 +1009,8 @@ impl Library {
         }
     }
 
-    /// Contenuto da riprodurre per un video: la versione modificata, se c'è
-    /// ed è un video. (hash, estensione).
+    /// Content to play for a video: the edited version, if there is one and
+    /// it is a video. (hash, extension).
     pub fn playback(&self, id: i64) -> Result<(String, String)> {
         let a = self.asset(id)?;
         let (hash, ext, kind, _) = Self::display(&a);
@@ -1026,9 +1021,9 @@ impl Library {
         })
     }
 
-    /// Percorsi delle miniature di un elemento: quelle "di base" (senza
-    /// regolazioni, per hash) e quelle da mostrare (con le regolazioni, se ci
-    /// sono, con la loro versione nel nome).
+    /// Thumbnail paths of an item: the "base" ones (without adjustments, by
+    /// hash) and the ones to show (with the adjustments, if any, with their
+    /// version in the name).
     fn thumb_set(&self, a: &AssetDetail) -> ThumbSet {
         let (hash, ..) = Self::display(a);
         let base_big = self.thumb_path(&hash);
@@ -1058,20 +1053,20 @@ impl Library {
         }
     }
 
-    /// Miniatura piccola (lato lungo `thumbs::SMALL_THUMB`): per le celle
-    /// piccole della griglia, 4 volte meno pixel.
+    /// Small thumbnail (long side `thumbs::SMALL_THUMB`): for the small grid
+    /// cells, 4 times fewer pixels.
     pub fn thumbnail_small(&self, id: i64) -> Result<PathBuf> {
         self.thumb_for(id, true)
     }
 
-    /// Percorso della miniatura, generandola se manca. Se la foto ha
-    /// regolazioni, la miniatura le riflette.
+    /// Thumbnail path, generating it if missing. If the photo has
+    /// adjustments, the thumbnail reflects them.
     pub fn thumbnail(&self, id: i64) -> Result<PathBuf> {
         self.thumb_for(id, false)
     }
 
-    /// Le due miniature (normale e piccola) nascono sempre insieme, dalla
-    /// stessa immagine in memoria.
+    /// The two thumbnails (normal and small) are always created together, from
+    /// the same image in memory.
     fn thumb_for(&self, id: i64, small: bool) -> Result<PathBuf> {
         let a = self.asset(id)?;
         let t = self.thumb_set(&a);
@@ -1079,8 +1074,8 @@ impl Library {
         if thumbs::usable(want) {
             return Ok(want.clone());
         }
-        // Manca solo la piccola (miniature fatte da versioni precedenti):
-        // si ricava dalla normale.
+        // Only the small one is missing (thumbnails made by earlier
+        // versions): derive it from the normal one.
         if small {
             if let Some(big) = open_cached_or_drop(&t.big) {
                 thumbs::save_small(&big, &t.small)?;
@@ -1090,9 +1085,9 @@ impl Library {
         let base = if let Some(base) = open_cached_or_drop(&t.base_big) {
             base
         } else {
-            // Un file che non si riesce a decodificare (video rotto, formato
-            // senza ffmpeg) non va ritentato a ogni scorrimento: ogni tentativo
-            // può tenere occupato un thread fino al timeout dello strumento.
+            // A file that cannot be decoded (broken video, format without
+            // ffmpeg) must not be retried at every scroll: each attempt may
+            // keep a thread busy until the tool's timeout.
             if thumbs::recently_failed(&t.base_big) {
                 anyhow::bail!(tr!(ThumbUnavailable));
             }
@@ -1113,8 +1108,8 @@ impl Library {
         Ok(want.clone())
     }
 
-    /// Miniature con le regolazioni (dalla miniatura di base già in memoria),
-    /// eliminando quelle di versioni precedenti delle regolazioni.
+    /// Thumbnails with the adjustments (from the base thumbnail already in
+    /// memory), deleting those of earlier versions of the adjustments.
     fn write_adjusted_thumbs(
         &self,
         t: &ThumbSet,
@@ -1127,8 +1122,8 @@ impl Library {
         Ok(())
     }
 
-    /// Elimina le miniature con regolazioni (`<hash>-<versione>.jpg`) di un
-    /// contenuto, tranne quelle in `keep`.
+    /// Deletes the thumbnails with adjustments (`<hash>-<version>.jpg`) of a
+    /// content, except those in `keep`.
     fn remove_adjusted_thumbs(&self, hash: &str, keep: &[&PathBuf]) {
         let prefix = format!("{hash}-");
         for dir in [self.thumb_path(hash), self.small_thumb_path(hash)]
@@ -1145,10 +1140,10 @@ impl Library {
         }
     }
 
-    /// Regolazioni automatiche ("bacchetta magica") per un elemento,
-    /// calcolate sulla stessa immagine da cui parte l'editor, nella parte che
-    /// resta con la geometria `geometry` (rotazione, raddrizzamento,
-    /// ritaglio; luce e colore lì dentro non contano). Non salva niente.
+    /// Automatic adjustments ("magic wand") for an item, computed on the same
+    /// image the editor starts from, in the part that remains with the
+    /// geometry `geometry` (rotation, straightening, crop; light and color in
+    /// it do not matter). Saves nothing.
     pub fn auto_adjust(&self, id: i64, geometry: Option<&Adjustments>) -> Result<auto::Auto> {
         let a = self.asset(id)?;
         if Self::display(&a).2 == Kind::Video {
@@ -1158,9 +1153,9 @@ impl Library {
     }
 
     fn auto_for(&self, a: &AssetDetail, geometry: Option<&Adjustments>) -> Result<auto::Auto> {
-        // La miniatura di base (senza regolazioni) basta per le statistiche ed
-        // evita di decodificare di nuovo HEIC e RAW; se manca, l'immagine
-        // dell'editor ridotta.
+        // The base thumbnail (without adjustments) is enough for the
+        // statistics and avoids decoding HEIC and RAW again; if missing, the
+        // editor image scaled down.
         let img = match open_cached_or_drop(&self.thumb_set(a).base_big) {
             Some(img) => img,
             None => self.render_display(a, AUTO_SIZE)?,
@@ -1172,13 +1167,13 @@ impl Library {
         Ok(auto::auto(&visible))
     }
 
-    /// Miglioramento automatico di più elementi: per ognuno luce e colore si
-    /// calcolano dalla parte visibile della sua foto e sostituiscono quelli
-    /// salvati; ritaglio, rotazione e il resto restano. Si saltano video ed
-    /// elementi nel cestino; regolazioni salvate illeggibili non si
-    /// sovrascrivono. Ogni elemento si salva da sé, e solo se nel frattempo
-    /// nessuno ha cambiato le sue regolazioni (es. un ritaglio salvato
-    /// dall'editor): in quel caso si rifà con quelle nuove.
+    /// Auto enhancement of several items: for each one, light and color are
+    /// computed from the visible part of its photo and replace the saved
+    /// ones; crop, rotation and the rest stay. Videos and items in the trash
+    /// are skipped; unreadable saved adjustments are not overwritten. Each
+    /// item is saved on its own, and only if nobody changed its adjustments in
+    /// the meantime (e.g. a crop saved from the editor): in that case it is
+    /// redone with the new ones.
     pub fn auto_adjust_many(
         &self,
         ids: &[i64],
@@ -1190,7 +1185,7 @@ impl Library {
         let total = ids.len();
         let mut rep = AutoReport { total, ..Default::default() };
         for (i, &id) in ids.iter().enumerate() {
-            // Anche a libreria chiusa (uscita): niente scritture dopo.
+            // Also when the library is closed (exit): no writes after that.
             if cancel.load(Ordering::SeqCst) || self.is_closed() {
                 rep.cancelled = true;
                 break;
@@ -1201,10 +1196,10 @@ impl Library {
                 Ok(false) => rep.skipped += 1,
                 Err(e) => {
                     rep.failed += 1;
-                    log::warn!("miglioramento automatico di {id}: {e:#}");
+                    log::warn!("auto enhancement of {id}: {e:#}");
                     if rep.errors.len() < 100 {
                         let name = self.asset(id).map(|a| a.filename).unwrap_or_else(|_| id.to_string());
-                        // Solo il messaggio principale: la catena può contenere percorsi interni.
+                        // Only the main message: the chain may contain internal paths.
                         rep.errors.push(format!("{name}: {e}"));
                     }
                 }
@@ -1214,10 +1209,10 @@ impl Library {
         Ok(rep)
     }
 
-    /// Un elemento di `auto_adjust_many`: vero se migliorato, falso se saltato.
+    /// One item of `auto_adjust_many`: true if enhanced, false if skipped.
     fn auto_one(&self, id: i64) -> Result<bool> {
-        // Regolazioni cambiate durante il calcolo: si rifà, al massimo tre volte,
-        // rileggendo anche l'elemento (la sua immagine di base può cambiare).
+        // Adjustments changed during the computation: redo, at most three
+        // times, also re-reading the item (its base image may change).
         for _ in 0..3 {
             let a = self.asset(id)?;
             if Self::display(&a).2 == Kind::Video {
@@ -1244,8 +1239,8 @@ impl Library {
         anyhow::bail!(tr!(AdjustmentsBusy))
     }
 
-    /// Salva (o toglie, con `None`) le regolazioni di un elemento. Togliendole
-    /// si eliminano anche le miniature che le riflettevano.
+    /// Saves (or removes, with `None`) the adjustments of an item. Removing
+    /// them also deletes the thumbnails that reflected them.
     pub fn set_adjustments(&self, id: i64, json: Option<&str>) -> Result<()> {
         self.db().set_adjustments(id, json)?;
         if json.is_none() {
@@ -1256,15 +1251,15 @@ impl Library {
         Ok(())
     }
 
-    /// Immagine da mostrare (versione modificata se c'è) ridotta a lato `max`.
+    /// Image to show (edited version if any) scaled down to side `max`.
     fn render_display(&self, a: &AssetDetail, max: u32) -> Result<image::DynamicImage> {
         let (hash, ext, kind, orientation) = Self::display(a);
         let m = self.materialize(&hash, &ext)?;
         thumbs::render(&m.path, kind, &ext, orientation, max)
     }
 
-    /// Immagine a piena risoluzione da usare come base per l'export delle
-    /// modifiche (i RAW vengono sviluppati dal file originale).
+    /// Full-resolution image to use as the base for exporting edits (RAWs are
+    /// developed from the original file).
     pub(crate) fn full_image(&self, a: &AssetDetail) -> Result<image::DynamicImage> {
         let (hash, ext, kind, orientation) = Self::display(a);
         let m = self.materialize(&hash, &ext)?;
@@ -1277,8 +1272,8 @@ impl Library {
         thumbs::render(&m.path, kind, &ext, orientation, u32::MAX)
     }
 
-    /// Anteprima grande per il visualizzatore. `None` se il webview può
-    /// mostrare direttamente l'originale (JPEG/PNG/WebP/GIF, video).
+    /// Large preview for the viewer. `None` if the webview can show the
+    /// original directly (JPEG/PNG/WebP/GIF, video).
     pub fn preview(&self, id: i64) -> Result<Option<PathBuf>> {
         let a = self.asset(id)?;
         let (hash, ext, kind, orientation) = Self::display(&a);
@@ -1296,7 +1291,8 @@ impl Library {
         Ok(Some(dest))
     }
 
-    /// Conta un'anteprima nuova e ogni tanto riporta la cache entro il limite.
+    /// Counts a new preview and every so often brings the cache within the
+    /// limit.
     fn preview_made(&self) {
         if (self.previews_made.fetch_add(1, Ordering::Relaxed) + 1)
             .is_multiple_of(PREVIEW_TRIM_EVERY)
@@ -1305,22 +1301,22 @@ impl Library {
         }
     }
 
-    /// Byte da mostrare nel visualizzatore quando il formato è nativo.
+    /// Bytes to show in the viewer when the format is native.
     pub fn display_bytes(&self, id: i64) -> Result<(Vec<u8>, String)> {
         let a = self.asset(id)?;
         let (hash, ext, _, _) = Self::display(&a);
         Ok((self.store.read(&hash, self.codec_of(&hash)?)?, ext))
     }
 
-    /// Scrive l'originale di un elemento in un file nuovo, identico bit per
-    /// bit (verificato con l'hash del catalogo). Non sovrascrive mai: se il
-    /// file esiste già è un errore.
+    /// Writes the original of an item to a new file, bit-for-bit identical
+    /// (verified against the catalog hash). Never overwrites: if the file
+    /// already exists it is an error.
     pub(crate) fn export_blob(&self, a: &AssetDetail, target: &Path) -> Result<()> {
         self.export_content(&a.hash, Codec::parse(&a.codec)?, &a.filename, target)
     }
 
-    /// Come `export_blob`, per un contenuto qualsiasi del catalogo (es. la
-    /// versione modificata di un elemento); `name` per i messaggi.
+    /// Like `export_blob`, for any content of the catalog (e.g. the edited
+    /// version of an item); `name` for the messages.
     pub(crate) fn export_hash(&self, hash: &str, name: &str, target: &Path) -> Result<()> {
         self.export_content(hash, self.codec_of(hash)?, name, target)
     }
@@ -1349,9 +1345,9 @@ impl Library {
         }
     }
 
-    /// Elimina definitivamente: catalogo, originali non più usati, miniature,
-    /// anteprime e ritagli dei volti. Restituisce (elementi eliminati, byte
-    /// liberati sul disco).
+    /// Deletes permanently: catalog, originals no longer used, thumbnails,
+    /// previews and face crops. Returns (items deleted, bytes freed on
+    /// disk).
     pub fn purge(&self, ids: &[i64]) -> Result<(usize, u64)> {
         if ids.is_empty() {
             return Ok((0, 0));
@@ -1367,18 +1363,18 @@ impl Library {
                 return Ok((0, 0));
             }
             db.bump_cache_gen(0)?;
-            // Prima il catalogo, durevole sul disco, poi i file: un'interruzione
-            // (anche di corrente) lascia al massimo file orfani, mai voci del
-            // catalogo senza originale.
+            // First the catalog, durable on disk, then the files: an
+            // interruption (even a power cut) leaves at most orphan files, never
+            // catalog entries without an original.
             db.make_durable(&self.db_path())?;
             purged
         };
-        // Copie di lavoro per gli editor esterni (per id).
+        // Working copies for external editors (by id).
         for id in &purged.ids {
             let dir = self.edits_dir().join(id.to_string());
             match std::fs::remove_dir_all(&dir) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                    log::warn!("{}: copia di lavoro non eliminata: {e}", dir.display())
+                    log::warn!("{}: working copy not deleted: {e}", dir.display())
                 }
                 _ => {}
             }
@@ -1386,26 +1382,26 @@ impl Library {
         self.forget_faces(&purged.faces);
         let mut bytes = 0;
         for (hash, size) in &purged.freed {
-            // Hash non valido: nessun file (vedi `delete_blob_if_unreferenced`).
+            // Invalid hash: no file (see `delete_blob_if_unreferenced`).
             if !crate::store::is_valid_hash(hash) {
-                log::warn!("hash non valido nel catalogo, nessun file cancellato: {hash:?}");
+                log::warn!("invalid hash in the catalog, no file deleted: {hash:?}");
                 continue;
             }
-            // Ricontrollo centrale: il file si cancella solo se nessuno lo
-            // usa più. Su Windows un file aperto (antivirus, anteprima) non
-            // si cancella: resta registrato e si riprova alla prossima
-            // apertura, così non restano orfani.
+            // Central re-check: the file is deleted only if nobody uses it
+            // any more. On Windows an open file (antivirus, preview) cannot be
+            // deleted: it stays recorded and is retried at the next opening,
+            // so no orphans are left.
             match self.delete_blob_if_unreferenced(&gate, hash) {
                 Ok(BlobDelete::Deleted) => bytes += size,
                 Ok(_) => {}
                 Err(e) => {
-                    log::warn!("originale {hash}: catalogo non leggibile, file tenuto: {e:#}")
+                    log::warn!("original {hash}: catalog not readable, file kept: {e:#}")
                 }
             }
             let _ = std::fs::remove_file(self.preview_path(hash));
         }
-        // Miniature (normali e piccole, con le versioni delle regolazioni e i
-        // segni di errore): una sola lettura per cartella, non una per hash.
+        // Thumbnails (normal and small, with the adjustment versions and the
+        // error markers): a single read per folder, not one per hash.
         let mut by_dir: std::collections::HashMap<&str, std::collections::HashSet<&str>> =
             std::collections::HashMap::new();
         for (hash, _) in purged
@@ -1424,7 +1420,7 @@ impl Library {
                 {
                     let n = e.file_name();
                     let n = n.to_string_lossy();
-                    // Nomi: "<hash>.jpg", "<hash>-<versione>.jpg", "<hash>-failed".
+                    // Names: "<hash>.jpg", "<hash>-<version>.jpg", "<hash>-failed".
                     let stem = n.split(['.', '-']).next().unwrap_or("");
                     if hashes.contains(&stem) {
                         let _ = std::fs::remove_file(e.path());
@@ -1435,10 +1431,10 @@ impl Library {
         Ok((purged.ids.len(), bytes))
     }
 
-    /// Svuota il cestino: tutto, oppure solo gli elementi eliminati da più di
-    /// `older_than_secs` secondi (pulizia automatica).
-    /// A blocchi: se la libreria si chiude nel frattempo (ripristino, cambio
-    /// di libreria) si ferma tra un blocco e l'altro.
+    /// Empties the trash: everything, or only the items deleted more than
+    /// `older_than_secs` seconds ago (automatic cleanup).
+    /// In batches: if the library closes in the meantime (restore, library
+    /// switch) it stops between one batch and the next.
     pub fn empty_trash(&self, older_than_secs: Option<i64>) -> Result<(usize, u64)> {
         if self.is_closed() {
             return Ok((0, 0));
@@ -1457,10 +1453,9 @@ impl Library {
         Ok((n, bytes))
     }
 
-    /// Originali su disco che il catalogo non conosce più (es. dopo il
-    /// ripristino di un backup o un import interrotto). Esclude quelli
-    /// scritti negli ultimi 10 minuti, che potrebbero appartenere a un
-    /// import ancora in corso.
+    /// Originals on disk the catalog no longer knows (e.g. after restoring a
+    /// backup or an interrupted import). Excludes those written in the last
+    /// 10 minutes, which might belong to an import still running.
     pub fn orphans(&self) -> Result<Vec<(String, u64)>> {
         let known: std::collections::HashSet<String> =
             self.reader().blobs()?.into_iter().map(|(h, _)| h).collect();
@@ -1482,11 +1477,11 @@ impl Library {
             .collect())
     }
 
-    /// Riporta gli originali orfani nella libreria come nuovi elementi
-    /// (date e posizione si rileggono dai file). Restituisce l'esito
-    /// dell'import, che è protetto come gli altri (backup e verifica). Gli
-    /// orfani di tipo non riconosciuto restano dove sono e sono contati tra
-    /// gli errori (`unrecognized`).
+    /// Brings orphan originals back into the library as new items (dates and
+    /// location are re-read from the files). Returns the import outcome,
+    /// which is protected like the others (backup and verification). Orphans
+    /// of an unrecognized type stay where they are and are counted among the
+    /// errors (`unrecognized`).
     pub fn recover_orphans(
         &self,
         cancel: &AtomicBool,
@@ -1516,9 +1511,8 @@ impl Library {
         }
         seed.total = seed.failed;
         seed.done = seed.failed;
-        // Gli orfani sono già sul disco (adottati al loro posto o
-        // collegati): nessun controllo dello spazio, che li conterebbe per
-        // intero.
+        // Orphans are already on disk (adopted in place or linked): no space
+        // check, which would count them in full.
         let opts = crate::import::ImportOptions {
             skip_space_check: true,
         };
@@ -1533,13 +1527,13 @@ impl Library {
         )
     }
 
-    /// Copia un orfano in `dir` con un nome e un'estensione riconoscibili.
-    /// Falso se il tipo di file non si riconosce.
+    /// Copies an orphan into `dir` with a recognizable name and extension.
+    /// False if the file type is not recognized.
     fn materialize_orphan(&self, hash: &str, dir: &Path) -> Result<bool> {
         use std::io::{Read, Write};
         let src = self.store.path_for(hash);
-        // Il contenuto potrebbe non corrispondere più al nome (file rovinato):
-        // in quel caso si recupera quello che c'è, così com'è.
+        // The content might no longer match the name (damaged file): in that
+        // case what is there is recovered, as it is.
         let codec = self.store.identify(hash).unwrap_or(Codec::Raw);
         let head = |p: &Path| -> Result<Vec<u8>> {
             let mut head = vec![0u8; 8192];
@@ -1558,17 +1552,17 @@ impl Library {
             let Some(ext) = sniff_ext(&head(&src)?) else {
                 return Ok(false);
             };
-            // Un collegamento (stesso volume: `dir` è nella libreria) non
-            // occupa spazio e lascia l'originale al suo posto; l'import lo
-            // legge soltanto e trova il contenuto già nell'archivio. Dove i
-            // collegamenti non esistono (FAT/exFAT) una copia (su APFS un clone).
+            // A link (same volume: `dir` is in the library) takes no space and
+            // leaves the original in place; the import only reads it and finds
+            // the content already in the store. Where links do not exist
+            // (FAT/exFAT) a copy (on APFS a clone).
             let dest = named(ext);
             if std::fs::hard_link(&src, &dest).is_err() {
                 std::fs::copy(&src, &dest)?;
             }
             return Ok(true);
         }
-        // Compresso: decodifica in streaming verso un file, mai tutto in memoria.
+        // Compressed: streaming decode to a file, never all in memory.
         let tmp = dir.join(format!(".{hash}"));
         {
             let mut w = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
@@ -1585,15 +1579,15 @@ impl Library {
         Ok(true)
     }
 
-    /// Elimina gli originali orfani e i file temporanei rimasti.
-    /// Restituisce (file eliminati, byte liberati).
+    /// Deletes orphan originals and leftover temporary files.
+    /// Returns (files deleted, bytes freed).
     pub fn delete_orphans(&self) -> Result<(usize, u64)> {
         let gate = self.store_exclusive();
         let mut n = 0;
         let mut bytes = 0;
         for (hash, size) in self.orphans()? {
-            // Ricontrollo centrale sotto il lucchetto: nel frattempo potrebbe
-            // essere stato reimportato.
+            // Central re-check under the lock: it might have been re-imported
+            // in the meantime.
             if self.delete_blob_if_unreferenced(&gate, &hash)? == BlobDelete::Deleted {
                 n += 1;
                 bytes += size;
@@ -1603,17 +1597,16 @@ impl Library {
         Ok((n + tn, bytes + tb))
     }
 
-    /// Rilegge tutti gli originali: quelli che non corrispondono più al loro
-    /// hash sono rovinati, quelli che non si riescono a leggere (errore del
-    /// disco, file mancante, disco scollegato) sono illeggibili: due cose
-    /// diverse. Entrambi vengono segnati nel catalogo (con il tipo), così il
-    /// prossimo import dalla sorgente li ricontrolla e li ripara; quelli
-    /// integri perdono il segno. Il registro (`logs/verify-…`) si scrive
-    /// prima di toccare il catalogo; se poi il catalogo non si aggiorna, il
-    /// resoconto si restituisce comunque con `mark_error`. Gli originali
-    /// usciti dal catalogo durante la verifica (eliminati, import annullato)
-    /// non contano. `cancel` interrompe (si restituisce quanto trovato);
-    /// `on_progress(fatti, totale)`.
+    /// Re-reads all originals: those that no longer match their hash are
+    /// corrupt, those that cannot be read (disk error, missing file, disk
+    /// disconnected) are unreadable: two different things. Both are flagged
+    /// in the catalog (with the kind), so the next import from the source
+    /// re-checks and repairs them; intact ones lose the flag. The log
+    /// (`logs/verify-…`) is written before touching the catalog; if the
+    /// catalog then fails to update, the report is returned anyway with
+    /// `mark_error`. Originals that left the catalog during the verification
+    /// (deleted, import cancelled) do not count. `cancel` interrupts (what was
+    /// found is returned); `on_progress(done, total)`.
     pub fn verify_originals(
         &self,
         cancel: &AtomicBool,
@@ -1630,9 +1623,8 @@ impl Library {
                 if cancel.load(Ordering::Relaxed) {
                     return None;
                 }
-                // Codec sconosciuto (catalogo di una versione più nuova o
-                // rovinato): non si sa leggere, il che non dice nulla sul
-                // contenuto.
+                // Unknown codec (catalog from a newer version or damaged): it
+                // cannot be read, which says nothing about the content.
                 let r = match Codec::parse(c) {
                     Ok(c) => check_blob(&self.store, h, c),
                     Err(e) => BlobCheck::Unreadable(format!("{e:#}")),
@@ -1641,7 +1633,7 @@ impl Library {
                 Some((h.clone(), r))
             })
             .collect();
-        // Interrotta solo se qualcosa è rimasto da controllare.
+        // Interrupted only if something was left to check.
         let mut rep = VerifyReport {
             cancelled: results.len() < total,
             ..Default::default()
@@ -1667,12 +1659,12 @@ impl Library {
                     .map(|(h, _)| (h.clone(), Damage::Unreadable)),
             )
             .collect();
-        // Prima il registro: anche se il catalogo non risponde, il resoconto
-        // completo resta su disco.
+        // The log first: even if the catalog does not answer, the full report
+        // stays on disk.
         match self.write_verify_log(&rep) {
             Ok(p) => rep.log_file = Some(p),
             Err(e) => {
-                log::warn!("registro della verifica non scritto: {e:#}");
+                log::warn!("verification log not written: {e:#}");
                 rep.log_error = Some(format!("{e:#}"));
             }
         }
@@ -1688,15 +1680,15 @@ impl Library {
             }
             Ok(_) => {}
             Err(e) => {
-                log::warn!("esito della verifica non registrato nel catalogo: {e:#}");
+                log::warn!("verification outcome not recorded in the catalog: {e:#}");
                 rep.mark_error = Some(format!("{e:#}"));
             }
         }
         Ok(rep)
     }
 
-    /// Scrive il registro completo di una verifica in
-    /// `logs/verify-AAAAMMGG-HHMMSS.txt` (si tengono gli ultimi 50).
+    /// Writes the full log of a verification to
+    /// `logs/verify-YYYYMMDD-HHMMSS.txt` (the last 50 are kept).
     pub fn write_verify_log(&self, rep: &VerifyReport) -> Result<PathBuf> {
         let dir = self.root.join("logs");
         crate::logging::create_private_dir(&dir)?;
@@ -1717,8 +1709,8 @@ impl Library {
         let db = self.reader();
         if !rep.corrupt.is_empty() {
             text.push_str(&format!("\n{}\n", tr!(VerifyLogCorrupt)));
-            // Una riga per file: nomi, hash e messaggi senza a capo né
-            // caratteri che travestono il testo (vedi `escape_controls`).
+            // One line per file: names, hashes and messages without newlines
+            // or characters that disguise the text (see `escape_controls`).
             let esc = crate::logging::escape_controls;
             for h in &rep.corrupt {
                 let name = db.name_for_hash(h).unwrap_or_else(|_| short_hash(h));
@@ -1755,7 +1747,7 @@ impl Library {
         Ok(path)
     }
 
-    // ---- Volti ----
+    // ---- Faces ----
 
     fn face_crop_path(&self, face: i64) -> PathBuf {
         self.root
@@ -1764,11 +1756,11 @@ impl Library {
             .join(format!("{face}.jpg"))
     }
 
-    /// Analizza le foto non ancora esaminate, a blocchi, finché non finiscono
-    /// o `cancel` diventa vero. Il raggruppamento in persone procede insieme:
-    /// lo stato (centri delle persone, gruppi in attesa) resta in memoria e
-    /// riceve solo i volti nuovi di ogni blocco. Se non c'è nulla da
-    /// analizzare non carica nulla. `on_progress(analizzate, totale)`.
+    /// Analyzes the photos not yet examined, in batches, until they run out or
+    /// `cancel` becomes true. Clustering into people proceeds alongside: the
+    /// state (people centers, pending groups) stays in memory and receives
+    /// only the new faces of each batch. If there is nothing to analyze,
+    /// nothing is loaded. `on_progress(analyzed, total)`.
     pub fn scan_faces(
         &self,
         models: &FaceModels,
@@ -1777,38 +1769,38 @@ impl Library {
     ) -> Result<()> {
         use rayon::prelude::*;
         let version = faces::ANALYSIS_VERSION;
-        // Tutto già analizzato: i volti senza persona sono già stati
-        // raggruppati alla fine dell'analisi che li ha trovati.
+        // Everything already analyzed: faces without a person were already
+        // clustered at the end of the analysis that found them.
         if self.reader().faces_pending(version, 1)?.is_empty() {
             return Ok(());
         }
         let edits_at_start = self.db().person_edits();
-        // Metà dei core: l'app deve restare reattiva.
+        // Half of the cores: the app must stay responsive.
         let threads = std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).max(1));
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
             .thread_name(|i| format!("faces-{i}"))
             .build()?;
-        // Conteggio una volta sola, poi in memoria.
+        // Count once only, then in memory.
         let (mut done, mut total) = self.reader().faces_progress(version)?;
         on_progress(done, total);
-        // Lo stato dell'analisi precedente, se nel frattempo nessuno ha
-        // toccato persone e volti: riconfrontare tra loro tutti i volti senza
-        // persona costa quanto il loro numero al quadrato.
+        // The state of the previous analysis, if nobody touched people and
+        // faces in the meantime: comparing all faces without a person with
+        // each other again costs their number squared.
         let cached = {
             let mut g = self.face_cluster.lock().unwrap_or_else(|e| e.into_inner());
-            // Da qui i volti eliminati si accumulano per questa analisi
-            // (vedi `forget_faces`), fino alla fine (anche con un errore).
+            // From here deleted faces pile up for this analysis (see
+            // `forget_faces`), until the end (even with an error).
             *self.forget_pending() = Some(Vec::new());
             g.take().filter(|(e, _)| *e == edits_at_start)
         };
         let _pending = PendingForgetGuard(self);
-        // Ricostruito dal catalogo: i volti che contiene (quelli della
-        // fotografia letta e quelli aggiunti dall'analisi). Un volto
-        // eliminato che non ne fa parte non si toglie: la fotografia lo
-        // escludeva già, e toglierlo di nuovo lo sottrarrebbe due volte.
-        // `None` con il raggruppamento preso dalla cache (lì ogni
-        // eliminazione arriva una volta sola).
+        // Rebuilt from the catalog: the faces it contains (those of the
+        // snapshot read and those added by the analysis). A deleted face that
+        // is not part of it is not removed: the snapshot already excluded it,
+        // and removing it again would subtract it twice.
+        // `None` with the clustering taken from the cache (there every
+        // deletion arrives only once).
         let mut known: Option<std::collections::HashSet<i64>> = None;
         let mut cl = match cached {
             Some((_, cl)) => cl,
@@ -1816,13 +1808,13 @@ impl Library {
                 let (mut cl, ids) = self.rebuild_clusterer()?;
                 known = Some(ids);
                 self.apply_clusterer(&mut cl)?;
-                // Eliminazioni arrivate mentre si scrivevano le persone nuove.
+                // Deletions that arrived while the new people were written.
                 self.drain_forgotten(&mut cl, known.as_ref());
                 cl
             }
         };
-        // Si ferma anche quando la libreria viene chiusa (ripristino, cambio
-        // di libreria): l'analisi non deve tenerla occupata.
+        // Also stops when the library is closed (restore, library switch):
+        // the analysis must not keep it busy.
         while !cancel.load(Ordering::Relaxed) && !self.is_closed() {
             let ids = self.reader().faces_pending(version, FACES_BATCH)?;
             if ids.is_empty() {
@@ -1831,7 +1823,7 @@ impl Library {
             let results: Vec<(i64, Option<Result<FacesFound>>)> = pool.install(|| {
                 ids.par_iter()
                     .map(|&id| {
-                        // Annullando, le foto non ancora iniziate si saltano.
+                        // On cancel, photos not yet started are skipped.
                         if cancel.load(Ordering::Relaxed) || self.is_closed() {
                             return (id, None);
                         }
@@ -1843,8 +1835,9 @@ impl Library {
                     })
                     .collect()
             });
-            // Tutto il blocco in un solo commit (uno per foto costa un
-            // fsync ciascuno); ritagli e raggruppamento dopo, senza il catalogo.
+            // The whole batch in a single commit (one per photo costs an
+            // fsync each); crops and clustering afterwards, without the
+            // catalog.
             let mut saved: Vec<(Vec<i64>, Vec<RgbImage>, Vec<faces::Face>)> = Vec::new();
             let mut removed: Vec<crate::db::RemovedFace> = Vec::new();
             {
@@ -1859,7 +1852,7 @@ impl Library {
                                 saved.push((face_ids, crops, found));
                             }
                             Some(Err(err)) => {
-                                log::warn!("volti: elemento {id} non analizzabile: {err:#}");
+                                log::warn!("faces: item {id} cannot be analyzed: {err:#}");
                                 db.mark_faces_done(id, version)?;
                             }
                         }
@@ -1869,18 +1862,18 @@ impl Library {
                 })?;
             }
             self.remove_face_crops(&removed);
-            // Volti tolti dalla rianalisi: fuori anche dal raggruppamento.
+            // Faces removed by the re-analysis: out of the clustering too.
             cl.forget(&removed);
             for (face_ids, crops, found) in saved {
                 for ((fid, crop), f) in face_ids.iter().zip(crops).zip(&found) {
-                    // Un ritaglio non salvato si rigenera quando serve (vedi
-                    // `face_image`): il volto resta nel raggruppamento.
+                    // A crop not saved is regenerated when needed (see
+                    // `face_image`): the face stays in the clustering.
                     if let Err(e) = thumbs::save_jpeg(
                         &image::DynamicImage::ImageRgb8(crop),
                         &self.face_crop_path(*fid),
                         FACE_QUALITY,
                     ) {
-                        log::warn!("ritaglio del volto {fid} non salvato: {e:#}");
+                        log::warn!("crop of face {fid} not saved: {e:#}");
                     }
                     cl.add(*fid, &f.embedding);
                     if let Some(k) = known.as_mut() {
@@ -1888,24 +1881,25 @@ impl Library {
                     }
                 }
             }
-            // Foto importate nel frattempo: il totale cresce con loro.
+            // Photos imported in the meantime: the total grows with them.
             total = total.max(done);
             on_progress(done, total);
-            // Quelli eliminati intanto da altri (eliminazione definitiva,
-            // import annullato), dopo aver aggiunto i volti nuovi: uno di
-            // loro può essere già stato eliminato. Poi le persone compaiono
-            // mentre l'analisi procede.
+            // Those deleted meanwhile by others (permanent deletion, import
+            // cancelled), after adding the new faces: one of them may already
+            // have been deleted. Then people appear while the analysis
+            // proceeds.
             self.drain_forgotten(&mut cl, known.as_ref());
             self.apply_clusterer(&mut cl)?;
         }
-        // Passata completa solo se nel frattempo l'utente ha cambiato persone
-        // o volti (unioni, nomi, correzioni): i centri in memoria non valgono più.
+        // Full pass only if the user changed people or faces in the meantime
+        // (merges, names, corrections): the centers in memory are no longer
+        // valid.
         let edits_now = self.db().person_edits();
         if !cancel.load(Ordering::Relaxed) && edits_now != edits_at_start {
             self.cluster_faces()?;
         } else if edits_now == edits_at_start && cl.memory_bytes() <= FACE_CACHE_MAX_BYTES {
-            // Con `face_cluster` in mano: un volto eliminato da qui in poi
-            // trova il raggruppamento in cache (vedi `forget_faces`).
+            // With `face_cluster` held: a face deleted from here on finds the
+            // clustering in the cache (see `forget_faces`).
             let mut g = self.face_cluster.lock().unwrap_or_else(|e| e.into_inner());
             self.drain_forgotten(&mut cl, known.as_ref());
             *self.forget_pending() = None;
@@ -1915,7 +1909,7 @@ impl Library {
         Ok(())
     }
 
-    /// Lo stato del raggruppamento dei volti è tenuto per la prossima analisi.
+    /// The face clustering state is kept for the next analysis.
     #[doc(hidden)]
     pub fn face_cluster_cached(&self) -> bool {
         self.face_cluster
@@ -1924,7 +1918,7 @@ impl Library {
             .is_some()
     }
 
-    /// Volti di una foto, con il ritaglio di ciascuno.
+    /// Faces of a photo, with the crop of each.
     fn analyze_faces(&self, id: i64, models: &FaceModels) -> Result<FacesFound> {
         let a = self.asset(id)?;
         let (hash, ext, kind, orientation) = Self::display(&a);
@@ -1939,8 +1933,8 @@ impl Library {
         Ok((found, crops))
     }
 
-    /// Raggruppa in persone i volti che non ne hanno ancora una (passata
-    /// completa: centri di tutte le persone e tutti i volti in attesa).
+    /// Clusters into people the faces that do not have one yet (full pass:
+    /// centers of all people and all pending faces).
     pub fn cluster_faces(&self) -> Result<()> {
         *self.face_cluster.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let mut cl = faces::Clusterer::new(
@@ -1954,8 +1948,8 @@ impl Library {
         self.apply_clusterer(&mut cl)
     }
 
-    /// Scrive nel catalogo quanto il raggruppamento ha deciso finora e
-    /// registra nel raggruppamento le persone appena create.
+    /// Writes to the catalog what the clustering has decided so far and
+    /// records in the clustering the people just created.
     fn apply_clusterer(&self, cl: &mut faces::Clusterer) -> Result<()> {
         let (assign, ready) = cl.take();
         if assign.is_empty() && ready.is_empty() {
@@ -1970,7 +1964,7 @@ impl Library {
         Ok(())
     }
 
-    /// Immagine quadrata di un volto (generata dalla miniatura se manca).
+    /// Square image of a face (generated from the thumbnail if missing).
     pub fn face_image(&self, face: i64) -> Result<PathBuf> {
         let dest = self.face_crop_path(face);
         if thumbs::usable(&dest) {
@@ -1992,16 +1986,16 @@ impl Library {
         Ok(dest)
     }
 
-    /// Cancella i ritagli in cache di volti eliminati dal catalogo.
+    /// Deletes the cached crops of faces deleted from the catalog.
     fn remove_face_crops(&self, faces: &[crate::db::RemovedFace]) {
         for f in faces {
             let _ = std::fs::remove_file(self.face_crop_path(f.id));
         }
     }
 
-    /// Volti eliminati dal catalogo (eliminazione definitiva, import
-    /// annullato): via i ritagli e fuori dallo stato del raggruppamento tenuto
-    /// in memoria, che resta valido per gli altri volti.
+    /// Faces deleted from the catalog (permanent deletion, import cancelled):
+    /// crops removed and out of the clustering state kept in memory, which
+    /// stays valid for the other faces.
     pub(crate) fn forget_faces(&self, faces: &[crate::db::RemovedFace]) {
         if faces.is_empty() {
             return;
@@ -2011,8 +2005,8 @@ impl Library {
         if let Some((_, cl)) = g.as_mut() {
             cl.forget(faces);
         } else if let Some(pending) = self.forget_pending().as_mut() {
-            // Un'analisi ha il raggruppamento fuori dalla cache: li toglierà
-            // lei (vedi `drain_forgotten`).
+            // An analysis has the clustering outside the cache: it will remove
+            // them itself (see `drain_forgotten`).
             pending.extend_from_slice(faces);
         }
     }
@@ -2023,10 +2017,10 @@ impl Library {
             .unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Toglie dal raggruppamento di un'analisi in corso i volti eliminati
-    /// nel frattempo. Con `known` (raggruppamento ricostruito dal catalogo,
-    /// vedi `scan_faces`) solo quelli che contiene: gli altri erano già
-    /// esclusi dalla fotografia del catalogo.
+    /// Removes from the clustering of a running analysis the faces deleted in
+    /// the meantime. With `known` (clustering rebuilt from the catalog, see
+    /// `scan_faces`) only those it contains: the others were already excluded
+    /// from the catalog snapshot.
     fn drain_forgotten(
         &self,
         cl: &mut faces::Clusterer,
@@ -2043,11 +2037,11 @@ impl Library {
         cl.forget(&gone);
     }
 
-    /// Raggruppamento ricostruito da una fotografia coerente del catalogo
-    /// (vedi `Db::face_cluster_snapshot`), con gli id dei volti che contiene.
-    /// L'elenco dei volti eliminati è già attivo (`forget_pending`), preso
-    /// e svuotato prima della lettura: le eliminazioni arrivate durante la
-    /// lettura si applicano qui, solo ai volti della fotografia.
+    /// Clustering rebuilt from a consistent snapshot of the catalog (see
+    /// `Db::face_cluster_snapshot`), with the ids of the faces it contains.
+    /// The list of deleted faces is already active (`forget_pending`), taken
+    /// and emptied before the read: deletions that arrived during the read
+    /// are applied here, only to the faces of the snapshot.
     fn rebuild_clusterer(&self) -> Result<(faces::Clusterer, std::collections::HashSet<i64>)> {
         let snap = self.reader().face_cluster_snapshot()?;
         let mut cl = faces::Clusterer::new(snap.sums, faces::SAME_PERSON, faces::MIN_GROUP);
@@ -2058,10 +2052,10 @@ impl Library {
         Ok((cl, snap.ids))
     }
 
-    // ---- Manutenzione ----
+    // ---- Maintenance ----
 
-    /// Tiene la cache delle anteprime sotto `max_bytes`, eliminando le più
-    /// vecchie (si rigenerano quando servono). Restituisce i byte liberati.
+    /// Keeps the preview cache under `max_bytes`, deleting the oldest (they
+    /// are regenerated when needed). Returns the bytes freed.
     pub fn trim_previews(&self, max_bytes: u64) -> u64 {
         if self.is_closed() {
             return 0;
@@ -2089,7 +2083,7 @@ impl Library {
         files.sort_by_key(|f| f.0);
         let mut freed = 0;
         for (_, size, path) in files {
-            // Libreria in chiusura: ci si ferma (la cache si rigenera).
+            // Library closing: stop (the cache is regenerated).
             if total <= max_bytes || self.is_closed() {
                 break;
             }
@@ -2101,10 +2095,10 @@ impl Library {
         freed
     }
 
-    /// Elimina i file temporanei lasciati da operazioni interrotte (più
-    /// vecchi di un'ora): scritture degli originali, delle cache e dei
-    /// backup, cartelle di recupero, catalogo di un ripristino a metà.
-    /// Restituisce (file eliminati, byte liberati).
+    /// Deletes temporary files left by interrupted operations (older than one
+    /// hour): writes of originals, caches and backups, recovery folders,
+    /// catalog of a half-done restore.
+    /// Returns (files deleted, bytes freed).
     pub fn sweep_temps(&self) -> (usize, u64) {
         if self.is_closed() {
             return (0, 0);
@@ -2119,7 +2113,7 @@ impl Library {
             "cache/faces",
             "edits",
         ] {
-            // Libreria in chiusura: niente altre cartelle da percorrere.
+            // Library closing: no more folders to walk.
             if self.is_closed() {
                 return (0, 0);
             }
@@ -2135,15 +2129,15 @@ impl Library {
         remove_all(found, &|| self.is_closed())
     }
 
-    /// Toglie le copie di lavoro degli editor esterni non toccate da più di
-    /// `max_age`: nessun file della cartella dell'elemento (la copia e i file
-    /// di modifiche accanto) è cambiato da allora; aprire la foto nell'editor
-    /// dall'app (`edit_copy`) rinnova la data. Si toglie solo la copia di
-    /// lavoro stessa, e solo se è ancora identica all'originale (stesso
-    /// hash): una copia modificata dall'editor, i file di modifiche e ogni
-    /// altro file salvato accanto (es. un'esportazione dell'editor) restano.
-    /// Riaprendo la foto la copia si ricrea dall'originale e l'editor
-    /// ritrova le sue modifiche. Restituisce (copie eliminate, byte liberati).
+    /// Removes external editor working copies untouched for longer than
+    /// `max_age`: no file in the item's folder (the copy and the edit files
+    /// next to it) has changed since; opening the photo in the editor from
+    /// the app (`edit_copy`) renews the date. Only the working copy itself is
+    /// removed, and only if it is still identical to the original (same
+    /// hash): a copy modified by the editor, the edit files and any other
+    /// file saved next to it (e.g. an export from the editor) stay.
+    /// Reopening the photo recreates the copy from the original and the
+    /// editor finds its edits again. Returns (copies deleted, bytes freed).
     pub fn expire_edit_copies(&self, max_age: std::time::Duration) -> (usize, u64) {
         let age = |p: &Path| {
             std::fs::metadata(p)
@@ -2169,12 +2163,12 @@ impl Library {
                             .is_some_and(|n| n.to_string_lossy().starts_with('.'))
                 })
                 .collect();
-            // Il più recente tra copia e file di modifiche decide.
+            // The most recent of copy and edit files decides.
             let all_old = files.iter().all(|p| age(p).is_some_and(|a| a > max_age));
             if !all_old || self.is_closed() {
                 continue;
             }
-            // Cartella di un elemento ancora nel catalogo: solo la sua copia.
+            // Folder of an item still in the catalog: only its copy.
             let Some(id) = dir.file_name().to_str().and_then(|n| n.parse::<i64>().ok()) else {
                 continue;
             };
@@ -2183,8 +2177,8 @@ impl Library {
             if !files.contains(&copy) {
                 continue;
             }
-            // Controllo e cancellazione uno alla volta, subito di seguito:
-            // tra i due l'editor ha meno tempo per modificare la copia.
+            // Check and deletion one at a time, right after each other: the
+            // editor has less time to modify the copy in between.
             match file_hash(&copy) {
                 Ok(h) if h == a.hash => {
                     let (dn, dbytes) = remove_all(vec![copy], &|| self.is_closed());
@@ -2192,19 +2186,19 @@ impl Library {
                     bytes += dbytes;
                 }
                 Ok(_) => {}
-                Err(e) => log::warn!("{}: copia di lavoro non letta: {e}", copy.display()),
+                Err(e) => log::warn!("{}: working copy not read: {e}", copy.display()),
             }
         }
         (n, bytes)
     }
 
-    /// Verifica completa: rilegge tutti gli originali (vedi
-    /// [`verify_originals`](Self::verify_originals)) e, con `regenerate`,
-    /// rigenera le cache (miniature normali e piccole, anteprime già
-    /// presenti, copie di lavoro degli editor esterni). Ogni file è sostituito
-    /// al suo posto (scrittura e rinomina atomica), così la griglia non resta
-    /// mai senza immagini. Usa metà dei core; `cancel` interrompe (si
-    /// restituisce quanto trovato).
+    /// Full verification: re-reads all originals (see
+    /// [`verify_originals`](Self::verify_originals)) and, with `regenerate`,
+    /// regenerates the caches (normal and small thumbnails, previews already
+    /// present, external editor working copies). Every file is replaced in
+    /// place (write and atomic rename), so the grid is never left without
+    /// images. Uses half of the cores; `cancel` interrupts (what was found is
+    /// returned).
     pub fn rebuild(
         &self,
         cancel: &AtomicBool,
@@ -2239,7 +2233,7 @@ impl Library {
                 }))
                 .unwrap_or_else(|_| Err(anyhow!(tr!(InternalError))));
                 if let Err(err) = r {
-                    log::warn!("cache dell'elemento {id} non rigenerata: {err:#}");
+                    log::warn!("cache of item {id} not regenerated: {err:#}");
                 }
                 let n = count.fetch_add(1, Ordering::Relaxed) + 1;
                 if n.is_multiple_of(500) {
@@ -2249,21 +2243,21 @@ impl Library {
             })
         });
         self.trim_previews(PREVIEW_CACHE_MAX);
-        // Le immagini sono state riscritte con gli stessi nomi: l'interfaccia
-        // deve rileggerle.
+        // The images were rewritten with the same names: the UI must re-read
+        // them.
         self.db().bump_cache_gen(0)?;
         Ok(bad)
     }
 
-    /// Rigenera miniature, anteprima (solo se c'era già: le anteprime
-    /// nascono quando si apre la foto) e copia di lavoro di un elemento.
+    /// Regenerates thumbnails, preview (only if already there: previews are
+    /// created when the photo is opened) and working copy of an item.
     fn regenerate_caches(&self, id: i64) -> Result<()> {
         let a = self.asset(id)?;
         let (hash, ext, kind, _) = Self::display(&a);
         let t = self.thumb_set(&a);
         let preview = self.preview_path(&hash);
-        // Una sola decodifica: se serve l'anteprima grande, la miniatura si
-        // ricava da lei.
+        // A single decode: if the large preview is needed, the thumbnail is
+        // derived from it.
         let rendered =
             if kind != Kind::Video && !thumbs::browser_native(&ext) && thumbs::usable(&preview) {
                 self.render_display(&a, thumbs::PREVIEW_SIZE)
@@ -2279,15 +2273,15 @@ impl Library {
         if let Some(adj) = &t.adj {
             self.write_adjusted_thumbs(&t, &base, adj)?;
         }
-        // La copia di lavoro per gli editor esterni non si tocca: se è diversa
-        // dall'originale è quasi sempre perché l'editor ci ha salvato sopra, e
-        // riscriverla farebbe perdere quel lavoro. Si scrive sempre in modo
-        // atomico, quindi non c'è una copia "a metà" da riparare.
+        // The working copy for external editors is not touched: if it differs
+        // from the original it is almost always because the editor saved over
+        // it, and rewriting it would lose that work. It is always written
+        // atomically, so there is no "half" copy to repair.
         Ok(())
     }
 
-    /// Cartella e percorso della copia di lavoro di un elemento per gli
-    /// editor esterni: `edits/<id>/<nome originale>`.
+    /// Folder and path of an item's working copy for external editors:
+    /// `edits/<id>/<original name>`.
     fn edit_copy_path(&self, a: &AssetDetail) -> PathBuf {
         let name = Path::new(&a.filename)
             .file_name()
@@ -2296,22 +2290,22 @@ impl Library {
         self.edits_dir().join(a.id.to_string()).join(name)
     }
 
-    /// Copia di lavoro dell'originale per un editor esterno (creata se
-    /// manca). Se c'è già, la sua data di modifica si rinnova: la pulizia
-    /// delle copie non usate conta da qui. L'originale nella libreria non
-    /// viene mai toccato.
+    /// Working copy of the original for an external editor (created if
+    /// missing). If it already exists, its modification date is renewed: the
+    /// cleanup of unused copies counts from here. The original in the library
+    /// is never touched.
     pub fn edit_copy(&self, id: i64) -> Result<PathBuf> {
         let a = self.asset(id)?;
         let dest = self.edit_copy_path(&a);
         if dest.is_file() {
-            // Usata adesso: la scadenza delle copie riparte da qui.
+            // Used now: the copy expiry restarts from here.
             let renewed = std::fs::File::options()
                 .write(true)
                 .open(&dest)
                 .and_then(|f| f.set_modified(std::time::SystemTime::now()));
             if let Err(e) = renewed {
                 log::warn!(
-                    "{}: data della copia di lavoro non rinnovata: {e}",
+                    "{}: working copy date not renewed: {e}",
                     dest.display()
                 );
             }
@@ -2321,16 +2315,16 @@ impl Library {
         Ok(dest)
     }
 
-    /// Scrive la copia di lavoro in modo atomico e verificato. Un originale
-    /// non compresso si clona (su APFS non occupa spazio finché l'editor non
-    /// lo modifica); mai un collegamento al file dell'archivio, che l'editor
-    /// potrebbe modificare.
+    /// Writes the working copy atomically and verified. An uncompressed
+    /// original is cloned (on APFS it takes no space until the editor
+    /// modifies it); never a link to the store file, which the editor might
+    /// modify.
     fn write_edit_copy(&self, a: &AssetDetail, dest: &Path) -> Result<()> {
         let dir = dest.parent().context("edits")?;
         std::fs::create_dir_all(dir)?;
         let codec = Codec::parse(&a.codec)?;
         if codec == Codec::Raw {
-            // `std::fs::copy` clona solo verso un file che non esiste ancora.
+            // `std::fs::copy` clones only to a file that does not exist yet.
             let nanos = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos());
@@ -2344,7 +2338,7 @@ impl Library {
                     tr!(WorkingCopyMismatch)
                 );
                 let f = std::fs::File::options().write(true).open(&tmp)?;
-                // Il clone conserva la data dell'originale: la copia nasce adesso.
+                // The clone keeps the original's date: the copy is born now.
                 f.set_modified(std::time::SystemTime::now())?;
                 crate::store::full_sync(&f)?;
                 std::fs::rename(&tmp, dest)?;
@@ -2359,7 +2353,7 @@ impl Library {
         let h = {
             let mut w = std::io::BufWriter::new(tmp.as_file_mut());
             let h = self.store.copy_to(&a.hash, codec, &mut w)?;
-            // Lo svuotamento del buffer può fallire (es. disco pieno): va controllato.
+            // Flushing the buffer may fail (e.g. disk full): it must be checked.
             std::io::Write::flush(&mut w)?;
             h
         };
@@ -2372,72 +2366,71 @@ impl Library {
 
 impl Drop for Library {
     fn drop(&mut self) {
-        // Non più aperta. Smette di contare tra le istanze in vita solo
-        // dopo, quando `lock` si chiude (dopo le connessioni).
+        // No longer open. It stops counting among the live instances only
+        // later, when `lock` is closed (after the connections).
         self.closed.store(true, Ordering::SeqCst);
-        // Catalogo sostituito da un ripristino: questa connessione è sul
-        // file vecchio, non si scrive nulla. Istanza lasciata andare: la
-        // sessione è di quella aperta al suo posto.
+        // Catalog replaced by a restore: this connection is on the old file,
+        // nothing is written. Instance let go: the session belongs to the one
+        // opened in its place.
         if catalog_generation(&self.root) != self.generation
             || self.abandoned.load(Ordering::SeqCst)
         {
             return;
         }
         self.close_session();
-        // Statistiche del pianificatore aggiornate alla chiusura.
+        // Query planner statistics updated at closing.
         self.db().optimize();
     }
 }
 
-/// Numero salvato in `meta` (0 se manca o non è un numero; un errore di
-/// lettura si registra).
+/// Number stored in `meta` (0 if missing or not a number; a read error is
+/// logged).
 fn meta_number(db: &Db, key: &str) -> u64 {
     match db.meta_get(key) {
         Ok(v) => v.and_then(|v| v.parse().ok()).unwrap_or(0),
         Err(e) => {
-            log::warn!("{key}: valore non letto dal catalogo: {e:#}");
+            log::warn!("{key}: value not read from the catalog: {e:#}");
             0
         }
     }
 }
 
-/// Esito della rilettura di un originale.
+/// Outcome of re-reading an original.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum BlobCheck {
     Ok,
     Corrupt,
-    /// Errore del disco, della memoria o del decodificatore (con il
-    /// messaggio): non dice nulla sul contenuto.
+    /// Disk, memory or decoder error (with the message): says nothing about
+    /// the content.
     Unreadable(String),
 }
 
-/// Esito di [`Library::delete_blob_if_unreferenced`].
+/// Outcome of [`Library::delete_blob_if_unreferenced`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BlobDelete {
-    /// File cancellato.
+    /// File deleted.
     Deleted,
-    /// Il catalogo usa ancora quel contenuto: il file resta.
+    /// The catalog still uses that content: the file stays.
     Referenced,
-    /// Il file non c'era già più.
+    /// The file was already gone.
     Missing,
-    /// Non cancellato (es. file aperto su Windows): registrato per
-    /// riprovare alla prossima apertura.
+    /// Not deleted (e.g. file open on Windows): recorded to retry at the next
+    /// opening.
     Retry,
-    /// Hash non valido: nessun percorso, nessuna cancellazione.
+    /// Invalid hash: no path, no deletion.
     InvalidHash,
 }
 
-/// Rilegge un originale (verifica e controllo di fine import): un errore del
-/// disco non è un contenuto rovinato.
+/// Re-reads an original (verification and end-of-import check): a disk error
+/// is not damaged content.
 pub(crate) fn check_blob(store: &BlobStore, hash: &str, codec: Codec) -> BlobCheck {
     classify_check(store.verify(hash, codec))
 }
 
-/// Esito di una rilettura. Rovinato solo se il contenuto non corrisponde
-/// all'hash o non è un flusso valido (vedi `store::is_content_error`): ogni
-/// altro errore (disco, memoria, creazione del decodificatore, errori
-/// interni, o non riconosciuto) lascia l'originale illeggibile, cioè tenuto
-/// e da ricontrollare, mai eliminato.
+/// Outcome of a re-read. Corrupt only if the content does not match the hash
+/// or is not a valid stream (see `store::is_content_error`): any other error
+/// (disk, memory, decoder creation, internal errors, or unrecognized) leaves
+/// the original unreadable, i.e. kept and to re-check, never deleted.
 fn classify_check(r: Result<bool>) -> BlobCheck {
     match r {
         Ok(true) => BlobCheck::Ok,
@@ -2447,33 +2440,33 @@ fn classify_check(r: Result<bool>) -> BlobCheck {
     }
 }
 
-/// Inizio di un hash, per i messaggi.
+/// Start of a hash, for messages.
 pub(crate) fn short_hash(h: &str) -> String {
     h.chars().take(12).collect()
 }
 
-/// Esito della verifica degli originali.
+/// Outcome of the verification of the originals.
 #[derive(Debug, Clone, Default)]
 pub struct VerifyReport {
-    /// Originali controllati.
+    /// Originals checked.
     pub checked: usize,
-    /// Hash degli originali il cui contenuto non corrisponde più.
+    /// Hashes of the originals whose content no longer matches.
     pub corrupt: Vec<String>,
-    /// Hash degli originali che non si sono potuti leggere, con l'errore.
+    /// Hashes of the originals that could not be read, with the error.
     pub unreadable: Vec<(String, String)>,
-    /// Verifica interrotta prima della fine.
+    /// Verification interrupted before the end.
     pub cancelled: bool,
-    /// Registro completo della verifica, se si è potuto scrivere.
+    /// Full verification log, if it could be written.
     pub log_file: Option<PathBuf>,
-    /// Il catalogo non si è potuto aggiornare con l'esito (i segni dei
-    /// rovinati restano quelli di prima): il messaggio d'errore.
+    /// The catalog could not be updated with the outcome (the corrupt flags
+    /// stay as before): the error message.
     pub mark_error: Option<String>,
-    /// Il registro non si è potuto scrivere: il messaggio d'errore.
+    /// The log could not be written: the error message.
     pub log_error: Option<String>,
 }
 
-/// L'errore viene dal disco (lettura, file mancante, permessi), non dal
-/// contenuto: un errore del sistema operativo da qualche parte nella catena.
+/// The error comes from the disk (read, missing file, permissions), not from
+/// the content: an operating system error somewhere in the chain.
 fn is_io_error(e: &anyhow::Error) -> bool {
     e.chain().any(|c| {
         c.downcast_ref::<std::io::Error>().is_some_and(|io| {
@@ -2486,12 +2479,12 @@ fn is_io_error(e: &anyhow::Error) -> bool {
     })
 }
 
-/// Sposta le copie di lavoro degli editor esterni (con i loro file di
-/// modifiche) da `cache/edit`, dove stavano fino alla 0.1.4, a `edits/`:
-/// la cache deve restare tutta cancellabile. Nulla viene perso: se in
-/// `edits/` c'è già un file con lo stesso nome resta il più recente e l'altro
-/// si sposta accanto con un suffisso. Ciò che non si può spostare (file
-/// aperto in un editor) resta dov'è e si riprova alla prossima apertura.
+/// Moves external editor working copies (with their edit files) from
+/// `cache/edit`, where they lived up to 0.1.4, to `edits/`: the cache must
+/// stay fully deletable. Nothing is lost: if `edits/` already has a file with
+/// the same name, the most recent stays and the other is moved next to it
+/// with a suffix. What cannot be moved (file open in an editor) stays where it
+/// is and is retried at the next opening.
 fn migrate_edit_dir(root: &Path) {
     let old = root.join("cache/edit");
     let Ok(entries) = std::fs::read_dir(&old) else {
@@ -2501,60 +2494,60 @@ fn migrate_edit_dir(root: &Path) {
     if std::fs::create_dir_all(&new).is_err() {
         return;
     }
-    // Quello che non si sposta resta in `cache/edit`: nessuna pulizia della
-    // cache lo tocca (vedi `sweep_temps`), e si riprova alla prossima apertura.
+    // What is not moved stays in `cache/edit`: no cache cleanup touches it
+    // (see `sweep_temps`), and it is retried at the next opening.
     for e in entries.flatten() {
         let target = new.join(e.file_name());
         match rename_no_replace(&e.path(), &target) {
             Ok(()) => continue,
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(err) => {
-                log::warn!("{}: non spostato in edits/: {err}", e.path().display());
+                log::warn!("{}: not moved to edits/: {err}", e.path().display());
                 continue;
             }
         }
-        // Cartella già presente: file per file, senza perdere nulla.
+        // Folder already present: file by file, without losing anything.
         if e.path().is_dir() {
             if let Err(err) = std::fs::create_dir_all(&target) {
-                log::warn!("{}: cartella non creata: {err}", target.display());
+                log::warn!("{}: folder not created: {err}", target.display());
                 continue;
             }
             for f in std::fs::read_dir(e.path()).into_iter().flatten().flatten() {
                 let t = target.join(f.file_name());
                 if let Err(err) = move_keeping_newer(&f.path(), &t) {
-                    log::warn!("{}: non spostato in edits/: {err}", f.path().display());
+                    log::warn!("{}: not moved to edits/: {err}", f.path().display());
                 }
             }
-            // Solo se ormai vuota.
+            // Only if empty by now.
             let _ = std::fs::remove_dir(e.path());
         } else {
             log::warn!(
-                "{}: in edits/ c'è già un file con lo stesso nome, resta in cache/edit",
+                "{}: edits/ already has a file with the same name, it stays in cache/edit",
                 e.path().display()
             );
         }
     }
-    // Solo se ormai vuota.
+    // Only if empty by now.
     let _ = std::fs::remove_dir(&old);
 }
 
-/// Rinomina `src` in `dest` senza mai sostituire un file o una cartella che
-/// c'è già (errore `AlreadyExists`). Su macOS (`renamex_np` con
-/// `RENAME_EXCL`) e Linux (`renameat2` con `RENAME_NOREPLACE`) il controllo
-/// è atomico; dove il sistema o il file system non lo offrono (Windows,
-/// alcuni dischi) si controlla e poi si rinomina: resta un istante in cui un
-/// file nuovo con lo stesso nome potrebbe comparire, rischio accettato
-/// perché durante la migrazione nessun altro scrive in quelle cartelle.
+/// Renames `src` to `dest` without ever replacing a file or folder that is
+/// already there (error `AlreadyExists`). On macOS (`renamex_np` with
+/// `RENAME_EXCL`) and Linux (`renameat2` with `RENAME_NOREPLACE`) the check is
+/// atomic; where the system or file system does not offer it (Windows, some
+/// disks) it checks and then renames: there remains an instant in which a new
+/// file with the same name might appear, an accepted risk because nobody
+/// else writes in those folders during the migration.
 fn rename_no_replace(src: &Path, dest: &Path) -> std::io::Result<()> {
     #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
     {
         use std::os::unix::ffi::OsStrExt;
         let from = std::ffi::CString::new(src.as_os_str().as_bytes())?;
         let to = std::ffi::CString::new(dest.as_os_str().as_bytes())?;
-        // SAFETY: due stringhe C valide e terminate da zero per tutta la chiamata.
+        // SAFETY: two valid, NUL-terminated C strings for the whole call.
         #[cfg(target_os = "macos")]
         let r = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) };
-        // SAFETY: come sopra; percorsi relativi alla cartella attuale come `rename`.
+        // SAFETY: as above; paths relative to the current directory like `rename`.
         #[cfg(target_os = "linux")]
         let r = unsafe {
             libc::renameat2(
@@ -2569,7 +2562,7 @@ fn rename_no_replace(src: &Path, dest: &Path) -> std::io::Result<()> {
             return Ok(());
         }
         let err = std::io::Error::last_os_error();
-        // Non supportato da questo sistema o file system: si ripiega sotto.
+        // Not supported by this system or file system: fall back below.
         let unsupported = matches!(
             err.raw_os_error(),
             Some(libc::EINVAL) | Some(libc::ENOTSUP) | Some(libc::ENOSYS)
@@ -2584,9 +2577,9 @@ fn rename_no_replace(src: &Path, dest: &Path) -> std::io::Result<()> {
     std::fs::rename(src, dest)
 }
 
-/// Sposta `src` in `dest`. Se `dest` esiste già, al suo posto resta il file
-/// modificato più di recente e l'altro va accanto con il suffisso
-/// `-cache-edit` (o `-cache-edit-2`…): nessuno dei due si perde.
+/// Moves `src` to `dest`. If `dest` already exists, the most recently
+/// modified file stays in its place and the other goes next to it with the
+/// suffix `-cache-edit` (or `-cache-edit-2`…): neither is lost.
 fn move_keeping_newer(src: &Path, dest: &Path) -> std::io::Result<()> {
     match rename_no_replace(src, dest) {
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -2615,7 +2608,7 @@ fn move_keeping_newer(src: &Path, dest: &Path) -> std::io::Result<()> {
     };
     let mtime = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
     if mtime(src) > mtime(dest) {
-        // Quello della cache è più recente: prende il posto, l'altro va accanto.
+        // The cache one is newer: it takes the place, the other goes next to it.
         rename_no_replace(dest, &side)?;
         rename_no_replace(src, dest)
     } else {
@@ -2623,15 +2616,14 @@ fn move_keeping_newer(src: &Path, dest: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Prepara in `tmp` il backup `src` da ripristinare, con il suo WAL e il
-/// suo indice se li ha (copiati insieme, poi riportati nel catalogo e
-/// tolti). Il cestino del backup riparte da adesso (la pulizia automatica
-/// dei 30 giorni non deve eliminare subito elementi cestinati tempo prima) e
-/// le eliminazioni da riprovare registrate nel backup non valgono più: le
-/// due cose insieme, e se non riescono il ripristino non si fa. Il resto
-/// (contatore delle cache, segno di catalogo cambiato) si prova un passo
-/// alla volta: un errore finisce nel registro. Alla fine il file è
-/// sincronizzato sul disco.
+/// Prepares in `tmp` the backup `src` to restore, with its WAL and index if it
+/// has them (copied together, then checkpointed into the catalog and
+/// removed). The backup's trash restarts from now (the 30-day automatic
+/// cleanup must not immediately delete items trashed long before) and the
+/// deletions to retry recorded in the backup no longer apply: the two things
+/// together, and if they fail the restore is not done. The rest (cache
+/// counter, catalog-changed mark) is tried one step at a time: an error ends
+/// up in the log. At the end the file is synced to disk.
 fn prepare_restored(src: &Path, tmp: &Path, old_gen: i64, library_id: Option<&str>) -> Result<()> {
     let side = |p: &Path, ext: &str| {
         let mut s = p.as_os_str().to_owned();
@@ -2658,12 +2650,12 @@ fn prepare_restored(src: &Path, tmp: &Path, old_gen: i64, library_id: Option<&st
             Ok(())
         })?;
         if let Err(e) = db.bump_cache_gen(old_gen) {
-            log::warn!("ripristino: contatore delle cache non aggiornato: {e:#}");
+            log::warn!("restore: cache counter not updated: {e:#}");
         }
         if let Err(e) = db.meta_set(META_CHANGED, "1") {
-            log::warn!("ripristino: segno di catalogo cambiato non scritto: {e:#}");
+            log::warn!("restore: catalog-changed mark not written: {e:#}");
         }
-        // Tutto nel file principale: WAL e indice non servono più.
+        // Everything in the main file: WAL and index are no longer needed.
         db.checkpoint_truncate()?;
     }
     for ext in ["-wal", "-shm"] {
@@ -2677,28 +2669,28 @@ fn prepare_restored(src: &Path, tmp: &Path, old_gen: i64, library_id: Option<&st
     Ok(())
 }
 
-/// Toglie i file temporanei di un ripristino accanto al catalogo.
+/// Removes the temporary files of a restore next to the catalog.
 fn remove_restore_temps(root: &Path) {
     for t in RESTORE_TEMPS {
         if let Err(e) = std::fs::remove_file(root.join(t)) {
             if e.kind() != std::io::ErrorKind::NotFound {
-                log::warn!("ripristino: {t} non tolto: {e}");
+                log::warn!("restore: {t} not removed: {e}");
             }
         }
     }
 }
 
-/// Mette il catalogo preparato `tmp` al posto di `path`. WAL e indice del
-/// catalogo attuale vanno tolti davvero: rimasti accanto al catalogo
-/// ripristinato, SQLite riporterebbe le pagine vecchie del WAL nel backup.
-/// Prima l'indice (si ricrea dal WAL), poi il WAL: se uno non si toglie
-/// (antivirus, indicizzazione su Windows) ci si ferma qui, i temporanei si
-/// tolgono e il catalogo attuale resta com'era, con il suo WAL. La
-/// generazione avanza solo dopo, e prima della rinomina: nessun istante in
-/// cui il catalogo nuovo ha la generazione vecchia. Se la rinomina non
-/// riesce il catalogo attuale si riapre normalmente: il suo WAL è già stato
-/// riportato nel file principale (vedi `ensure_wal_checkpointed`) o, se il
-/// catalogo non si apriva, è conservato nella copia "danneggiato".
+/// Puts the prepared catalog `tmp` in place of `path`. WAL and index of the
+/// current catalog must really be removed: left next to the restored
+/// catalog, SQLite would apply the old WAL pages to the backup.
+/// First the index (it is recreated from the WAL), then the WAL: if one
+/// cannot be removed (antivirus, indexing on Windows) stop here, the temps
+/// are removed and the current catalog stays as it was, with its WAL. The
+/// generation advances only after that, and before the rename: no instant in
+/// which the new catalog has the old generation. If the rename fails the
+/// current catalog reopens normally: its WAL was already checkpointed into
+/// the main file (see `ensure_wal_checkpointed`) or, if the catalog did not
+/// open, it is kept in the "danneggiato" copy.
 fn install_restored(root: &Path, tmp: &Path, path: &Path) -> Result<()> {
     for ext in ["-shm", "-wal"] {
         let mut side = path.as_os_str().to_owned();
@@ -2715,8 +2707,8 @@ fn install_restored(root: &Path, tmp: &Path, path: &Path) -> Result<()> {
             }
         }
     }
-    // Da qui il catalogo è un altro: le istanze ancora in vita sul vecchio
-    // non devono più scriverci (vedi `Drop`).
+    // From here the catalog is another one: instances still alive on the old
+    // one must no longer write to it (see `Drop`).
     bump_catalog_generation(root);
     if let Err(e) = std::fs::rename(tmp, path) {
         remove_restore_temps(root);
@@ -2727,8 +2719,8 @@ fn install_restored(root: &Path, tmp: &Path, path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Il WAL del catalogo in `path` non ha più nulla (manca o è vuoto): tutto
-/// è nel file principale, e toglierlo non perde modifiche.
+/// The WAL of the catalog in `path` holds nothing more (missing or empty):
+/// everything is in the main file, and removing it loses no changes.
 fn ensure_wal_checkpointed(path: &Path) -> Result<()> {
     let mut wal = path.as_os_str().to_owned();
     wal.push("-wal");
@@ -2741,31 +2733,31 @@ fn ensure_wal_checkpointed(path: &Path) -> Result<()> {
     }
 }
 
-/// File temporanei di un ripristino accanto al catalogo (il backup in
-/// preparazione e il suo WAL e indice): il primo è quello che prende il
-/// posto di `library.db`. Se restano (ripristino interrotto), la pulizia
-/// dei temporanei li toglie.
+/// Temporary files of a restore next to the catalog (the backup being
+/// prepared and its WAL and index): the first is the one that takes the place
+/// of `library.db`. If they remain (interrupted restore), the temp cleanup
+/// removes them.
 const RESTORE_TEMPS: [&str; 3] = [
     "library.db.restore",
     "library.db.restore-wal",
     "library.db.restore-shm",
 ];
 
-/// Copie da parte del catalogo attuale (con WAL e indice) fatte all'inizio
-/// di un ripristino, nella cartella dei backup. Se non servono (il backup
-/// regolare è riuscito) si tolgono al drop.
+/// Aside copies of the current catalog (with WAL and index) made at the start
+/// of a restore, in the backup folder. If not needed (the regular backup
+/// succeeded) they are removed on drop.
 struct AsideCopy {
-    /// (estensione: "", "-wal", "-shm"; copia da parte)
+    /// (extension: "", "-wal", "-shm"; aside copy)
     files: Vec<(&'static str, PathBuf)>,
-    /// Cartella dei backup: finché la copia vive, la pulizia dei
-    /// temporanei non tocca le copie da parte (vedi `restore_aside_begin`).
+    /// Backup folder: while the copy lives, the temp cleanup does not touch
+    /// the aside copies (see `restore_aside_begin`).
     dir: PathBuf,
 }
 
 impl AsideCopy {
     fn make(root: &Path, dir: &Path) -> Result<Self> {
         crate::db::restore_aside_begin(dir);
-        // Da qui il drop toglie la voce, anche se la copia non riesce.
+        // From here the drop removes the entry, even if the copy fails.
         let mut me = Self {
             files: Vec::new(),
             dir: dir.to_path_buf(),
@@ -2779,11 +2771,11 @@ impl AsideCopy {
                 "library.db{ext}{}",
                 crate::db::RESTORE_ASIDE_SUFFIX
             ));
-            // Al drop si toglie anche una copia a metà.
+            // On drop a half-made copy is removed too.
             me.files.push((ext, aside.clone()));
             std::fs::copy(&cur, &aside)?;
-            // La copia può avere la data del catalogo (macOS, Linux): con
-            // quella di adesso nessuna pulizia la prende per un resto vecchio.
+            // The copy may have the catalog's date (macOS, Linux): with the
+            // current one no cleanup takes it for an old leftover.
             std::fs::File::options()
                 .write(true)
                 .open(&aside)?
@@ -2793,9 +2785,9 @@ impl AsideCopy {
         Ok(me)
     }
 
-    /// Le copie diventano un backup "danneggiato" (nome libero: mai sopra un
-    /// altro), sincronizzate sul disco con la cartella. Se qualcosa non
-    /// riesce, i file già rinominati si tolgono e l'errore torna.
+    /// The copies become a "danneggiato" backup (free name: never over
+    /// another), synced to disk with the folder. If something fails, the files
+    /// already renamed are removed and the error is returned.
     fn keep_as_damaged(mut self, dir: &Path) -> Result<PathBuf> {
         if !self.files.iter().any(|(ext, _)| ext.is_empty()) {
             anyhow::bail!(tr!(BackupNotCatalog));
@@ -2816,8 +2808,8 @@ impl AsideCopy {
         };
         let files = std::mem::take(&mut self.files);
         let mut done: Vec<PathBuf> = Vec::new();
-        // Prima WAL e indice, per ultimo il catalogo: un backup "danneggiato"
-        // in elenco ha sempre i suoi file accanto.
+        // WAL and index first, the catalog last: a listed "danneggiato"
+        // backup always has its files next to it.
         let mut order = files.clone();
         order.sort_by_key(|(ext, _)| ext.is_empty());
         for (ext, aside) in &order {
@@ -2846,50 +2838,50 @@ impl Drop for AsideCopy {
             match std::fs::remove_file(p) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => log::warn!("{}: copia da parte non tolta: {e}", p.display()),
+                Err(e) => log::warn!("{}: aside copy not removed: {e}", p.display()),
             }
         }
         crate::db::restore_aside_end(&self.dir);
     }
 }
 
-/// Etichetta della copia grezza di un catalogo che non si apre (nome dei
-/// file su disco: non va cambiata).
+/// Label of the raw copy of a catalog that does not open (name of files on
+/// disk: must not change).
 const DAMAGED_LABEL: &str = "danneggiato";
 
-/// Blocco di una libreria: `library.lock` con pid e computer del processo
-/// che la tiene aperta, bloccato dal sistema operativo finché il processo
-/// vive. Se il processo muore (anche senza chiudere) il blocco si libera da
-/// solo e la libreria si riprende. Nello stesso processo le aperture
-/// condividono lo stesso blocco.
+/// Lock of a library: `library.lock` with pid and computer of the process
+/// that holds it open, locked by the operating system while the process
+/// lives. If the process dies (even without closing) the lock is released by
+/// itself and the library can be taken again. Within the same process the
+/// openings share the same lock.
 ///
-/// Sui dischi di rete il blocco vale solo se il protocollo lo inoltra al
-/// server (SMB di solito sì; NFS e alcuni NAS non sempre): due computer
-/// potrebbero non vedersi. Dove il file system rifiuta del tutto i blocchi
-/// la libreria si apre lo stesso, con un avviso nell'interfaccia (vedi
-/// `warning`), e si controlla almeno chi ha scritto il file per ultimo.
+/// On network disks the lock holds only if the protocol forwards it to the
+/// server (SMB usually does; NFS and some NAS not always): two computers might
+/// not see each other. Where the file system refuses locks altogether the
+/// library opens anyway, with a warning in the UI (see `warning`), and at
+/// least who last wrote the file is checked.
 pub(crate) struct LibraryLock {
     file: Option<std::fs::File>,
-    /// File di blocco aperto su un file system che non sa bloccare: si
-    /// svuota alla chiusura (vedi `clear_if_unlocked`).
+    /// Lock file open on a file system that cannot lock: emptied at closing
+    /// (see `clear_if_unlocked`).
     unlocked: Mutex<Option<std::fs::File>>,
-    /// Il file system non sa bloccare i file: avviso per l'interfaccia.
+    /// The file system cannot lock files: warning for the UI.
     warning: Option<String>,
-    /// Istanze di `Library` su questa cartella ancora in vita, anche se già
-    /// chiuse con `Library::close` (le loro connessioni tengono aperto il
-    /// catalogo): il ripristino si rifiuta finché ce n'è una. Cresce solo
-    /// tenendo `LOCKS` (vedi `acquire_with`), cala quando il [`LiveLock`]
-    /// dell'istanza si chiude.
+    /// `Library` instances on this folder still alive, even if already closed
+    /// with `Library::close` (their connections keep the catalog open): the
+    /// restore refuses while there is one. Grows only while holding `LOCKS`
+    /// (see `acquire_with`), drops when the instance's [`LiveLock`] is
+    /// closed.
     live: AtomicUsize,
-    /// Un ripristino tiene la cartella in modo esclusivo (vedi
-    /// [`ExclusiveLock`]): nessuna apertura finché non ha finito.
+    /// A restore holds the folder exclusively (see [`ExclusiveLock`]): no
+    /// opening until it has finished.
     restoring: AtomicBool,
-    /// Cartella (canonica) a cui vale, come nell'elenco `LOCKS`.
+    /// (Canonical) folder it applies to, as in the `LOCKS` list.
     key: PathBuf,
 }
 
-/// Blocco condiviso tenuto da un'istanza di `Library`: finché vive,
-/// l'istanza conta in `LibraryLock::live`.
+/// Shared lock held by a `Library` instance: while it lives, the instance
+/// counts in `LibraryLock::live`.
 pub(crate) struct LiveLock(Arc<LibraryLock>);
 
 impl std::ops::Deref for LiveLock {
@@ -2905,14 +2897,13 @@ impl Drop for LiveLock {
     }
 }
 
-/// Blocco tenuto in modo esclusivo da un ripristino: finché vive, ogni
-/// apertura della stessa cartella in questo processo è rifiutata
-/// (libreria occupata).
+/// Lock held exclusively by a restore: while it lives, every opening of the
+/// same folder in this process is refused (library busy).
 pub(crate) struct ExclusiveLock(Arc<LibraryLock>);
 
 impl Drop for ExclusiveLock {
     fn drop(&mut self) {
-        // Con l'elenco dei blocchi in mano, come chi controlla il segno.
+        // Holding the lock list, like whoever checks the flag.
         let _reg = LOCKS.lock().unwrap_or_else(|e| e.into_inner());
         self.0.restoring.store(false, Ordering::SeqCst);
     }
@@ -2920,21 +2911,21 @@ impl Drop for ExclusiveLock {
 
 static LOCKS: Mutex<Vec<(PathBuf, std::sync::Weak<LibraryLock>)>> = Mutex::new(Vec::new());
 
-/// Per quanto si riprova un blocco tenuto da questo stesso processo: è
-/// un'istanza appena chiusa che sta ancora rilasciando il file.
+/// How long a lock held by this same process is retried: it is an instance
+/// just closed that is still releasing the file.
 const SAME_PROCESS_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Byte letti al massimo dal file di blocco (pid e nome del computer):
-/// il file può essere stato scritto da chiunque abbia accesso al disco.
+/// Maximum bytes read from the lock file (pid and computer name): the file
+/// may have been written by anyone with access to the disk.
 const LOCK_FILE_MAX: u64 = 256;
-/// Lunghezza massima del nome del computer mostrato nei messaggi.
+/// Maximum length of the computer name shown in messages.
 const LOCK_HOST_MAX: usize = 64;
-/// Cifre massime del pid (un u32 ne ha al più 10).
+/// Maximum digits of the pid (a u32 has at most 10).
 const LOCK_PID_MAX: usize = 10;
 
-/// Solo caratteri stampabili (niente controlli, separatori di riga
-/// Unicode, controlli della direzione né caratteri di larghezza zero), al
-/// massimo `max`: il testo finisce in messaggi e nel registro.
+/// Only printable characters (no control characters, Unicode line
+/// separators, direction controls or zero-width characters), at most `max`:
+/// the text ends up in messages and in the log.
 fn printable(s: &str, max: usize) -> String {
     s.chars()
         .filter(|c| {
@@ -2946,12 +2937,13 @@ fn printable(s: &str, max: usize) -> String {
         .collect()
 }
 
-/// Proprietario scritto nel file di blocco: (pid, computer). Letti al più
-/// [`LOCK_FILE_MAX`] byte; pid di sole cifre, nome ripulito e accorciato.
+/// Owner written in the lock file: (pid, computer). At most
+/// [`LOCK_FILE_MAX`] bytes read; pid of digits only, name cleaned and
+/// shortened.
 fn lock_owner(path: &Path) -> Option<(String, String)> {
     use std::io::Read;
-    // Solo un file normale: una FIFO o un dispositivo al suo posto
-    // bloccherebbe la lettura (e un collegamento porterebbe altrove).
+    // Only a regular file: a FIFO or a device in its place would block the
+    // read (and a link would lead elsewhere).
     if !std::fs::symlink_metadata(path).ok()?.is_file() {
         return None;
     }
@@ -2964,7 +2956,7 @@ fn lock_owner(path: &Path) -> Option<(String, String)> {
     parse_lock_owner(&String::from_utf8_lossy(&buf))
 }
 
-/// Vedi [`lock_owner`].
+/// See [`lock_owner`].
 fn parse_lock_owner(text: &str) -> Option<(String, String)> {
     let mut lines = text.lines();
     let pid: String = lines.next()?.trim().to_string();
@@ -2975,8 +2967,8 @@ fn parse_lock_owner(text: &str) -> Option<(String, String)> {
     Some((pid, host))
 }
 
-/// Il processo `pid` di questo computer è ancora in vita? Nel dubbio sì
-/// (su Windows non si controlla).
+/// Is process `pid` on this computer still alive? When in doubt yes (not
+/// checked on Windows).
 fn pid_alive(pid: &str) -> bool {
     #[cfg(unix)]
     {
@@ -2986,7 +2978,7 @@ fn pid_alive(pid: &str) -> bool {
         if pid <= 0 {
             return true;
         }
-        // SAFETY: il segnale 0 non viene inviato, si controlla solo il pid.
+        // SAFETY: signal 0 is not sent, only the pid is checked.
         let r = unsafe { libc::kill(pid, 0) };
         r == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
     }
@@ -2997,20 +2989,20 @@ fn pid_alive(pid: &str) -> bool {
     }
 }
 
-/// Apre `library.lock` per scriverci. Non segue i collegamenti simbolici e
-/// accetta solo un file normale: in una libreria su un disco condiviso il
-/// file potrebbe puntare altrove, e scriverci distruggerebbe il bersaglio
-/// (un altro catalogo, un originale).
+/// Opens `library.lock` for writing. Does not follow symbolic links and
+/// accepts only a regular file: in a library on a shared disk the file might
+/// point elsewhere, and writing to it would destroy the target (another
+/// catalog, an original).
 fn open_lock_file(path: &Path) -> Result<std::fs::File> {
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        // O_NONBLOCK: una FIFO al posto del file non blocca l'apertura.
+        // O_NONBLOCK: a FIFO in place of the file does not block the open.
         opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    // Su Windows il collegamento si riconosce prima di aprirlo.
+    // On Windows the link is detected before opening it.
     #[cfg(not(unix))]
     if std::fs::symlink_metadata(path).is_ok_and(|m| !m.is_file()) {
         anyhow::bail!(tr!(LockFileNotAFile));
@@ -3027,8 +3019,8 @@ fn open_lock_file(path: &Path) -> Result<std::fs::File> {
     Ok(f)
 }
 
-/// Scrive questo processo nel file di blocco (da capo); un errore si
-/// registra soltanto: il file serve per i messaggi, il blocco vale lo stesso.
+/// Writes this process into the lock file (from the start); an error is only
+/// logged: the file is for the messages, the lock holds anyway.
 fn write_lock_owner(f: &mut std::fs::File, me: &(String, String)) {
     use std::io::{Seek, Write};
     let res = f
@@ -3037,25 +3029,25 @@ fn write_lock_owner(f: &mut std::fs::File, me: &(String, String)) {
         .and_then(|_| write!(f, "{}\n{}\n", me.0, me.1))
         .and_then(|_| f.flush());
     if let Err(e) = res {
-        log::warn!("file di blocco della libreria non scritto: {e}");
+        log::warn!("library lock file not written: {e}");
     }
 }
 
 impl LibraryLock {
-    /// Blocco della libreria, condiviso con le altre aperture della stessa
-    /// cartella in questo processo. L'istanza conta tra quelle in vita
-    /// (vedi `live`) da subito, con l'elenco dei blocchi in mano: un
-    /// ripristino non può passare tra il blocco e l'apertura del catalogo.
+    /// Library lock, shared with the other openings of the same folder in
+    /// this process. The instance counts among the live ones (see `live`)
+    /// right away, while holding the lock list: a restore cannot slip in
+    /// between the lock and the opening of the catalog.
     fn acquire(root: &Path) -> Result<LiveLock> {
         Self::acquire_with(root, true).map(LiveLock)
     }
 
-    /// Come `acquire`, ma rifiuta (libreria occupata) se in questo processo
-    /// c'è ancora in vita un'istanza sulla cartella, anche già chiusa (es.
-    /// la manutenzione che non ha ancora finito): per il ripristino di un
-    /// backup, che non deve trovare connessioni aperte sul catalogo.
-    /// Finché il valore restituito vive la cartella resta del ripristino:
-    /// le aperture (anche condivise) sono rifiutate.
+    /// Like `acquire`, but refuses (library busy) if in this process there is
+    /// still a live instance on the folder, even one already closed (e.g.
+    /// maintenance that has not finished yet): for restoring a backup, which
+    /// must not find open connections on the catalog.
+    /// While the returned value lives the folder belongs to the restore:
+    /// openings (even shared ones) are refused.
     fn acquire_unshared(root: &Path) -> Result<ExclusiveLock> {
         Self::acquire_with(root, false).map(ExclusiveLock)
     }
@@ -3068,9 +3060,9 @@ impl LibraryLock {
             printable(&host_name(), LOCK_HOST_MAX),
         );
         let started = std::time::Instant::now();
-        // Un'istanza di questo processo appena chiusa (riferimento morto
-        // ancora nell'elenco): il suo file può essere ancora bloccato per un
-        // attimo. Si ricorda tra un tentativo e l'altro.
+        // An instance of this process just closed (dead reference still in
+        // the list): its file may still be locked for a moment. Remembered
+        // between one attempt and the next.
         let mut recently_ours = false;
         loop {
             let mut reg = LOCKS.lock().unwrap_or_else(|e| e.into_inner());
@@ -3079,9 +3071,9 @@ impl LibraryLock {
                 .find(|(k, _)| *k == key)
                 .and_then(|(_, w)| w.upgrade())
             {
-                // Un ripristino in corso esclude tutti; altrimenti si
-                // condivide, e un ripristino entra solo se nessuna istanza
-                // è ancora in vita.
+                // A running restore excludes everyone; otherwise it is
+                // shared, and a restore gets in only if no instance is still
+                // alive.
                 let restoring = l.restoring.load(Ordering::SeqCst);
                 if !restoring && (share || l.live.load(Ordering::SeqCst) == 0) {
                     if share {
@@ -3091,9 +3083,9 @@ impl LibraryLock {
                     }
                     return Ok(l);
                 }
-                // Prima l'elenco, poi il riferimento: se `l` è l'ultimo, il
-                // suo drop riprende `LOCKS` (con l'elenco ancora tenuto
-                // sarebbe uno stallo).
+                // First the list, then the reference: if `l` is the last one,
+                // its drop takes `LOCKS` again (with the list still held it
+                // would deadlock).
                 drop(reg);
                 drop(l);
                 anyhow::bail!(tr!(LibraryBusy));
@@ -3109,12 +3101,12 @@ impl LibraryLock {
                     return Ok(l);
                 }
                 Err(std::fs::TryLockError::WouldBlock) => {
-                    // Su Windows il file bloccato non si può leggere: niente dettagli.
+                    // On Windows the locked file cannot be read: no details.
                     let owner = lock_owner(&path);
                     let ours = recently_ours || owner.as_ref() == Some(&me);
                     if ours && started.elapsed() < SAME_PROCESS_LOCK_WAIT {
-                        // Si aspetta senza tenere l'elenco dei blocchi: le
-                        // altre aperture (e chi sta rilasciando) non si fermano.
+                        // Wait without holding the lock list: the other
+                        // openings (and whoever is releasing) do not stop.
                         drop(f);
                         drop(reg);
                         std::thread::sleep(std::time::Duration::from_millis(25));
@@ -3129,14 +3121,14 @@ impl LibraryLock {
                         tr!(LibraryLocked, who = who),
                     ));
                 }
-                // File system senza blocchi (alcuni dischi di rete): si apre
-                // lo stesso, ma l'interfaccia avvisa. Se il file dice che
-                // l'ha aperta per ultimo un altro computer o processo, lo si
-                // scrive nell'avviso (potrebbe essere ancora aperta là).
+                // File system without locks (some network disks): open
+                // anyway, but the UI warns. If the file says another computer
+                // or process opened it last, that goes in the warning (it
+                // might still be open there).
                 Err(std::fs::TryLockError::Error(e)) => {
-                    log::warn!("blocco della libreria non disponibile: {e}");
+                    log::warn!("library lock not available: {e}");
                     let w = unlocked_warning(&mut f, &path, &me);
-                    // Il file resta aperto per svuotarlo alla chiusura.
+                    // The file stays open to empty it at closing.
                     let l = Self::register(&mut reg, key, None, Some(f), Some(w));
                     l.claim(share);
                     return Ok(l);
@@ -3145,8 +3137,8 @@ impl LibraryLock {
         }
     }
 
-    /// Blocco appena registrato (con `LOCKS` in mano): di un'istanza in più
-    /// (`share`) o di un ripristino.
+    /// Lock just registered (holding `LOCKS`): for one more instance
+    /// (`share`) or for a restore.
     fn claim(&self, share: bool) {
         if share {
             self.live.fetch_add(1, Ordering::SeqCst);
@@ -3174,21 +3166,22 @@ impl LibraryLock {
         l
     }
 
-    /// Senza blocchi del file system: svuota il file di blocco (la libreria
-    /// non è più aperta qui). Con il blocco vero non serve: si libera da solo.
+    /// Without file system locks: empties the lock file (the library is no
+    /// longer open here). With a real lock it is not needed: it is released
+    /// by itself.
     pub(crate) fn clear_if_unlocked(&self) {
         let mut g = self.unlocked.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(f) = g.as_mut() {
             if let Err(e) = f.set_len(0) {
-                log::warn!("file di blocco della libreria non svuotato: {e}");
+                log::warn!("library lock file not emptied: {e}");
             }
         }
     }
 }
 
-/// Avviso per una libreria su un file system senza blocchi; il file di
-/// blocco viene comunque riscritto con questo processo. Un processo di
-/// questo stesso computer che non è più in vita non conta (chiusura mancata).
+/// Warning for a library on a file system without locks; the lock file is
+/// rewritten with this process anyway. A process of this same computer that
+/// is no longer alive does not count (missed closing).
 fn unlocked_warning(f: &mut std::fs::File, path: &Path, me: &(String, String)) -> String {
     let other = lock_owner(path)
         .filter(|o| o != me)
@@ -3203,23 +3196,23 @@ fn unlocked_warning(f: &mut std::fs::File, path: &Path, me: &(String, String)) -
 
 impl Drop for LibraryLock {
     fn drop(&mut self) {
-        // Tutto con l'elenco dei blocchi in mano: una nuova apertura della
-        // stessa cartella in questo processo (che scrive il file di blocco
-        // tenendo `LOCKS`) non può passare in mezzo, così lo svuotamento
-        // non cancella il proprietario appena scritto da lei.
+        // Everything while holding the lock list: a new opening of the same
+        // folder in this process (which writes the lock file while holding
+        // `LOCKS`) cannot slip in between, so emptying does not erase the
+        // owner it just wrote.
         let mut reg = LOCKS.lock().unwrap_or_else(|e| e.into_inner());
-        // Solo le voci morte (questa compresa): una nuova apertura della
-        // stessa cartella, già registrata, resta.
+        // Only dead entries (this one included): a new opening of the same
+        // folder, already registered, stays.
         let me: *const LibraryLock = self;
         reg.retain(|(_, w)| w.strong_count() > 0 && !std::ptr::eq(w.as_ptr(), me));
-        // Tolta la voce, senza blocchi del file system il file si svuota;
-        // non se nel frattempo la stessa cartella è stata riaperta (una voce
-        // viva con la stessa chiave): il file ora dice chi l'ha aperta.
+        // With the entry removed, without file system locks the file is
+        // emptied; not if the same folder was reopened in the meantime (a live
+        // entry with the same key): the file now says who opened it.
         if !reg.iter().any(|(k, _)| *k == self.key) {
             self.clear_if_unlocked();
         }
-        // Il file si rilascia prima di lasciare `LOCKS`: chi apre di nuovo
-        // (e aspetta su `LOCKS`) lo trova già libero.
+        // The file is released before letting go of `LOCKS`: whoever opens
+        // again (and waits on `LOCKS`) finds it already free.
         drop(self.file.take());
         drop(
             self.unlocked
@@ -3231,12 +3224,12 @@ impl Drop for LibraryLock {
     }
 }
 
-/// Nome di questo computer (per il messaggio di libreria in uso).
+/// Name of this computer (for the library-in-use message).
 fn host_name() -> String {
     #[cfg(unix)]
     {
         let mut buf = [0u8; 256];
-        // SAFETY: il buffer è valido per tutta la sua lunghezza.
+        // SAFETY: the buffer is valid for its whole length.
         if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } == 0 {
             let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
             return String::from_utf8_lossy(&buf[..end]).into_owned();
@@ -3249,7 +3242,7 @@ fn host_name() -> String {
     }
 }
 
-/// Backup del catalogo di una libreria, dal più recente: (nome, byte).
+/// Catalog backups of a library, most recent first: (name, bytes).
 fn backups_in(root: &Path) -> Vec<(String, u64)> {
     let dir = crate::db::backup_dir(&root.join("library.db"));
     let mut v: Vec<(String, u64)> = std::fs::read_dir(dir)
@@ -3268,7 +3261,7 @@ fn backups_in(root: &Path) -> Vec<(String, u64)> {
     v
 }
 
-/// Vero per i file (o cartelle) più vecchi di un'ora.
+/// True for files (or folders) older than one hour.
 fn is_stale(p: &Path) -> bool {
     std::fs::symlink_metadata(p)
         .and_then(|m| m.modified())
@@ -3277,10 +3270,10 @@ fn is_stale(p: &Path) -> bool {
         .is_some_and(|a| a.as_secs() > STALE_TEMP_SECS)
 }
 
-/// File e cartelle temporanei vecchi in `dir`, fino a `depth` livelli: i
-/// nomi dei temporanei di `tempfile` (`.tmp…`, anche le copie di lavoro),
-/// dei backup in scrittura (`.library-….tmp`) e delle copie fatte da parte
-/// durante un ripristino (`….ripristino.tmp`).
+/// Old temporary files and folders in `dir`, up to `depth` levels: the names
+/// of `tempfile` temps (`.tmp…`, also working copies), of backups being
+/// written (`.library-….tmp`) and of the copies set aside during a restore
+/// (`….ripristino.tmp`).
 pub(crate) fn stale_temps_in(dir: &Path, depth: usize) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut walk = walkdir::WalkDir::new(dir)
@@ -3293,14 +3286,14 @@ pub(crate) fn stale_temps_in(dir: &Path, depth: usize) -> Vec<PathBuf> {
         let temp = n.starts_with(".tmp")
             || (n.starts_with(".library-") && n.ends_with(".tmp"))
             || n.ends_with(crate::db::RESTORE_ASIDE_SUFFIX);
-        // Copie da parte di un ripristino in corso in questo processo: servono.
+        // Aside copies of a restore running in this process: still needed.
         let restoring = n.ends_with(crate::db::RESTORE_ASIDE_SUFFIX)
             && e.path()
                 .parent()
                 .is_some_and(crate::db::restore_in_progress);
         if temp && !restoring {
             if e.file_type().is_dir() {
-                // Una cartella temporanea si toglie intera: non si scende.
+                // A temporary folder is removed whole: do not descend.
                 walk.skip_current_dir();
             }
             if is_stale(e.path()) {
@@ -3311,8 +3304,8 @@ pub(crate) fn stale_temps_in(dir: &Path, depth: usize) -> Vec<PathBuf> {
     out
 }
 
-/// Elimina file e cartelle: (quanti, byte liberati). Si ferma appena
-/// `stop` è vero (libreria in chiusura).
+/// Deletes files and folders: (how many, bytes freed). Stops as soon as
+/// `stop` is true (library closing).
 fn remove_all(paths: Vec<PathBuf>, stop: &dyn Fn() -> bool) -> (usize, u64) {
     let mut n = 0;
     let mut bytes = 0;
@@ -3343,30 +3336,30 @@ fn remove_all(paths: Vec<PathBuf>, stop: &dyn Fn() -> bool) -> (usize, u64) {
     (n, bytes)
 }
 
-/// Hash (blake3, come gli originali) del contenuto di un file.
+/// Hash (blake3, like the originals) of a file's content.
 fn file_hash(p: &Path) -> std::io::Result<String> {
     let mut hasher = blake3::Hasher::new();
     hasher.update_reader(std::fs::File::open(p)?)?;
     Ok(hasher.finalize().to_hex().to_string())
 }
 
-/// Volti trovati in una foto, con il ritaglio di ciascuno.
+/// Faces found in a photo, with the crop of each.
 type FacesFound = (Vec<faces::Face>, Vec<RgbImage>);
 
-/// Foto analizzate per blocco: abbastanza per tenere occupati i thread,
-/// abbastanza poche perché l'annullamento sia rapido.
+/// Photos analyzed per batch: enough to keep the threads busy, few enough
+/// for cancelling to be quick.
 const FACES_BATCH: usize = 64;
 
-/// Fasi della verifica completa della libreria.
+/// Phases of the full library verification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RebuildPhase {
-    /// Rilettura degli originali.
+    /// Re-reading the originals.
     Verify,
-    /// Rigenerazione di miniature, anteprime e copie di lavoro.
+    /// Regenerating thumbnails, previews and working copies.
     Caches,
 }
 
-/// Miniature di un elemento (vedi `Library::thumb_set`).
+/// Thumbnails of an item (see `Library::thumb_set`).
 struct ThumbSet {
     hash: String,
     base_big: PathBuf,
@@ -3376,47 +3369,46 @@ struct ThumbSet {
     adj: Option<Adjustments>,
 }
 
-/// Lato dei ritagli dei volti (pixel).
+/// Side of the face crops (pixels).
 const FACE_CROP: u32 = 192;
 const FACE_QUALITY: u8 = 85;
 
-/// Marcatore che la copia di sicurezza (specchio) lascia nella sua cartella.
+/// Marker the backup copy (mirror) leaves in its folder.
 pub const BACKUP_MARKER: &str = "photoapp-backup.json";
-/// Lo stesso marcatore dopo che la copia è stata aperta come libreria.
+/// The same marker after the copy has been opened as a library.
 pub const BACKUP_MARKER_DETACHED: &str = "photoapp-backup.staccato.json";
 
-/// Una copia di sicurezza aperta come libreria diventa una libreria a sé:
-/// nuovo identificativo e marcatore messo da parte, così la copia di
-/// sicurezza della libreria originale non ci scrive più sopra (troverebbe
-/// una cartella senza il suo marcatore e si fermerebbe).
+/// A backup copy opened as a library becomes a library of its own: new
+/// identifier and marker set aside, so the backup copy of the original
+/// library no longer writes over it (it would find a folder without its
+/// marker and stop).
 fn detach_backup_mirror(root: &Path, db: &Db) -> Result<()> {
     let marker = root.join(BACKUP_MARKER);
     if !marker.exists() {
         return Ok(());
     }
     let detached = root.join(BACKUP_MARKER_DETACHED);
-    // Già staccata in un'apertura precedente (il marcatore non si era potuto
-    // rinominare): l'id non cambia di nuovo, si riprova solo la rinomina.
+    // Already detached in a previous opening (the marker could not be
+    // renamed): the id does not change again, only the rename is retried.
     if !detached.exists() {
         let id = db.reset_library_id()?;
-        log::warn!("copia di sicurezza aperta come libreria: staccata (nuovo id {id})");
+        log::warn!("backup copy opened as a library: detached (new id {id})");
     }
-    // La copia controlla il marcatore della libreria d'origine, non il
-    // catalogo: finché il marcatore resta, la libreria d'origine
-    // riscriverebbe qui il suo catalogo sopra a questo. Se non si può
-    // rinominare (file bloccato da un antivirus o da un programma di
-    // sincronizzazione) si scrive accanto il marcatore "staccata", che il
-    // motore della copia rispetta comunque. Su un disco di sola lettura non
-    // riesce nessuno dei due, ma lì nemmeno la copia può scrivere.
+    // The backup checks the marker of the source library, not the catalog:
+    // while the marker stays, the source library would write its catalog
+    // here over this one. If it cannot be renamed (file locked by an
+    // antivirus or a sync program) the "detached" marker is written next to
+    // it, which the backup engine respects anyway. On a read-only disk
+    // neither succeeds, but there the backup cannot write either.
     match std::fs::rename(&marker, &detached) {
         Ok(()) => crate::store::sync_dir(root),
         Err(e) => {
-            log::warn!("marcatore della copia non rinominato: {e}");
+            log::warn!("backup marker not renamed: {e}");
             if !detached.exists() {
                 let res = std::fs::write(&detached, b"{\"detached\":true}\n");
                 match res {
                     Ok(()) => crate::store::sync_dir(root),
-                    Err(e) => log::warn!("marcatore \"staccata\" non scritto: {e}"),
+                    Err(e) => log::warn!("\"detached\" marker not written: {e}"),
                 }
             }
         }
@@ -3424,7 +3416,7 @@ fn detach_backup_mirror(root: &Path, db: &Db) -> Result<()> {
     Ok(())
 }
 
-/// Estensione dai primi byte del contenuto (per recuperare file senza nome).
+/// Extension from the first bytes of the content (to recover unnamed files).
 pub fn sniff_ext(b: &[u8]) -> Option<&'static str> {
     let at = |i: usize, sig: &[u8]| b.get(i..i + sig.len()) == Some(sig);
     if at(0, &[0xFF, 0xD8, 0xFF]) {
@@ -3445,7 +3437,7 @@ pub fn sniff_ext(b: &[u8]) -> Option<&'static str> {
     if at(0, b"BM") {
         return Some("bmp");
     }
-    // Matroska / WebM (EBML): il tipo è scritto nell'intestazione.
+    // Matroska / WebM (EBML): the type is written in the header.
     if at(0, &[0x1A, 0x45, 0xDF, 0xA3]) {
         let head = &b[..b.len().min(64)];
         return Some(if head.windows(4).any(|w| w == b"webm") {
@@ -3478,8 +3470,8 @@ pub fn sniff_ext(b: &[u8]) -> Option<&'static str> {
         return Some("crw");
     }
     if at(0, b"II*\0") || at(0, b"MM\0*") {
-        // TIFF e molti RAW hanno la stessa intestazione: si distingue dal
-        // produttore scritto nei primi KB (il lettore RAW guarda il contenuto).
+        // TIFF and many RAWs have the same header: tell them apart by the
+        // maker written in the first KB (the RAW reader looks at the content).
         let head = &b[..b.len().min(8192)];
         let has = |s: &[u8]| head.windows(s.len()).any(|w| w == s);
         return Some(if at(8, b"CR") || has(b"Canon") {
@@ -3502,8 +3494,8 @@ pub fn sniff_ext(b: &[u8]) -> Option<&'static str> {
     if at(4, b"moov") || at(4, b"mdat") || at(4, b"wide") {
         return Some("mov");
     }
-    // MPEG-TS delle videocamere (AVCHD .mts/.m2ts: pacchetti di 192 byte con
-    // 4 byte di orario prima del byte di sincronia 0x47; .ts: 188 byte).
+    // Camcorder MPEG-TS (AVCHD .mts/.m2ts: 192-byte packets with a 4-byte
+    // timestamp before the 0x47 sync byte; .ts: 188 bytes).
     let sync = |start: usize, step: usize| (0..3).all(|k| b.get(start + k * step) == Some(&0x47));
     if sync(4, 192) || sync(0, 188) {
         return Some("mts");
@@ -3532,21 +3524,21 @@ mod tests {
         let adj_s = write(format!("cache/thumbs-s/ab/{h}-0123456789.jpg"));
         let face = write("cache/faces/07/7.jpg".into());
         let preview = write(format!("cache/previews/ab/{h}.jpg"));
-        // Nomi che l'app non scrive: restano.
+        // Names the app does not write: they stay.
         let other = write("cache/thumbs/ab/IMG-0001.jpg".into());
         let failed = write(format!("cache/thumbs/ab/{h}-failed"));
         drop_unreadable_thumb_derivatives(root);
         assert!(base.exists() && preview.exists() && other.exists() && failed.exists());
         assert!(!adj.exists() && !adj_s.exists() && !base_s.exists() && !face.exists());
         assert!(root.join(THUMB_FIX_MARKER).exists());
-        // Dopo il segno non si tocca più nulla.
+        // After the marker nothing is touched any more.
         let adj2 = write(format!("cache/thumbs/ab/{h}-9876543210.jpg"));
         drop_unreadable_thumb_derivatives(root);
         assert!(adj2.exists());
     }
 
-    /// Una cartella della cache che è un collegamento a una cartella di foto
-    /// non va seguita.
+    /// A cache folder that is a link to a photo folder must not be
+    /// followed.
     #[cfg(unix)]
     #[test]
     fn thumb_fix_does_not_follow_symlinks() {
@@ -3598,7 +3590,7 @@ mod tests {
         assert_eq!(sniff_ext(b"\0MRM\0\0\0\0"), Some("mrw"));
         assert_eq!(sniff_ext(b"II\x1a\0\0\0HEAPCCDR"), Some("crw"));
         assert_eq!(sniff_ext(b"testo qualsiasi"), None);
-        // Tutte le estensioni riconosciute sono importabili.
+        // All recognized extensions are importable.
         for ext in ["avi", "webm", "mkv", "mts", "x3f", "mrw", "crw"] {
             assert!(
                 crate::meta::classify(Path::new(&format!("x.{ext}"))).is_some(),
@@ -3634,13 +3626,13 @@ mod tests {
             .set_modified(old)
             .unwrap();
         let lib = Library::open(&root).unwrap();
-        // Spostamento in background dopo l'apertura.
+        // Move in the background after opening.
         assert!(root.join("cache/edit").exists());
         lib.after_open_maintenance();
         let e = lib.edits_dir();
         assert_eq!(std::fs::read(e.join("5/a.jpg.xmp")).unwrap(), b"x");
         assert!(e.join("6/c.xmp").exists());
-        // Conflitto: al suo posto il più recente, l'altro accanto con un suffisso.
+        // Conflict: the newest in place, the other next to it with a suffix.
         assert_eq!(std::fs::read(e.join("6/b.pp3")).unwrap(), b"nuovo");
         assert_eq!(std::fs::read(e.join("6/b-cache-edit.pp3")).unwrap(), b"gia");
         assert_eq!(std::fs::read(e.join("6/d.xmp")).unwrap(), b"nuovo in edits");
@@ -3648,7 +3640,7 @@ mod tests {
             std::fs::read(e.join("6/d-cache-edit.xmp")).unwrap(),
             b"vecchio in cache"
         );
-        // Nulla resta nella cache.
+        // Nothing stays in the cache.
         assert!(!root.join("cache/edit").exists());
     }
 
@@ -3666,8 +3658,8 @@ mod tests {
         assert!(rename_no_replace(&d.join("c"), &d.join("e")).is_err());
         rename_no_replace(&d.join("a"), &d.join("nuovo")).unwrap();
         assert_eq!(std::fs::read(d.join("nuovo")).unwrap(), b"a");
-        // Un file che non si sposta (in edits/ c'è già una cartella con lo
-        // stesso nome) resta in cache/edit, anche dopo la pulizia.
+        // A file that is not moved (edits/ already has a folder with the same
+        // name) stays in cache/edit, even after the cleanup.
         let root = d.join("L.photoapp");
         std::fs::create_dir_all(root.join("cache/edit")).unwrap();
         std::fs::create_dir_all(root.join("edits/7")).unwrap();
@@ -3687,10 +3679,10 @@ mod tests {
         let victim = dir.path().join("vittima.db");
         std::fs::write(&victim, b"contenuto prezioso").unwrap();
         std::os::unix::fs::symlink(&victim, root.join("library.lock")).unwrap();
-        let err = Library::open(&root).err().expect("apertura rifiutata");
+        let err = Library::open(&root).err().expect("opening refused");
         assert!(format!("{err:#}").contains("library.lock"), "{err:#}");
         assert_eq!(std::fs::read(&victim).unwrap(), b"contenuto prezioso");
-        // Anche una cartella al posto del file si rifiuta.
+        // A folder in place of the file is refused too.
         std::fs::remove_file(root.join("library.lock")).unwrap();
         std::fs::create_dir(root.join("library.lock")).unwrap();
         assert!(Library::open(&root).is_err());
@@ -3701,10 +3693,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("L.photoapp");
         std::fs::create_dir_all(&root).unwrap();
-        // Blocco lasciato da un processo morto: si riprende.
+        // Lock left by a dead process: it is taken over.
         std::fs::write(root.join("library.lock"), b"999999\naltro-mac\n").unwrap();
         let lib = Library::open(&root).unwrap();
-        // Su Windows il blocco è obbligatorio: il file bloccato non si legge.
+        // On Windows the lock is mandatory: the locked file cannot be read.
         #[cfg(unix)]
         {
             let text = std::fs::read_to_string(root.join("library.lock")).unwrap();
@@ -3713,22 +3705,22 @@ mod tests {
                 "{text}"
             );
         }
-        // Nello stesso processo si condivide.
+        // Within the same process it is shared.
         let again = Library::open(&root).unwrap();
         drop((lib, again));
-        // Un altro processo (simulato con un altro handle bloccato) la tiene.
+        // Another process (simulated with another locked handle) holds it.
         let other = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .open(root.join("library.lock"))
             .unwrap();
         other.try_lock().unwrap();
-        let err = Library::open(&root).err().expect("libreria in uso");
+        let err = Library::open(&root).err().expect("library in use");
         assert_eq!(
             crate::error::kind_of(&err),
             Some(crate::error::ErrorKind::Locked)
         );
-        // Nemmeno il ripristino di un backup tocca una libreria in uso.
+        // Not even restoring a backup touches a library in use.
         let backup = Db::open(&root.join("library.db"))
             .unwrap()
             .backup(&root.join("library.db"), "manuale")
@@ -3746,36 +3738,36 @@ mod tests {
             parse_lock_owner("123\nmac-di-casa\n"),
             Some(("123".into(), "mac-di-casa".into()))
         );
-        // Pid non numerico, vuoto o troppo lungo: nessun proprietario.
+        // Non-numeric, empty or too long pid: no owner.
         for bad in ["", "\nhost", "12a\nhost", "-1\nhost", "12345678901\nhost"] {
             assert_eq!(parse_lock_owner(bad), None, "{bad:?}");
         }
-        // Nome del computer: solo caratteri stampabili, al massimo 64.
+        // Computer name: only printable characters, at most 64.
         let (_, host) = parse_lock_owner("7\nma\u{1b}[31mc\u{2028}x\u{7}").unwrap();
         assert_eq!(host, "ma[31mcx");
-        // Direzione del testo e larghezza zero: tolti.
+        // Text direction and zero width: removed.
         let (_, host) = parse_lock_owner("7\nab\u{202e}c\u{200b}d\u{2067}\u{feff}").unwrap();
         assert_eq!(host, "abcd");
         let (_, host) = parse_lock_owner(&format!("7\n{}", "h".repeat(500))).unwrap();
         assert_eq!(host.chars().count(), LOCK_HOST_MAX);
-        // File enorme: se ne legge solo l'inizio.
+        // Huge file: only its start is read.
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("library.lock");
         std::fs::write(&p, format!("42\n{}", "x".repeat(1 << 20))).unwrap();
         let (pid, host) = lock_owner(&p).unwrap();
         assert_eq!(pid, "42");
         assert!(host.len() <= LOCK_HOST_MAX);
-        // Una FIFO al posto del file di blocco: nessuna lettura (che
-        // resterebbe bloccata), nessun proprietario.
+        // A FIFO in place of the lock file: no read (which would hang), no
+        // owner.
         #[cfg(unix)]
         {
             let fifo = dir.path().join("fifo.lock");
             let c = std::ffi::CString::new(fifo.to_string_lossy().as_bytes()).unwrap();
-            // SAFETY: percorso valido e terminato da zero.
+            // SAFETY: valid, NUL-terminated path.
             assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
             assert_eq!(lock_owner(&fifo), None);
         }
-        // Un processo di questo computer che non esiste più: non in vita.
+        // A process of this computer that no longer exists: not alive.
         assert!(pid_alive(&std::process::id().to_string()));
         #[cfg(unix)]
         assert!(!pid_alive("999999"));
@@ -3792,7 +3784,7 @@ mod tests {
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
         drop(lib);
         let id = Db::open_reader(&root.join("library.db")).unwrap().library_id().unwrap();
-        // Backup di prima della 0.1.6: senza identificativo.
+        // Backup from before 0.1.6: without identifier.
         rusqlite::Connection::open(&path)
             .unwrap()
             .execute("DELETE FROM meta WHERE key='library_id'", [])
@@ -3800,8 +3792,8 @@ mod tests {
         Library::restore_backup(&root, &name).unwrap();
         let after = Db::open_reader(&root.join("library.db")).unwrap().library_id().unwrap();
         assert_eq!(after, id);
-        // Backup con un identificativo diverso (es. di quando la libreria
-        // era una copia di sicurezza): vale quello attuale.
+        // Backup with a different identifier (e.g. from when the library was
+        // a backup copy): the current one wins.
         let lib = Library::open(&root).unwrap();
         let path = lib.backup_catalog("manuale").unwrap();
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
@@ -3829,10 +3821,10 @@ mod tests {
             .into_owned();
         assert!(LibraryLock::acquire_unshared(&root).is_err());
         assert!(Library::restore_backup(&root, &name).is_err());
-        assert!(!lib.is_closed(), "l'istanza aperta resta com'era");
-        // Chiuse o lasciate andare ma ancora in mano a qualcuno (es. la
-        // manutenzione): le loro connessioni tengono aperto il catalogo, che
-        // su Windows non si potrebbe sostituire. Il ripristino aspetta.
+        assert!(!lib.is_closed(), "the open instance stays as it was");
+        // Closed or let go but still held by someone (e.g. maintenance): their
+        // connections keep the catalog open, which on Windows could not be
+        // replaced. The restore waits.
         let again = Library::open(&root).unwrap();
         lib.close();
         again.abandon();
@@ -3841,11 +3833,11 @@ mod tests {
         drop(again);
         assert!(
             Library::restore_backup(&root, &name).is_err(),
-            "l'altra è ancora in vita"
+            "the other one is still alive"
         );
         drop(lib);
         Library::restore_backup(&root, &name).unwrap();
-        // Il backup fatto prima del ripristino contiene tutto il catalogo.
+        // The backup made before the restore contains the whole catalog.
         assert!(!root.join("library.db-wal").exists());
         let lib = Library::open(&root).unwrap();
         assert!(lib
@@ -3854,11 +3846,11 @@ mod tests {
             .any(|(n, _)| n.ends_with("-prima-del-ripristino.db")));
     }
 
-    /// Un'apertura non riuscita dopo il blocco non lascia la cartella
-    /// contata come aperta: il ripristino non resta rifiutato.
+    /// A failed opening after the lock does not leave the folder counted as
+    /// open: the restore does not stay refused.
     #[test]
-    // Solo Unix: per far fallire l'apertura il test rinomina il catalogo
-    // mentre un'istanza lo tiene aperto, cosa che Windows non permette.
+    // Unix only: to make the opening fail the test renames the catalog while
+    // an instance holds it open, which Windows does not allow.
     #[cfg(unix)]
     fn a_failed_open_does_not_keep_the_library_busy() {
         let dir = tempfile::tempdir().unwrap();
@@ -3872,8 +3864,8 @@ mod tests {
                 .to_string_lossy()
                 .into_owned()
         };
-        // Un'istanza in vita tiene il blocco registrato; l'apertura che
-        // fallisce (catalogo al posto di una cartella) lo prende e lo lascia.
+        // A live instance keeps the lock registered; the failing opening
+        // (catalog replaced by a folder) takes it and releases it.
         let lib = Library::open(&root).unwrap();
         std::fs::rename(root.join("library.db"), root.join("library.db.x")).unwrap();
         std::fs::create_dir(root.join("library.db")).unwrap();
@@ -3885,7 +3877,7 @@ mod tests {
         Library::restore_backup(&root, &name).unwrap();
     }
 
-    /// Il WAL si considera riportato solo se manca o è vuoto.
+    /// The WAL counts as checkpointed only if missing or empty.
     #[test]
     fn wal_checkpoint_is_checked_before_removing_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -3894,7 +3886,7 @@ mod tests {
         db.meta_set("prova", "1").unwrap();
         assert!(
             ensure_wal_checkpointed(&path).is_err(),
-            "modifiche ancora solo nel WAL"
+            "changes still only in the WAL"
         );
         db.checkpoint_truncate().unwrap();
         ensure_wal_checkpointed(&path).unwrap();
@@ -3912,7 +3904,7 @@ mod tests {
                 let root = root.clone();
                 std::thread::spawn(move || {
                     for _ in 0..25 {
-                        drop(Library::open(&root).expect("mai \"in uso\" da sé stessa"));
+                        drop(Library::open(&root).expect("never \"in use\" by itself"));
                     }
                 })
             })
@@ -3920,7 +3912,7 @@ mod tests {
         for t in threads {
             t.join().unwrap();
         }
-        // Le voci morte se ne vanno, quelle vive restano.
+        // Dead entries go away, live ones stay.
         let a = Library::open(&root).unwrap();
         let b = Library::open(&root).unwrap();
         drop(a);
@@ -3964,7 +3956,7 @@ mod tests {
             lib.db().meta_get(META_CHANGED).unwrap().as_deref(),
             Some("1")
         );
-        // Se "cambiato" non si scrive, la sessione resta aperta.
+        // If "changed" is not written, the session stays open.
         lib.db().meta_set(META_SESSION, "1").unwrap();
         lib.db().meta_set(META_CHANGED, "0").unwrap();
         lib.db().execute_raw("CREATE TRIGGER no_changed BEFORE UPDATE ON meta WHEN NEW.key = 'changed_since_auto_backup' BEGIN SELECT RAISE(ABORT, 'no'); END").unwrap();
@@ -3977,9 +3969,9 @@ mod tests {
         lib.db().execute_raw("DROP TRIGGER no_changed").unwrap();
     }
 
-    /// Le copie da parte di un ripristino non hanno la data del catalogo
-    /// (vecchia) e, finché il ripristino è in corso, nessuna pulizia le
-    /// tocca; dopo, quelle vecchie si tolgono.
+    /// The aside copies of a restore do not have the catalog's (old) date
+    /// and, while the restore is running, no cleanup touches them; afterwards
+    /// the old ones are removed.
     #[test]
     fn restore_aside_copies_survive_cleanup_while_restoring() {
         let dir = tempfile::tempdir().unwrap();
@@ -4005,9 +3997,9 @@ mod tests {
             .unwrap_or_default();
         assert!(
             age.as_secs() < 600,
-            "data di adesso, non quella del catalogo"
+            "current date, not the catalog's"
         );
-        // Anche invecchiata, finché il ripristino è in corso resta.
+        // Even when aged, it stays while the restore is running.
         std::fs::File::options()
             .write(true)
             .open(&copy)
@@ -4017,15 +4009,15 @@ mod tests {
         crate::db::prune_backups(&backups);
         assert!(stale_temps_in(&backups, 1).is_empty());
         assert!(copy.exists());
-        // Ripristino finito: la voce se ne va con la copia.
+        // Restore finished: the entry goes away with the copy.
         drop(aside);
         assert!(!copy.exists());
         assert!(!crate::db::restore_in_progress(&backups));
     }
 
-    /// WAL del catalogo attuale che non si toglie: il ripristino si ferma,
-    /// il catalogo attuale resta, i temporanei si tolgono e la generazione
-    /// non avanza.
+    /// WAL of the current catalog that cannot be removed: the restore stops,
+    /// the current catalog stays, the temps are removed and the generation
+    /// does not advance.
     #[test]
     fn restore_stops_when_the_old_wal_cannot_be_removed() {
         let dir = tempfile::tempdir().unwrap();
@@ -4033,7 +4025,7 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let path = root.join("library.db");
         std::fs::write(&path, b"attuale").unwrap();
-        // Una cartella non vuota al posto del WAL: `remove_file` non riesce.
+        // A non-empty folder in place of the WAL: `remove_file` fails.
         std::fs::create_dir_all(root.join("library.db-wal/x")).unwrap();
         let tmp = root.join(RESTORE_TEMPS[0]);
         std::fs::write(&tmp, b"backup").unwrap();
@@ -4042,7 +4034,7 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"attuale");
         assert!(!tmp.exists());
         assert_eq!(catalog_generation(&root), before);
-        // Tolto l'ostacolo, va a buon fine.
+        // With the obstacle removed, it succeeds.
         std::fs::remove_dir_all(root.join("library.db-wal")).unwrap();
         std::fs::write(&tmp, b"backup").unwrap();
         install_restored(&root, &tmp, &path).unwrap();
@@ -4050,9 +4042,9 @@ mod tests {
         assert_eq!(catalog_generation(&root), before + 1);
     }
 
-    /// Un ripristino rifiutato perché la cartella è aperta non si blocca
-    /// anche se nel frattempo l'ultima istanza si chiude (il riferimento al
-    /// blocco tenuto dal ripristino diventa l'ultimo).
+    /// A restore refused because the folder is open does not hang even if
+    /// the last instance closes in the meantime (the reference to the lock
+    /// held by the restore becomes the last one).
     #[test]
     fn refused_restore_lock_never_deadlocks_with_a_closing_library() {
         let dir = tempfile::tempdir().unwrap();
@@ -4064,7 +4056,7 @@ mod tests {
             let r2 = r.clone();
             let opener = std::thread::spawn(move || {
                 for _ in 0..150 {
-                    // Durante un ripristino l'apertura è rifiutata (occupata).
+                    // During a restore the opening is refused (busy).
                     if let Err(e) = Library::open(&r2) {
                         assert_eq!(e.to_string(), tr!(LibraryBusy), "{e:#}");
                     }
@@ -4077,18 +4069,18 @@ mod tests {
             tx.send(()).unwrap();
         });
         rx.recv_timeout(std::time::Duration::from_secs(120))
-            .expect("nessuno stallo sull'elenco dei blocchi");
+            .expect("no deadlock on the lock list");
     }
 
-    /// Un'estensione rovinata nel catalogo non finisce nel nome del
-    /// temporaneo di un originale compresso.
+    /// A damaged extension in the catalog does not end up in the temp file
+    /// name of a compressed original.
     #[test]
     fn materialized_temps_get_a_clean_extension() {
         let dir = tempfile::tempdir().unwrap();
         let lib = Library::open(dir.path().join("L.photoapp")).unwrap();
         let data = vec![7u8; 64 * 1024];
         let b = lib.store.put_bytes(&data, "tif").unwrap();
-        assert_ne!(b.codec, Codec::Raw, "serve un originale compresso");
+        assert_ne!(b.codec, Codec::Raw, "a compressed original is needed");
         lib.db()
             .insert_blob(&b.hash, b.codec, b.orig_size, b.stored_size, true)
             .unwrap();
@@ -4103,9 +4095,9 @@ mod tests {
         assert!(m.path.to_string_lossy().ends_with(".tif"));
     }
 
-    /// Volti eliminati mentre un'analisi ha il raggruppamento fuori dalla
-    /// cache: si accumulano e l'analisi li toglie; senza analisi né cache
-    /// non restano da nessuna parte.
+    /// Faces deleted while an analysis has the clustering outside the cache:
+    /// they pile up and the analysis removes them; with neither analysis nor
+    /// cache they stay nowhere.
     #[test]
     fn faces_forgotten_during_a_scan_reach_its_clusterer() {
         let dir = tempfile::tempdir().unwrap();
@@ -4117,10 +4109,10 @@ mod tests {
             person: Some(7),
             embedding: b.clone(),
         };
-        // Nessuna analisi in corso, nessuna cache: nulla da accumulare.
+        // No analysis running, no cache: nothing to pile up.
         lib.forget_faces(std::slice::from_ref(&gone));
         assert!(lib.forget_pending().is_none());
-        // Analisi in corso (raggruppamento preso dalla cache).
+        // Analysis running (clustering taken from the cache).
         *lib.forget_pending() = Some(Vec::new());
         lib.forget_faces(std::slice::from_ref(&gone));
         assert_eq!(lib.forget_pending().as_ref().map(Vec::len), Some(1));
@@ -4130,15 +4122,14 @@ mod tests {
         assert_eq!(lib.forget_pending().as_ref().map(Vec::len), Some(0));
         let c = cl.person_center(7).unwrap();
         assert!(c.iter().zip(&a).all(|(x, y)| (x - y).abs() < 1e-5), "{c:?}");
-        // Fine dell'analisi: la guardia smette di accumulare.
+        // End of the analysis: the guard stops piling up.
         drop(PendingForgetGuard(&lib));
         assert!(lib.forget_pending().is_none());
     }
 
-    /// Ripristinare il più vecchio di due backup di una famiglia: il backup
-    /// fatto durante il ripristino (prima-del-ripristino, o danneggiato se
-    /// il catalogo attuale non si apre) non lo elimina prima che sia
-    /// copiato.
+    /// Restoring the older of two backups of a family: the backup made during
+    /// the restore (prima-del-ripristino, or danneggiato if the current
+    /// catalog does not open) does not delete it before it is copied.
     #[test]
     fn restoring_the_oldest_backup_of_a_family_works() {
         for (label, break_current) in [("prima-del-ripristino", false), ("danneggiato", true)] {
@@ -4200,8 +4191,8 @@ mod tests {
         assert_eq!(remove_all(found, &|| false).0, 3);
     }
 
-    /// Il file di un originale si cancella solo se nessuno lo usa: né una
-    /// riga di `blobs`, né un elemento (come originale o come modifica).
+    /// The file of an original is deleted only if nobody uses it: neither a
+    /// row of `blobs`, nor an item (as original or as edit).
     #[test]
     fn originals_are_deleted_only_when_nothing_uses_them() {
         let dir = tempfile::tempdir().unwrap();
@@ -4218,8 +4209,8 @@ mod tests {
         let (free, p3) = put('c');
         {
             let db = lib.db();
-            // Solo per la prova: una modifica senza riga in `blobs`, per
-            // controllare il riferimento da `edited_hash` da solo.
+            // For the test only: an edit without a row in `blobs`, to check
+            // the reference from `edited_hash` on its own.
             db.execute_raw("PRAGMA foreign_keys = OFF").unwrap();
             db.execute_raw(&format!(
                 "INSERT INTO blobs(hash, codec, orig_size, stored_size) VALUES ('{registered}', 'raw', 1, 1)"
@@ -4254,9 +4245,9 @@ mod tests {
         );
     }
 
-    /// Rovinato solo un contenuto che non torna o un flusso non valido;
-    /// memoria, creazione del decodificatore, errori interni e ogni errore
-    /// non riconosciuto lasciano l'originale illeggibile (tenuto).
+    /// Corrupt only for content that does not match or an invalid stream;
+    /// memory, decoder creation, internal errors and any unrecognized error
+    /// leave the original unreadable (kept).
     #[test]
     fn only_content_errors_make_an_original_corrupt() {
         use std::io::{Error, ErrorKind};
@@ -4285,10 +4276,10 @@ mod tests {
         ] {
             assert!(
                 matches!(classify_check(other), BlobCheck::Unreadable(_)),
-                "illeggibile, mai rovinato"
+                "unreadable, never corrupt"
             );
         }
-        // Un JPEG XL non valido è rovinato; un flusso zstd troncato anche.
+        // An invalid JPEG XL is corrupt; so is a truncated zstd stream.
         let dir = tempfile::tempdir().unwrap();
         let store = BlobStore::new(dir.path()).unwrap();
         let h = "d".repeat(64);
@@ -4301,9 +4292,9 @@ mod tests {
         assert_eq!(check_blob(&store, &h, Codec::Zstd), BlobCheck::Corrupt);
     }
 
-    /// Raggruppamento ricostruito dal catalogo: un volto eliminato che non
-    /// è nella fotografia letta (già escluso) non si sottrae di nuovo; uno
-    /// che c'è si toglie.
+    /// Clustering rebuilt from the catalog: a deleted face that is not in the
+    /// snapshot read (already excluded) is not subtracted again; one that is
+    /// there is removed.
     #[test]
     fn rebuilt_clusterer_forgets_only_faces_it_contains() {
         let dir = tempfile::tempdir().unwrap();
@@ -4321,11 +4312,11 @@ mod tests {
         *lib.forget_pending() = Some(vec![rf(4, &b), rf(99, &a)]);
         lib.drain_forgotten(&mut cl, Some(&known));
         assert_eq!(lib.forget_pending().as_ref().map(Vec::len), Some(0));
-        // Tolto solo `b` (volto 4): il centro è quello di `a`.
+        // Only `b` (face 4) removed: the center is that of `a`.
         let c = cl.person_center(7).unwrap();
         assert!(c.iter().zip(&a).all(|(x, y)| (x - y).abs() < 1e-5), "{c:?}");
-        // La ricostruzione dal catalogo applica ciò che è arrivato prima
-        // della fine, filtrato: con un catalogo vuoto non resta nulla.
+        // The rebuild from the catalog applies what arrived before the end,
+        // filtered: with an empty catalog nothing is left.
         *lib.forget_pending() = Some(vec![rf(5, &a)]);
         let (_, ids) = lib.rebuild_clusterer().unwrap();
         assert!(ids.is_empty());
@@ -4333,8 +4324,8 @@ mod tests {
         *lib.forget_pending() = None;
     }
 
-    /// Durante un ripristino (blocco tenuto in modo esclusivo) nessuna
-    /// apertura della stessa cartella passa; finito, si riapre.
+    /// During a restore (lock held exclusively) no opening of the same folder
+    /// gets through; once finished, it reopens.
     #[test]
     fn opening_is_refused_while_a_restore_holds_the_lock() {
         let dir = tempfile::tempdir().unwrap();
@@ -4346,10 +4337,10 @@ mod tests {
         assert!(LibraryLock::acquire(&root).is_err());
         assert!(
             LibraryLock::acquire_unshared(&root).is_err(),
-            "un ripristino alla volta"
+            "one restore at a time"
         );
-        // Un'istanza chiusa ma ancora in vita tiene aperto il catalogo: il
-        // ripristino non entra finché non se ne va.
+        // A closed but still alive instance keeps the catalog open: the
+        // restore does not get in until it goes away.
         drop(restore);
         let lib = Library::open(&root).unwrap();
         lib.close();
@@ -4365,8 +4356,8 @@ mod tests {
         ));
     }
 
-    /// Senza blocchi del file system: il file di blocco non si svuota se la
-    /// cartella è già stata riaperta da un'altra voce viva.
+    /// Without file system locks: the lock file is not emptied if the folder
+    /// has already been reopened by another live entry.
     #[test]
     fn a_dropped_lock_never_clears_the_file_of_a_newer_one() {
         let dir = tempfile::tempdir().unwrap();
@@ -4383,18 +4374,18 @@ mod tests {
         drop(old);
         assert!(
             std::fs::metadata(&path).unwrap().len() > 0,
-            "la nuova lo tiene"
+            "the new one holds it"
         );
         drop(new);
         assert_eq!(
             std::fs::metadata(&path).unwrap().len(),
             0,
-            "l'ultima lo svuota"
+            "the last one empties it"
         );
     }
 
-    /// Una chiusura pulita non lascia `-wal` né `-shm`: l'ultima connessione
-    /// chiusa è quella di scrittura.
+    /// A clean close leaves neither `-wal` nor `-shm`: the last connection
+    /// closed is the write one.
     #[test]
     fn a_clean_close_leaves_no_wal() {
         let dir = tempfile::tempdir().unwrap();
@@ -4406,7 +4397,7 @@ mod tests {
         for ext in ["-wal", "-shm"] {
             assert!(
                 !root.join(format!("library.db{ext}")).exists(),
-                "library.db{ext} rimasto"
+                "library.db{ext} left over"
             );
         }
     }

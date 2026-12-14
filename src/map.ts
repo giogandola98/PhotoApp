@@ -1,9 +1,9 @@
-// Mappa a globo (MapLibre) con le foto raggruppate: ogni gruppo mostra la
-// miniatura di una sua foto e il numero di elementi, come in Apple Foto.
+// Globe map (MapLibre) with clustered photos: each cluster shows the
+// thumbnail of one of its photos and the number of items, as in Apple Photos.
 import * as maplibregl from "maplibre-gl";
 import type { GeoJSONSource, GeoJSONFeature } from "maplibre-gl";
 import type { FeatureCollection, Point } from "geojson";
-// MapLibre 6 carica il worker da un file separato: va indicato al bundler.
+// MapLibre 6 loads the worker from a separate file: the bundler must be told.
 import workerUrl from "maplibre-gl/dist/maplibre-gl-worker.mjs?url";
 import "maplibre-gl/dist/maplibre-gl.css";
 import { api, media, h, fmtCoords, type GeoPlace, type MapPoint } from "./api";
@@ -12,8 +12,8 @@ import { dialog } from "./dialog";
 import { t } from "./i18n";
 
 const STYLE = "https://tiles.openfreemap.org/styles/liberty";
-const CLUSTER_MAX_ZOOM = 17;   // oltre, i gruppi si aprono come elenco di foto
-const MAX_MARKERS = 300;       // segnaposto con miniatura al massimo sullo schermo
+const CLUSTER_MAX_ZOOM = 17;   // beyond this, clusters open as a list of photos
+const MAX_MARKERS = 300;       // max markers with thumbnail on screen
 maplibregl.setWorkerUrl(workerUrl);
 
 export class PhotoMap {
@@ -21,7 +21,7 @@ export class PhotoMap {
   private map?: maplibregl.Map;
   private markers = new Map<string, maplibregl.Marker>();
   private points: MapPoint[] = [];
-  /** Versione delle modifiche di ogni foto (per la miniatura giusta nei segnaposto). */
+  /** Edit version of each photo (for the right thumbnail in markers). */
   private vers = new Map<number, number>();
   private verQueue = new Map<number, HTMLImageElement[]>();
   private verTimer = 0;
@@ -35,11 +35,11 @@ export class PhotoMap {
 
   async show() {
     const pts = await api.mapPoints();
-    // Ricostruisce i dati solo se sono cambiati.
+    // Rebuilds the data only if it changed.
     const changed = pts.length !== this.points.length || pts.some((p, i) => p[0] !== this.points[i][0] || p[1] !== this.points[i][1] || p[2] !== this.points[i][2]);
     this.points = pts;
-    // Le foto possono essere state modificate nel frattempo: i segnaposto
-    // nuovi rileggono la versione.
+    // Photos may have been edited meanwhile: new markers re-read the
+    // version.
     this.vers.clear();
     if (this.epoch !== media.epoch) { this.epoch = media.epoch; this.clearMarkers(); }
     if (!this.map) this.create();
@@ -47,7 +47,7 @@ export class PhotoMap {
     requestAnimationFrame(() => this.map?.resize());
   }
 
-  /** Libera la mappa (WebGL, tessere in memoria); `show()` la ricrea. */
+  /** Frees the map (WebGL, tiles in memory); `show()` recreates it. */
   destroy() {
     clearTimeout(this.syncTimer);
     this.clearMarkers();
@@ -60,7 +60,7 @@ export class PhotoMap {
     this.markers.clear();
   }
 
-  /** Miniatura di un segnaposto con la versione delle modifiche (lette a gruppi). */
+  /** Marker thumbnail with the edit version (read in batches). */
   private setThumb(img: HTMLImageElement, id: number) {
     const v = this.vers.get(id);
     if (v !== undefined) { img.src = media.thumb(id, v, true); return; }
@@ -74,7 +74,7 @@ export class PhotoMap {
       try {
         const d = await api.gridIds([...queue.keys()]);
         for (let i = 0; i < d.n; i++) this.vers.set(d.id(i), d.ver(i));
-      } catch { /* versione sconosciuta: miniatura dell'originale */ }
+      } catch { /* unknown version: thumbnail of the original */ }
       for (const [qid, imgs] of queue) for (const im of imgs) im.src = media.thumb(qid, this.vers.get(qid) ?? 0, true);
     }, 30);
   }
@@ -98,18 +98,18 @@ export class PhotoMap {
         clusterRadius: 70,
         clusterMaxZoom: CLUSTER_MAX_ZOOM,
       });
-      // Layer invisibile: serve solo per interrogare i cluster renderizzati.
+      // Invisible layer: only used to query the rendered clusters.
       map.addLayer({ id: "photos-hit", type: "circle", source: "photos", paint: { "circle-radius": 1, "circle-opacity": 0 } });
       this.fitAll();
     });
-    // Aggiorna i segnaposto a fine movimento e quando i dati sono pronti,
-    // non a ogni fotogramma.
+    // Updates the markers at the end of a move and when data is ready,
+    // not on every frame.
     map.on("moveend", () => this.syncSoon());
     map.on("idle", () => this.syncSoon());
     map.on("sourcedata", (e) => { if (e.sourceId === "photos" && e.isSourceLoaded) this.syncSoon(); });
   }
 
-  /** Gli eventi arrivano a raffiche: i segnaposto si aggiornano una volta sola. */
+  /** Events arrive in bursts: markers update only once. */
   private syncSoon() {
     clearTimeout(this.syncTimer);
     this.syncTimer = window.setTimeout(() => this.syncMarkers(), 60);
@@ -128,12 +128,12 @@ export class PhotoMap {
 
   private updateData() {
     const src = this.map?.getSource("photos") as GeoJSONSource | undefined;
-    // Gli id dei gruppi cambiano con i nuovi dati: si ricreano i segnaposto.
+    // Cluster ids change with new data: markers are recreated.
     this.clearMarkers();
     src?.setData(this.geojson());
   }
 
-  /** Centra la mappa su un punto (es. "Mostra sulla mappa"). */
+  /** Centers the map on a point (e.g. "Show on map"). */
   flyTo(lat: number, lon: number) {
     const go = () => this.map?.flyTo({ center: [lon, lat], zoom: 14, duration: 1200 });
     if (this.map?.isStyleLoaded()) go(); else this.map?.once("idle", go);
@@ -149,7 +149,7 @@ export class PhotoMap {
   private syncMarkers() {
     const map = this.map;
     if (!map || !map.getSource("photos") || !map.isSourceLoaded("photos")) return;
-    // Solo ciò che è sullo schermo, con un tetto al numero di segnaposto.
+    // Only what is on screen, with a cap on the number of markers.
     const feats = map.queryRenderedFeatures({ layers: ["photos-hit"] });
     const keep = new Set<string>();
     for (const f of feats) {
@@ -167,7 +167,7 @@ export class PhotoMap {
   }
 
   private makeMarker(f: GeoJSONFeature, p: Record<string, number>): HTMLElement {
-    // Decorativa (miniatura dentro il segnaposto): i lettori di schermo la saltano.
+    // Decorative (thumbnail inside the marker): screen readers skip it.
     const img = h("img", { draggable: "false", alt: "" });
     const el = h("div", { class: "pin" }, img);
     const src = this.map!.getSource("photos") as GeoJSONSource;
@@ -177,7 +177,7 @@ export class PhotoMap {
         const id = leaves[0]?.properties?.id;
         if (id) this.setThumb(img, Number(id));
       }).catch(() => {});
-      // Tutte le foto del gruppo, mostrate nella griglia.
+      // All photos of the cluster, shown in the grid.
       const openCluster = async () => {
         const leaves = await src.getClusterLeaves(p.cluster_id, Math.max(1, p.point_count), 0);
         this.onOpenIds(leaves.map((l) => Number(l.properties?.id)).filter(Number.isFinite), t("map.place"));
@@ -203,18 +203,18 @@ export class PhotoMap {
   }
 }
 
-/** Longitudine riportata tra -180 e 180. */
+/** Longitude wrapped to between -180 and 180. */
 export function wrapLon(lon: number): number {
   return ((((lon + 180) % 360) + 360) % 360) - 180;
 }
 
 /**
- * Scelta di una posizione con un clic sulla mappa (o trascinando lo spillo).
- * Restituisce le coordinate, `"remove"` per togliere la posizione, oppure
- * `null` se si annulla.
+ * Picks a location with a click on the map (or by dragging the pin).
+ * Returns the coordinates, `"remove"` to remove the location, or `null` if
+ * cancelled.
  */
 export function pickLocation(lat: number | null, lon: number | null, canRemove = lat != null): Promise<[number, number] | "remove" | null> {
-  // Longitudine sempre tra -180 e 180 (anche un valore vecchio fuori intervallo).
+  // Longitude always between -180 and 180 (even an old out-of-range value).
   if (lon != null) lon = wrapLon(lon);
   let picked: [number, number] | null = lat != null && lon != null ? [lat, lon] : null;
   const coords = h("span", { class: "muted pick-coords" });
@@ -222,7 +222,7 @@ export function pickLocation(lat: number | null, lon: number | null, canRemove =
   const box = h("div", { class: "pick-map" });
   const save = h("button", { class: "btn primary", disabled: !picked }, t("common.save"));
   let map: maplibregl.Map | undefined;
-  // Ricerca di un indirizzo (OpenStreetMap), solo su Invio o "Cerca".
+  // Address search (OpenStreetMap), only on Enter or "Search".
   const query = h("input", { type: "search", class: "pick-query", placeholder: t("map.searchPlaceholder"), "aria-label": t("map.searchPlaceholder"), autocomplete: "off", "data-own-enter": "" });
   const status = h("div", { class: "muted pick-status", role: "status", "aria-live": "polite" });
   const results = h("ul", { class: "pick-results", "aria-label": t("map.results"), hidden: true });
@@ -240,7 +240,7 @@ export function pickLocation(lat: number | null, lon: number | null, canRemove =
     const q = query.value.trim();
     if (!q) return;
     const n = ++searchSeq;
-    // Il fuoco non resta su un pulsante disattivato (finirebbe sul documento).
+    // Focus does not stay on a disabled button (it would end up on the document).
     if (document.activeElement === go) query.focus();
     go.disabled = true;
     status.textContent = t("map.searching");
@@ -262,7 +262,7 @@ export function pickLocation(lat: number | null, lon: number | null, canRemove =
   };
   go.addEventListener("click", () => void search());
   query.addEventListener("keydown", (e) => {
-    // Invio cerca, non salva la finestra.
+    // Enter searches, it does not save the dialog.
     if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); if (!go.disabled) void search(); }
   });
   const result = dialog.custom<[number, number] | "remove" | null>((close) => {
@@ -299,8 +299,8 @@ export function pickLocation(lat: number | null, lon: number | null, canRemove =
     showCoords();
   };
   if (picked) place(picked);
-  // Sulle copie ripetute del mondo maplibre dà longitudini oltre ±180:
-  // si riportano nell'intervallo, che il catalogo esige.
+  // On repeated world copies maplibre gives longitudes beyond ±180:
+  // they are wrapped into range, as the catalog requires.
   marker.on("dragend", () => { const l = marker.getLngLat().wrap(); place([l.lat, l.lng]); });
   map.on("click", (e) => { const l = e.lngLat.wrap(); place([l.lat, l.lng]); });
   showCoords();

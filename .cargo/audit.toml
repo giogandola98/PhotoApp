@@ -1,13 +1,13 @@
-# Configurazione di `cargo audit` (usato dalla CI, vedi .github/workflows/ci.yml).
-# Ogni eccezione ha il suo motivo e va rivista a ogni aggiornamento delle
-# dipendenze.
+# Configuration of `cargo audit` (used by CI, see .github/workflows/ci.yml).
+# Every exception has its reason and must be reviewed at every dependency
+# update.
 
 [advisories]
 ignore = [
-    # curve25519-dalek 4.1.3 (da age -> x25519-dalek 2): errore nel backend
-    # AVX-512, attivo nella 4.1.x solo compilando con nightly. L'app si
-    # compila con stable, e x25519-dalek usa solo la moltiplicazione sulla
-    # coordinata x, che l'avviso dichiara non colpita. La correzione è nella
-    # 5.1, non ancora usata da age.
+    # curve25519-dalek 4.1.3 (from age -> x25519-dalek 2): bug in the AVX-512
+    # backend, active in 4.1.x only when compiling with nightly. The app is
+    # built with stable, and x25519-dalek uses only x-coordinate
+    # multiplication, which the advisory declares unaffected. The fix is in
+    # 5.1, not yet used by age.
     "RUSTSEC-2026-0620",
 ]

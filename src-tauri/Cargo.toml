@@ -5,8 +5,8 @@ license = "MIT"
 edition = "2021"
 description = "Cross-platform photo library"
 
-# Solo desktop: la libreria serve al binario dell'app (niente staticlib/cdylib
-# per mobile, che costerebbero tempo di compilazione e spazio su disco).
+# Desktop only: the library serves the app binary (no staticlib/cdylib for
+# mobile, which would cost build time and disk space).
 [lib]
 name = "photoapp_lib"
 crate-type = ["rlib"]
@@ -27,14 +27,14 @@ log = "0.4"
 tempfile = "3"
 tauri-plugin-single-instance = "2"
 tauri-plugin-updater = "2"
-# Download dei modelli dei volti (le stesse librerie già usate dagli aggiornamenti).
+# Face model downloads (the same libraries the updater already uses).
 reqwest = { version = "0.13", default-features = false, features = ["stream", "rustls-no-provider", "system-proxy"] }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 futures-util = "0.3"
 sys-locale = "0.3"
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
 
-# Condivisione nativa (NSSharingServicePicker): le stesse versioni già usate da Tauri.
+# Native sharing (NSSharingServicePicker): the same versions Tauri already uses.
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSGeometry", "NSString", "NSURL"] }

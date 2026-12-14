@@ -1,4 +1,4 @@
-//! CLI di servizio: `photoctl <libreria> import <cartella> | apple [libreria.photoslibrary] | export <cartella> | stats | verify`
+//! Maintenance CLI: `photoctl <library> import <folder> | apple [library.photoslibrary] | export <folder> | stats | verify`
 use photocore::{applephotos, export, import, Library};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
@@ -7,7 +7,7 @@ fn main() -> anyhow::Result<()> {
     photocore::logging::init();
     let args: Vec<String> = std::env::args().collect();
     let usage = || -> ! {
-        eprintln!("uso: photoctl <libreria.photoapp> import <cartella> | apple [path] | export <cartella> | stats | verify");
+        eprintln!("usage: photoctl <library.photoapp> import <folder> | apple [path] | export <folder> | stats | verify");
         std::process::exit(2)
     };
     if args.len() < 3 {
@@ -19,7 +19,7 @@ fn main() -> anyhow::Result<()> {
     let t = std::time::Instant::now();
     let mut show = |p: &import::Progress| {
         eprint!(
-            "\r{:<28} {}/{}  nuovi {}  duplicati {}  dal cestino {}  errori {}   ",
+            "\r{:<28} {}/{}  new {}  duplicates {}  from trash {}  errors {}   ",
             p.phase, p.done, p.total, p.imported, p.duplicates, p.restored, p.failed
         );
     };
@@ -36,11 +36,11 @@ fn main() -> anyhow::Result<()> {
                 .get(3)
                 .map(PathBuf::from)
                 .or_else(applephotos::default_library)
-                .ok_or_else(|| anyhow::anyhow!("libreria Apple Foto non trovata"))?;
+                .ok_or_else(|| anyhow::anyhow!("Apple Photos library not found"))?;
             let r = applephotos::import_apple_photos(&lib, &src, &cancel, &mut show)?;
             eprintln!();
             println!(
-                "album {}  live {}  modificate {}  originali mancanti {}",
+                "albums {}  live {}  edited {}  missing originals {}",
                 r.albums, r.live_photos, r.edited, r.missing_originals
             );
             for e in &r.progress.errors {
@@ -48,14 +48,14 @@ fn main() -> anyhow::Result<()> {
             }
         }
         "export" => {
-            // Tutta la libreria, originali identici (cartelle anno/mese, XMP).
+            // Whole library, identical originals (year/month folders, XMP).
             let p = export::export_library(&lib, &arg3(), true, &cancel, &mut |p| {
-                eprint!("\resportati {}/{}   ", p.done, p.total)
+                eprint!("\rexported {}/{}   ", p.done, p.total)
             })?;
             eprintln!();
-            // `errors` tiene solo i primi: il conto vero è `failed`.
+            // `errors` keeps only the first ones: the real count is `failed`.
             println!(
-                "esportati {}  errori {}",
+                "exported {}  errors {}",
                 p.done.saturating_sub(p.failed),
                 p.failed
             );
@@ -66,7 +66,7 @@ fn main() -> anyhow::Result<()> {
         "verify" => {
             let r = lib.verify_originals(&cancel, &|_, _| {})?;
             println!(
-                "blob corrotti: {}  illeggibili: {}",
+                "corrupt blobs: {}  unreadable: {}",
                 r.corrupt.len(),
                 r.unreadable.len()
             );
@@ -79,10 +79,10 @@ fn main() -> anyhow::Result<()> {
                     println!("  {b}  {}: {e}", db.name_for_hash(b)?);
                 }
             }
-            // Il registro l'ha già scritto la verifica.
+            // The verification has already written the log.
             match (&r.log_file, &r.log_error) {
-                (Some(p), _) => println!("registro: {}", p.display()),
-                (None, Some(e)) => eprintln!("registro non scritto: {e}"),
+                (Some(p), _) => println!("log: {}", p.display()),
+                (None, Some(e)) => eprintln!("log not written: {e}"),
                 (None, None) => {}
             }
         }
@@ -91,7 +91,7 @@ fn main() -> anyhow::Result<()> {
     }
     let s = lib.db().stats()?;
     println!(
-        "elementi {} (foto {}, video {}, raw {}, geotag {})  originali {:.1} MB → su disco {:.1} MB ({:.1}%)  [{:.1}s]",
+        "items {} (photos {}, videos {}, raw {}, geotagged {})  originals {:.1} MB → on disk {:.1} MB ({:.1}%)  [{:.1}s]",
         s.assets, s.photos, s.videos, s.raws, s.geotagged,
         s.orig_bytes as f64 / 1e6, s.stored_bytes as f64 / 1e6,
         if s.orig_bytes > 0 { 100.0 * (1.0 - s.stored_bytes as f64 / s.orig_bytes as f64) } else { 0.0 },

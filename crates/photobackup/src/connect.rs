@@ -1,12 +1,12 @@
-//! Tipi di destinazione e loro apertura, comuni all'app e al comando da
-//! terminale. I segreti (chiave S3, chiavi locali della cifratura) non stanno
-//! mai nello stato: li fornisce chi chiama, dal portachiavi del sistema.
+//! Destination kinds and how to open them, shared by the app and the
+//! command-line tool. Secrets (S3 key, local encryption keys) are never in
+//! the state: the caller supplies them, from the system keychain.
 //!
-//! Tipi (`Destination::kind`) e configurazione (`Destination::config`):
-//! - `folder`: specchio su cartella, `{"path"}`;
-//! - `folder-encrypted`: repository cifrato su cartella, `{"path", "recipient"}`;
-//! - `s3`: repository su S3, `{"s3": S3Config, "recipient"}`; senza
-//!   `recipient` non è cifrato (solo per scelta esplicita).
+//! Kinds (`Destination::kind`) and configuration (`Destination::config`):
+//! - `folder`: mirror on a folder, `{"path"}`;
+//! - `folder-encrypted`: encrypted repository on a folder, `{"path", "recipient"}`;
+//! - `s3`: repository on S3, `{"s3": S3Config, "recipient"}`; without
+//!   `recipient` it is not encrypted (only by explicit choice).
 
 use crate::crypto::{self, Keys};
 use crate::engine::BackupError;
@@ -23,12 +23,12 @@ pub const FOLDER: &str = "folder";
 pub const FOLDER_ENCRYPTED: &str = "folder-encrypted";
 pub const S3: &str = "s3";
 
-/// Segreti di una destinazione.
+/// Secrets of a destination.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SecretKind {
-    /// Chiave segreta di accesso a S3.
+    /// S3 secret access key.
     S3,
-    /// Chiavi locali della cifratura (vedi [`Keys::local_secret`]).
+    /// Local encryption keys (see [`Keys::local_secret`]).
     Keys,
 }
 
@@ -41,7 +41,7 @@ impl SecretKind {
     }
 }
 
-/// Dove stanno i segreti (il portachiavi del sistema nell'app).
+/// Where the secrets live (the system keychain in the app).
 pub trait Secrets {
     fn get(&self, dest: &str, kind: SecretKind) -> Result<Option<SecretString>>;
     fn set(&self, dest: &str, kind: SecretKind, value: &SecretString) -> Result<()>;
@@ -55,25 +55,25 @@ fn secret(secrets: &dyn Secrets, dest: &str, kind: SecretKind) -> Result<SecretS
 }
 
 fn path_of(d: &Destination) -> Result<PathBuf> {
-    d.folder().context("destinazione senza cartella")
+    d.folder().context("destination without a folder")
 }
 
-/// Chiave pubblica fissata in locale per una destinazione cifrata.
+/// Public key pinned locally for an encrypted destination.
 pub fn recipient_of(d: &Destination) -> Option<String> {
     d.config.get("recipient")?.as_str().map(str::to_string)
 }
 
 pub fn s3_config(d: &Destination) -> Result<S3Config> {
-    serde_json::from_value(d.config.get("s3").cloned().context("destinazione S3 senza configurazione")?)
-        .context("configurazione S3 non valida")
+    serde_json::from_value(d.config.get("s3").cloned().context("S3 destination without configuration")?)
+        .context("invalid S3 configuration")
 }
 
-/// Client S3 di una destinazione configurata (solo il segreto S3).
+/// S3 client of a configured destination (only the S3 secret).
 fn s3_remote(d: &Destination, secrets: &dyn Secrets) -> Result<S3Remote> {
     S3Remote::new(&s3_config(d)?, &secret(secrets, &d.id, SecretKind::S3)?)
 }
 
-/// Destinazione e formato di una destinazione configurata.
+/// Remote and layout of a configured destination.
 pub fn open(d: &Destination, secrets: &dyn Secrets) -> Result<(Arc<dyn Remote>, Layout)> {
     let keys = |d: &Destination| -> Result<Option<Keys>> {
         match recipient_of(d) {
@@ -84,38 +84,38 @@ pub fn open(d: &Destination, secrets: &dyn Secrets) -> Result<(Arc<dyn Remote>, 
     match d.kind.as_str() {
         FOLDER => Ok((Arc::new(FsRemote::new(path_of(d)?)), Layout::Mirror)),
         FOLDER_ENCRYPTED => {
-            let k = keys(d)?.context("cartella cifrata senza chiave")?;
+            let k = keys(d)?.context("encrypted folder without a key")?;
             Ok((Arc::new(FsRemote::new(path_of(d)?)), Layout::Repository(Some(k))))
         }
         S3 => Ok((Arc::new(s3_remote(d, secrets)?), Layout::Repository(keys(d)?))),
-        k => bail!("tipo di destinazione sconosciuto: {k}"),
+        k => bail!("unknown destination kind: {k}"),
     }
 }
 
-/// Solo la destinazione, per il controllo di raggiungibilità.
+/// Only the remote, for the reachability check.
 pub fn remote(d: &Destination, secrets: &dyn Secrets) -> Result<Arc<dyn Remote>> {
     match d.kind.as_str() {
         FOLDER | FOLDER_ENCRYPTED => Ok(Arc::new(FsRemote::new(path_of(d)?))),
-        // Solo il segreto S3: il ripristino non ha bisogno della chiave
-        // locale (che può mancare), sblocca con la password.
+        // Only the S3 secret: restore does not need the local key (which
+        // may be missing), it unlocks with the password.
         S3 => Ok(Arc::new(s3_remote(d, secrets)?)),
         _ => Ok(open(d, secrets)?.0),
     }
 }
 
-/// Come si prepara una destinazione in formato repository.
+/// How a repository-format destination is set up.
 pub enum Setup {
-    /// Destinazione vuota: nuovo repository, cifrato se c'è l'identità
-    /// (appena creata: va salvata come chiave di recupero).
+    /// Empty destination: new repository, encrypted if there is an identity
+    /// (just created: it must be saved as the recovery key).
     New(Option<(Keys, age::x25519::Identity, Vec<u8>)>),
-    /// Repository già creato da questa libreria (computer nuovo, stato
-    /// perso): si ricollega, con le chiavi sbloccate dalla password.
+    /// Repository already created by this library (new computer, lost
+    /// state): reconnect, with the keys unlocked by the password.
     Existing(Option<Keys>),
 }
 
-/// Controlla la destinazione e prepara le chiavi. `password` serve per
-/// cifrare (nuova) o sbloccare (esistente) la copia; `encrypt` dice se
-/// l'utente vuole la cifratura (per una destinazione nuova).
+/// Checks the destination and prepares the keys. `password` encrypts (new)
+/// or unlocks (existing) the backup; `encrypt` says whether the user wants
+/// encryption (for a new destination).
 pub fn prepare(
     remote: &dyn Remote,
     library_id: &str,
@@ -137,8 +137,9 @@ pub fn prepare(
             Ok(Setup::New(Some((keys, id, protected))))
         }
         Some((lib, _)) if lib != library_id => Err(BackupError::OtherLibrary.into()),
-        // Copia esistente non cifrata: mai al posto di una cifrata richiesta
-        // (la descrizione non è autenticata, chiunque può togliere la chiave).
+        // Existing unencrypted backup: never in place of a requested
+        // encrypted one (the description is not authenticated, anyone can
+        // remove the key).
         Some((_, None)) if encrypt => Err(BackupError::NotEncrypted.into()),
         Some((_, None)) => Ok(Setup::Existing(None)),
         Some((_, Some(recipient))) => {
@@ -153,7 +154,7 @@ pub fn prepare(
     }
 }
 
-/// Testo del file con la chiave di recupero.
+/// Text of the recovery key file.
 pub fn recovery_file(id: &age::x25519::Identity, destination: &str) -> SecretString {
     use age::secrecy::ExposeSecret;
     SecretString::from(format!(
@@ -196,26 +197,26 @@ mod tests {
     fn prepare_new_then_reconnect_with_the_password() {
         let r = FakeRemote::default();
         let Setup::New(Some((keys, id, protected))) = prepare(&r, "lib", true, Some(&pw("una password lunga"))).unwrap() else {
-            panic!("nuova destinazione cifrata")
+            panic!("new encrypted destination")
         };
         layout::init_repository(&r, "lib", "d1", "w", Some((&keys, &protected))).unwrap();
-        // Un'altra libreria non la riusa; una destinazione non vuota non si prende.
+        // Another library does not reuse it; a non-empty destination is not taken.
         assert_eq!(crate::engine::error_code(&prepare(&r, "altra", true, None).err().unwrap()), "other_library");
         let r2 = FakeRemote::default();
         r2.files.lock().unwrap().insert("x".into(), vec![1]);
         assert_eq!(crate::engine::error_code(&prepare(&r2, "lib", true, None).err().unwrap()), "not_empty");
-        // Copia non cifrata: mai al posto di una cifrata richiesta.
+        // Unencrypted backup: never in place of a requested encrypted one.
         let plain = FakeRemote::default();
         crate::layout::init_repository(&plain, "lib", "d", "w", None).unwrap();
         assert_eq!(crate::engine::error_code(&prepare(&plain, "lib", true, Some(&pw("una password lunga"))).err().unwrap()), "not_encrypted");
         assert!(matches!(prepare(&plain, "lib", false, None).unwrap(), Setup::Existing(None)));
-        // Ricollegata con la password: stesse chiavi.
+        // Reconnected with the password: same keys.
         assert_eq!(
             crate::engine::error_code(&prepare(&r, "lib", true, Some(&pw("password sbagliata"))).err().unwrap()),
             "wrong_password"
         );
         let Setup::Existing(Some(again)) = prepare(&r, "lib", true, Some(&pw("una password lunga"))).unwrap() else {
-            panic!("repository esistente")
+            panic!("existing repository")
         };
         assert_eq!(again.recipient(), keys.recipient());
         assert_eq!(again.object_name("x"), keys.object_name("x"));
@@ -249,11 +250,11 @@ mod tests {
         s.set("d", SecretKind::Keys, &keys.local_secret()).unwrap();
         let (_, l) = open(&d, &s).unwrap();
         assert!(l.encrypted());
-        // La raggiungibilità di una cartella non chiede segreti.
+        // A folder's reachability needs no secrets.
         s.delete("d", SecretKind::Keys).unwrap();
         assert!(remote(&d, &s).is_ok());
-        // S3: per il controllo e il ripristino basta il segreto S3, anche
-        // senza la chiave locale (persa con il portachiavi).
+        // S3: the check and restore only need the S3 secret, even without
+        // the local key (lost with the keychain).
         let s3 = Destination {
             kind: S3.into(),
             config: serde_json::json!({

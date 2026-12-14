@@ -1,11 +1,11 @@
-//! Miniature (griglia) e anteprime grandi (visualizzatore) per ogni formato.
+//! Thumbnails (grid) and large previews (viewer) for every format.
 //!
-//! - JPEG/PNG/TIFF/WebP/GIF/BMP: decodifica con `image`.
-//! - RAW: anteprima JPEG incorporata via `rawler` (veloce), altrimenti sviluppo completo.
-//! - HEIC/HEIF: decodificatore Rust integrato (zune-heic), su ogni sistema;
-//!   solo se non ce la fa `sips`/Quick Look su macOS o `ffmpeg` se presente.
-//! - AVIF: `sips` su macOS, altrimenti `ffmpeg` se presente.
-//! - Video: Quick Look su macOS, altrimenti un fotogramma con `ffmpeg` se presente.
+//! - JPEG/PNG/TIFF/WebP/GIF/BMP: decoded with `image`.
+//! - RAW: embedded JPEG preview via `rawler` (fast), otherwise a full develop.
+//! - HEIC/HEIF: built-in Rust decoder (zune-heic), on every system; only if
+//!   it fails, `sips`/Quick Look on macOS or `ffmpeg` if present.
+//! - AVIF: `sips` on macOS, otherwise `ffmpeg` if present.
+//! - Video: Quick Look on macOS, otherwise a frame via `ffmpeg` if present.
 
 use crate::meta::Kind;
 use crate::tr;
@@ -15,11 +15,11 @@ use std::path::Path;
 use std::process::Command;
 
 pub const THUMB_SIZE: u32 = 512;
-/// Miniature piccole per le celle della griglia fino a ~128 px (schermi Retina).
+/// Small thumbnails for grid cells up to ~128 px (Retina screens).
 pub const SMALL_THUMB: u32 = 256;
 pub const PREVIEW_SIZE: u32 = 2560;
 
-/// Formati che il webview mostra direttamente senza conversione.
+/// Formats the webview shows directly, without conversion.
 pub fn browser_native(ext: &str) -> bool {
     matches!(ext, "jpg" | "jpeg" | "png" | "webp" | "gif")
 }
@@ -41,11 +41,11 @@ fn decode_with_image(path: &Path) -> Result<DynamicImage> {
     Ok(img)
 }
 
-/// HEIC/HEIF in puro Rust (zune-heic). Rotazione, specchio e ritaglio del
-/// contenitore (`irot`, `imir`, `clap`) sono già applicati dal decodificatore:
-/// l'orientamento EXIF va ignorato, come fanno libheif e Apple. Solo il
-/// decodificatore software: quello via VideoToolbox (macOS) dà blocchi di
-/// colore sbagliati su alcune foto.
+/// HEIC/HEIF in pure Rust (zune-heic). The container's rotation, mirror and
+/// crop (`irot`, `imir`, `clap`) are already applied by the decoder: the EXIF
+/// orientation must be ignored, as libheif and Apple do. Software decoder
+/// only: the VideoToolbox one (macOS) gives blocks of wrong color on some
+/// photos.
 pub fn decode_heic(path: &Path) -> Result<DynamicImage> {
     use zune_heic::zune_core::{
         bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions,
@@ -79,26 +79,26 @@ pub fn decode_heic(path: &Path) -> Result<DynamicImage> {
     })
 }
 
-/// JPEG ridotto già in decodifica (scala DCT 1/2, 1/4, 1/8): per miniature
-/// e anteprime è molte volte più veloce che decodificare a piena risoluzione.
-/// `orientation`: quella già nota (letta all'import o dal catalogo); se
-/// manca si rilegge dall'EXIF del file.
+/// JPEG downscaled while decoding (DCT scale 1/2, 1/4, 1/8): for thumbnails
+/// and previews it is many times faster than decoding at full resolution.
+/// `orientation`: the one already known (read at import or from the catalog);
+/// if missing it is read again from the file's EXIF.
 fn decode_jpeg_scaled(path: &Path, max: u32, orientation: Option<u16>) -> Result<DynamicImage> {
     let file = std::io::BufReader::new(std::fs::File::open(path)?);
     let mut img = decode_jpeg_reader_scaled(file, max)?;
-    // Orientamento dall'EXIF del file stesso (come fa il decoder di `image`):
-    // se chi chiama l'ha già letto non si analizza l'EXIF una seconda volta.
+    // Orientation from the file's own EXIF (as the `image` decoder does): if
+    // the caller already read it, the EXIF is not parsed a second time.
     let o = orientation.or_else(|| crate::meta::read(path, Kind::Image).orientation);
     img.apply_orientation(orientation_from_exif(o));
     Ok(img)
 }
 
-/// Decodifica JPEG ridotta in decodifica (lato lungo almeno `max` se la
-/// foto è più grande), senza orientamento.
+/// JPEG decode downscaled while decoding (long side at least `max` if the
+/// photo is larger), without orientation.
 fn decode_jpeg_reader_scaled(r: impl std::io::Read, max: u32) -> Result<DynamicImage> {
     let mut dec = jpeg_decoder::Decoder::new(r);
     dec.read_info()?;
-    let info = dec.info().context("jpeg: intestazione mancante")?;
+    let info = dec.info().context("jpeg: missing header")?;
     let (w, h) = (info.width as u32, info.height as u32);
     let long = w.max(h).max(1);
     if long > max {
@@ -110,8 +110,8 @@ fn decode_jpeg_reader_scaled(r: impl std::io::Read, max: u32) -> Result<DynamicI
     jpeg_pixels(px, dec.info().context("jpeg")?)
 }
 
-/// Pixel decodificati da `jpeg-decoder` come immagine: solo RGB e grigi,
-/// gli unici formati che l'app scrive e che le fotocamere usano.
+/// Pixels decoded by `jpeg-decoder` as an image: only RGB and grayscale,
+/// the only formats the app writes and cameras use.
 fn jpeg_pixels(px: Vec<u8>, info: jpeg_decoder::ImageInfo) -> Result<DynamicImage> {
     let (w, h) = (info.width as u32, info.height as u32);
     Ok(match info.pixel_format {
@@ -121,29 +121,29 @@ fn jpeg_pixels(px: Vec<u8>, info: jpeg_decoder::ImageInfo) -> Result<DynamicImag
         jpeg_decoder::PixelFormat::L8 => {
             DynamicImage::ImageLuma8(image::GrayImage::from_raw(w, h, px).context("jpeg luma")?)
         }
-        other => bail!("jpeg: formato {other:?} non gestito"),
+        other => bail!("jpeg: unsupported format {other:?}"),
     })
 }
 
-/// Box `uuid` dei CR3 che contiene l'anteprima `PRVW`.
+/// CR3 `uuid` box that holds the `PRVW` preview.
 const CR3_PRVW_UUID: [u8; 16] = [
     0xea, 0xf4, 0x2b, 0x5e, 0x1c, 0x98, 0x4b, 0x88, 0xb9, 0xfb, 0xb7, 0xdc, 0x40, 0x6e, 0x4d, 0x16,
 ];
 
-/// Anteprima JPEG media (di solito 1620×1080) di un CR3 Canon, senza
-/// orientamento. `rawler` legge solo il JPEG a piena risoluzione (24 MP e
-/// oltre): questa è molte volte più veloce per miniature e visualizzatore.
-/// Struttura (github.com/lclevy/canon_cr3): box `uuid` di primo livello con
-/// `CR3_PRVW_UUID`, alcuni byte, poi il box `PRVW`: dimensione (4), "PRVW",
-/// 4 byte, 2 byte, larghezza (2), altezza (2), 2 byte, lunghezza del JPEG (4)
-/// e il JPEG. La posizione del tag si cerca invece di supporla, e il JPEG
-/// deve cominciare con FF D8: se qualcosa non torna si usa `rawler`.
+/// Medium JPEG preview (usually 1620×1080) of a Canon CR3, without
+/// orientation. `rawler` only reads the full-resolution JPEG (24 MP and
+/// more): this one is many times faster for thumbnails and the viewer.
+/// Layout (github.com/lclevy/canon_cr3): top-level `uuid` box with
+/// `CR3_PRVW_UUID`, some bytes, then the `PRVW` box: size (4), "PRVW",
+/// 4 bytes, 2 bytes, width (2), height (2), 2 bytes, JPEG length (4) and
+/// the JPEG. The tag position is searched for instead of assumed, and the
+/// JPEG must start with FF D8: if anything is off, `rawler` is used.
 fn cr3_preview(path: &Path, max: u32) -> Result<Option<DynamicImage>> {
     use std::io::{Read, Seek, SeekFrom};
     let mut f = std::fs::File::open(path)?;
     let len = f.metadata()?.len();
     let mut off = 0u64;
-    // Bastano i primi box: l'anteprima sta prima dei dati (`mdat`).
+    // The first boxes are enough: the preview comes before the data (`mdat`).
     for _ in 0..16 {
         if off + 8 > len {
             break;
@@ -159,16 +159,16 @@ fn cr3_preview(path: &Path, max: u32) -> Result<Option<DynamicImage>> {
             size = u64::from_be_bytes(hdr[8..16].try_into()?);
             head = 16;
         }
-        // `off + 8 <= len`: la sottrazione non va sotto zero, e una
-        // dimensione enorme (a 64 bit, dal file) non fa traboccare la somma.
+        // `off + 8 <= len`: the subtraction does not go below zero, and a
+        // huge size (64-bit, from the file) does not overflow the sum.
         if size < head || size > len - off {
-            bail!("cr3: box `{}` troncato", String::from_utf8_lossy(&kind));
+            bail!("cr3: box `{}` truncated", String::from_utf8_lossy(&kind));
         }
         if &kind == b"uuid" && size >= head + 16 + 24 {
             let mut id = [0u8; 16];
             f.read_exact(&mut id)?;
             if id == CR3_PRVW_UUID {
-                // Testata del box PRVW entro i primi 64 byte dopo l'UUID.
+                // PRVW box header within the first 64 bytes after the UUID.
                 let body = off + head + 16;
                 let n = (off + size - body).min(64) as usize;
                 let mut w = vec![0u8; n];
@@ -177,14 +177,14 @@ fn cr3_preview(path: &Path, max: u32) -> Result<Option<DynamicImage>> {
                     .windows(4)
                     .position(|x| x == b"PRVW")
                     .filter(|&t| t >= 4 && t + 22 <= n)
-                    .context("cr3: box PRVW mancante")?;
+                    .context("cr3: missing PRVW box")?;
                 let jpeg_len = u32::from_be_bytes(w[t + 16..t + 20].try_into()?) as u64;
                 let start = body + (t + 20) as u64;
                 if jpeg_len < 4
                     || start + jpeg_len > off + size
                     || w[t + 20..t + 22] != [0xff, 0xd8]
                 {
-                    bail!("cr3: anteprima PRVW non valida");
+                    bail!("cr3: invalid PRVW preview");
                 }
                 f.seek(SeekFrom::Start(start))?;
                 let r = std::io::BufReader::new((&mut f).take(jpeg_len));
@@ -196,7 +196,7 @@ fn cr3_preview(path: &Path, max: u32) -> Result<Option<DynamicImage>> {
         }
         off += size;
     }
-    // CR3 senza anteprima media (modelli vecchi): normale, nessun errore.
+    // CR3 without a medium preview (old models): normal, not an error.
     Ok(None)
 }
 
@@ -204,10 +204,10 @@ fn decode_raw(path: &Path, ext: &str, orientation: Option<u16>, want: u32) -> Re
     let enough = want.min(1600);
     let long = |i: &DynamicImage| i.width().max(i.height());
     let mut img: Option<DynamicImage> = None;
-    // CR3: l'anteprima media, che `rawler` non legge, prima di tutto il resto
-    // e prima di aprire `rawler` (che potrebbe non conoscere il modello).
-    // Solo per miniature e visualizzatore: l'export chiede la piena
-    // risoluzione e non deve ricevere un'anteprima da 1620 px.
+    // CR3: the medium preview, which `rawler` does not read, before anything
+    // else and before opening `rawler` (which may not know the model).
+    // Only for thumbnails and the viewer: export asks for full resolution
+    // and must not get a 1620 px preview.
     if ext.eq_ignore_ascii_case("cr3") && want <= PREVIEW_SIZE {
         match cr3_preview(path, want) {
             Ok(Some(i)) if long(&i) >= enough => {
@@ -216,17 +216,17 @@ fn decode_raw(path: &Path, ext: &str, orientation: Option<u16>, want: u32) -> Re
                 return Ok(i);
             }
             Ok(i) => img = i,
-            Err(e) => log::warn!("anteprima CR3 di {} non usata: {e:#}", path.display()),
+            Err(e) => log::warn!("CR3 preview of {} not used: {e:#}", path.display()),
         }
     }
     let src = rawler::rawsource::RawSource::new(path)?;
     let dec = rawler::get_decoder(&src).map_err(|e| anyhow!("rawler: {e:?}"))?;
     let params = rawler::decoders::RawDecodeParams::default();
-    // Prima le anteprime incorporate (millisecondi invece di secondi), dalla
-    // più piccola alla più grande: ci si ferma alla prima abbastanza grande,
-    // altrimenti si tiene la più grande trovata. La miniatura incorporata
-    // (spesso 160 px) serve solo per richieste piccole; quella "full" è la
-    // più costosa da leggere e viene per ultima.
+    // Embedded previews first (milliseconds instead of seconds), from the
+    // smallest to the largest: stop at the first one large enough, otherwise
+    // keep the largest found. The embedded thumbnail (often 160 px) is only
+    // for small requests; the "full" one is the most expensive to read and
+    // comes last.
     for step in 0..3 {
         let got = match step {
             0 if want <= THUMB_SIZE => dec.thumbnail_image(&src, &params).ok().flatten(),
@@ -251,9 +251,9 @@ fn decode_raw(path: &Path, ext: &str, orientation: Option<u16>, want: u32) -> Re
     Ok(img)
 }
 
-/// Sviluppo completo del RAW (demosaicizzazione) — lento, usato come ultima
-/// risorsa e per l'export. Il risultato "grezzo" è piatto e scuro: gli si dà
-/// subito un aspetto di base, come fanno le fotocamere e Apple Foto.
+/// Full RAW develop (demosaicing): slow, used as a last resort and for
+/// export. The "raw" result is flat and dark: it gets a base look right
+/// away, as cameras and Apple Photos do.
 pub fn develop_raw(path: &Path) -> Result<DynamicImage> {
     let raw = rawler::decode_file(path).map_err(|e| anyhow!("rawler decode: {e:?}"))?;
     let dev = rawler::imgop::develop::RawDevelop::default();
@@ -264,13 +264,12 @@ pub fn develop_raw(path: &Path) -> Result<DynamicImage> {
     Ok(DynamicImage::ImageRgb8(raw_base_look(&img.into_rgb8())))
 }
 
-/// Aspetto di base per un RAW sviluppato: livelli automatici (punto del nero
-/// e del bianco), esposizione portata a una luminosità media naturale, curva
-/// a S leggera e un po' di saturazione. Le regolazioni dell'utente partono
-/// da qui.
+/// Base look for a developed RAW: auto levels (black and white point),
+/// exposure brought to a natural mid brightness, a light S curve and a bit
+/// of saturation. The user's adjustments start from here.
 pub fn raw_base_look(src: &image::RgbImage) -> image::RgbImage {
     use rayon::prelude::*;
-    // Istogramma della luminanza (a campione, basta per i percentili).
+    // Luminance histogram (sampled, enough for the percentiles).
     let mut hist = [0u64; 256];
     let step = ((src.width() as u64 * src.height() as u64) / 400_000).max(1) as usize;
     for p in src.pixels().step_by(step) {
@@ -289,19 +288,19 @@ pub fn raw_base_look(src: &image::RgbImage) -> image::RgbImage {
         }
         1.0
     };
-    // Livelli: niente ritagli aggressivi (al massimo il 6% del nero, e il
-    // bianco non scende sotto il 60%).
+    // Levels: no aggressive clipping (at most 6% for black, and white does
+    // not go below 60%).
     let black = pct(0.002).min(0.06);
     let white = pct(0.998).max(0.6).max(black + 0.2);
     let median = ((pct(0.5) - black) / (white - black)).clamp(0.02, 0.98);
-    // Gamma che porta la mediana verso 0.42, con limiti per non stravolgere.
+    // Gamma that moves the median toward 0.42, bounded to avoid distortion.
     let gamma = (0.42f32.ln() / median.ln()).clamp(0.55, 1.5);
     let mut lut = [0u8; 256];
     for (i, v) in lut.iter_mut().enumerate() {
         let x = ((i as f32 / 255.0 - black) / (white - black))
             .clamp(0.0, 1.0)
             .powf(gamma);
-        // Curva a S leggera.
+        // Light S curve.
         let s = x * x * (3.0 - 2.0 * x);
         let y = x + 0.18 * (s - x);
         *v = (y.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
@@ -347,8 +346,8 @@ fn via_command(path: &Path, max: u32, video: bool) -> Result<DynamicImage> {
         );
     }
     if !ok && cfg!(target_os = "macos") {
-        // Quick Look (già presente su ogni Mac): miniature di video e HEIC
-        // senza dover installare ffmpeg.
+        // Quick Look (already on every Mac): video and HEIC thumbnails
+        // without having to install ffmpeg.
         if let Ok(img) = via_quicklook(path, max) {
             return Ok(img);
         }
@@ -377,8 +376,8 @@ fn via_command(path: &Path, max: u32, video: bool) -> Result<DynamicImage> {
     Ok(image::open(&out_path)?)
 }
 
-/// Su Windows un programma a riga di comando (ffmpeg) lanciato da un'app
-/// grafica apre una finestra di console per ogni miniatura: si evita.
+/// On Windows a command-line program (ffmpeg) launched by a GUI app opens a
+/// console window for every thumbnail: avoid it.
 fn no_console_window(cmd: &mut Command) {
     #[cfg(windows)]
     {
@@ -390,8 +389,8 @@ fn no_console_window(cmd: &mut Command) {
     let _ = cmd;
 }
 
-/// Esegue un programma esterno con un tempo massimo: un file danneggiato non
-/// deve bloccare un import (Quick Look, per esempio, può restare appeso).
+/// Runs an external program with a time limit: a damaged file must not
+/// block an import (Quick Look, for example, can hang).
 fn run_with_timeout(cmd: &mut Command, secs: u64) -> bool {
     use std::process::Stdio;
     let Ok(mut child) = cmd
@@ -420,7 +419,7 @@ fn run_with_timeout(cmd: &mut Command, secs: u64) -> bool {
 
 const TOOL_TIMEOUT_SECS: u64 = 30;
 
-/// Dopo quanto si riprova una miniatura fallita (es. ffmpeg installato poi).
+/// How long before a failed thumbnail is retried (e.g. ffmpeg installed later).
 const RETRY_FAILED_SECS: u64 = 24 * 3600;
 
 fn failed_marker(thumb: &Path) -> std::path::PathBuf {
@@ -431,7 +430,7 @@ fn failed_marker(thumb: &Path) -> std::path::PathBuf {
     thumb.with_file_name(format!("{stem}-failed"))
 }
 
-/// Ricorda che la miniatura di questo file non si è potuta generare.
+/// Records that this file's thumbnail could not be generated.
 pub fn mark_failed(thumb: &Path) {
     let m = failed_marker(thumb);
     if let Some(dir) = m.parent() {
@@ -440,7 +439,7 @@ pub fn mark_failed(thumb: &Path) {
     let _ = std::fs::write(m, b"");
 }
 
-/// La miniatura è fallita da poco: inutile riprovare adesso.
+/// The thumbnail failed recently: no point retrying now.
 pub fn recently_failed(thumb: &Path) -> bool {
     std::fs::metadata(failed_marker(thumb))
         .and_then(|m| m.modified())
@@ -458,7 +457,7 @@ fn via_quicklook(path: &Path, max: u32) -> Result<DynamicImage> {
             .arg(path),
         TOOL_TIMEOUT_SECS,
     );
-    // qlmanage scrive "<nome file>.png" nella cartella indicata.
+    // qlmanage writes "<file name>.png" into the given folder.
     let out = std::fs::read_dir(dir.path())?
         .flatten()
         .map(|e| e.path())
@@ -469,7 +468,7 @@ fn via_quicklook(path: &Path, max: u32) -> Result<DynamicImage> {
     }
 }
 
-/// Produce un'immagine ridimensionata (lato lungo <= `max`).
+/// Produces a resized image (long side <= `max`).
 pub fn render(
     path: &Path,
     kind: Kind,
@@ -481,8 +480,8 @@ pub fn render(
         Kind::Raw => decode_raw(path, ext, orientation, max)?,
         Kind::Video => via_command(path, max, true)?,
         Kind::Image => match ext {
-            // HEIC con il decodificatore Rust integrato (nessun programma
-            // esterno, anche su Windows e Linux); se non ce la fa, sips/Quick Look/ffmpeg.
+            // HEIC with the built-in Rust decoder (no external program, also
+            // on Windows and Linux); if it fails, sips/Quick Look/ffmpeg.
             "heic" | "heif" => decode_heic(path).or_else(|_| via_command(path, max, false))?,
             "avif" => via_command(path, max, false)?,
             "jpg" | "jpeg" | "jpe" | "jfif" if max <= PREVIEW_SIZE => {
@@ -494,7 +493,7 @@ pub fn render(
     if img.width().max(img.height()) <= max {
         return Ok(img);
     }
-    // Riduzione in due passi: veloce `thumbnail` fino a 2x, poi filtro di qualità.
+    // Two-step downscale: fast `thumbnail` down to 2x, then a quality filter.
     let (w, h) = (img.width(), img.height());
     let scale = max as f64 / w.max(h) as f64;
     let (tw, th) = (
@@ -509,28 +508,28 @@ pub fn render(
     Ok(img.resize(tw.max(1), th.max(1), FilterType::CatmullRom))
 }
 
-/// Qualità delle miniature (512 e 256 px).
+/// Thumbnail quality (512 and 256 px).
 pub const THUMB_QUALITY: u8 = 80;
-/// Qualità delle anteprime grandi del visualizzatore.
+/// Quality of the viewer's large previews.
 pub const PREVIEW_QUALITY: u8 = 90;
 
-/// JPEG progressivo spento: vedi il test `optimized_huffman_shrinks_thumbnails`,
-/// solo un confronto di dimensioni (anche con le tabelle di Huffman
-/// ottimizzate, non più in uso).
+/// Progressive JPEG off: see the test `optimized_huffman_shrinks_thumbnails`,
+/// only a size comparison (also with optimized Huffman tables, no longer in
+/// use).
 const PROGRESSIVE: bool = false;
 
-/// Codifica JPEG con crominanza 4:2:0 (come le fotocamere e i browser): a
-/// parità di qualità percepita file molto più piccoli del 4:4:4. Usa i pixel
-/// così come sono se il formato lo permette, senza copiarli.
+/// JPEG encode with 4:2:0 chroma (like cameras and browsers): at the same
+/// perceived quality, files much smaller than 4:4:4. Uses the pixels as they
+/// are if the format allows, without copying them.
 pub fn encode_jpeg(img: &DynamicImage, quality: u8) -> Result<Vec<u8>> {
     use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
     let (w, h) = (u16::try_from(img.width())?, u16::try_from(img.height())?);
     let mut out = Vec::with_capacity(w as usize * h as usize / 4);
     let mut enc = Encoder::new(&mut out, quality.clamp(1, 100));
     enc.set_sampling_factor(SamplingFactor::R_4_2_0);
-    // Tabelle di Huffman standard: con quelle ottimizzate di `jpeg-encoder`
-    // il decodificatore di `image` (zune-jpeg) restituisce righe verdi al
-    // posto della foto (vedi il test `cache_jpeg_decodes_with_image`).
+    // Standard Huffman tables: with the optimized ones from `jpeg-encoder`
+    // the `image` decoder (zune-jpeg) returns green stripes instead of the
+    // photo (see the test `cache_jpeg_decodes_with_image`).
     enc.set_optimized_huffman_tables(false);
     enc.set_progressive(PROGRESSIVE);
     let converted;
@@ -548,11 +547,11 @@ pub fn encode_jpeg(img: &DynamicImage, quality: u8) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Apre una miniatura della cache scritta dall'app.
-/// Usa `jpeg-decoder`: le miniature create dalla 0.1.4 alla 0.1.5 hanno
-/// tabelle di Huffman ottimizzate che il decodificatore di `image` legge
-/// male (righe verdi). Niente ripiego su `image`, che rifarebbe lo stesso
-/// errore senza dirlo: un formato inatteso è un errore.
+/// Opens a cache thumbnail written by the app.
+/// Uses `jpeg-decoder`: thumbnails created by 0.1.4 through 0.1.5 have
+/// optimized Huffman tables that the `image` decoder reads wrong (green
+/// stripes). No fallback to `image`, which would repeat the same mistake
+/// silently: an unexpected format is an error.
 pub fn open_cached(path: &Path) -> Result<DynamicImage> {
     let file = std::io::BufReader::new(std::fs::File::open(path)?);
     let mut dec = jpeg_decoder::Decoder::new(file);
@@ -560,8 +559,8 @@ pub fn open_cached(path: &Path) -> Result<DynamicImage> {
     jpeg_pixels(px, dec.info().context("jpeg")?)
 }
 
-/// Salva un JPEG in modo atomico (file temporaneo e rinomina): chi legge
-/// vede sempre il file vecchio o quello nuovo completo, mai uno a metà.
+/// Saves a JPEG atomically (temporary file and rename): readers always see
+/// either the old file or the complete new one, never a half-written one.
 pub fn save_jpeg(img: &DynamicImage, dest: &Path, quality: u8) -> Result<()> {
     let dir = dest.parent().context(tr!(InvalidPath))?;
     std::fs::create_dir_all(dir)?;
@@ -572,15 +571,15 @@ pub fn save_jpeg(img: &DynamicImage, dest: &Path, quality: u8) -> Result<()> {
     Ok(())
 }
 
-/// Miniatura normale e piccola insieme, dalla stessa immagine già in
-/// memoria (lato lungo `THUMB_SIZE`): la piccola non richiede di rileggere
-/// e decodificare la grande.
+/// Normal and small thumbnail together, from the same image already in
+/// memory (long side `THUMB_SIZE`): the small one does not require reading
+/// and decoding the big one again.
 pub fn save_thumb_pair(img: &DynamicImage, big: &Path, small: &Path) -> Result<()> {
     save_jpeg(img, big, THUMB_QUALITY)?;
     save_small(img, small)
 }
 
-/// Miniatura piccola (lato lungo `SMALL_THUMB`) da un'immagine in memoria.
+/// Small thumbnail (long side `SMALL_THUMB`) from an in-memory image.
 pub fn save_small(img: &DynamicImage, small: &Path) -> Result<()> {
     if img.width().max(img.height()) > SMALL_THUMB {
         save_jpeg(
@@ -593,13 +592,13 @@ pub fn save_small(img: &DynamicImage, small: &Path) -> Result<()> {
     }
 }
 
-/// Un file di cache utilizzabile: esiste e non è vuoto (un file a zero
-/// byte resta da una scrittura interrotta su file system senza journaling).
+/// A usable cache file: it exists and is not empty (a zero-byte file is left
+/// by an interrupted write on file systems without journaling).
 pub fn usable(p: &Path) -> bool {
     std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() > 0)
 }
 
-/// Riduce un'immagine già decodificata a lato lungo `max` (se più grande).
+/// Downscales an already decoded image to long side `max` (if larger).
 pub fn downscale(img: &DynamicImage, max: u32) -> DynamicImage {
     if img.width().max(img.height()) <= max {
         return img.clone();
@@ -613,7 +612,7 @@ mod tests {
 
     #[test]
     fn heic_decodes_without_external_tools() {
-        // Riferimento: lo stesso file convertito da macOS (sips).
+        // Reference: the same file converted by macOS (sips).
         let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/small.heic");
         let img = decode_heic(&p).unwrap().to_rgb8();
         assert_eq!(img.dimensions(), (160, 90));
@@ -622,13 +621,13 @@ mod tests {
             for k in 0..3 {
                 assert!(
                     (got[k] as i32 - want[k]).abs() <= 6,
-                    "pixel {x},{y}: {got:?} invece di {want:?}"
+                    "pixel {x},{y}: {got:?} instead of {want:?}"
                 );
             }
         }
     }
 
-    /// Codifica con o senza ottimizzazioni (per confrontare le dimensioni).
+    /// Encodes with or without optimizations (to compare sizes).
     fn encode_variant(img: &DynamicImage, quality: u8, optimize: bool, progressive: bool) -> usize {
         use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
         let rgb = img.to_rgb8();
@@ -649,8 +648,8 @@ mod tests {
 
     #[test]
     fn optimized_huffman_shrinks_thumbnails() {
-        // Foto vere se disponibili (sfondi di macOS), altrimenti un'immagine
-        // sintetica con gradienti e dettaglio.
+        // Real photos if available (macOS wallpapers), otherwise a synthetic
+        // image with gradients and detail.
         let mut imgs: Vec<DynamicImage> = std::fs::read_dir("/System/Library/Desktop Pictures")
             .into_iter()
             .flatten()
@@ -683,7 +682,7 @@ mod tests {
             }
         }
         eprintln!(
-            "miniature ({} immagini, 512+256 px): standard {} B, Huffman ottimizzato {} B ({:+.1}%), + progressivo {} B ({:+.1}%)",
+            "thumbnails ({} images, 512+256 px): standard {} B, optimized Huffman {} B ({:+.1}%), + progressive {} B ({:+.1}%)",
             imgs.len(),
             sums[0],
             sums[1],
@@ -693,10 +692,10 @@ mod tests {
         );
         assert!(
             sums[1] < sums[0],
-            "le tabelle ottimizzate devono ridurre le dimensioni"
+            "optimized tables must reduce the size"
         );
-        // In uso le tabelle standard: quelle ottimizzate rendono i file
-        // illeggibili per `image` (vedi `cache_jpeg_decodes_with_image`).
+        // Standard tables in use: the optimized ones make the files
+        // unreadable for `image` (see `cache_jpeg_decodes_with_image`).
         let t = downscale(&imgs[0], THUMB_SIZE);
         assert_eq!(
             encode_jpeg(&t, THUMB_QUALITY).unwrap().len(),
@@ -704,7 +703,7 @@ mod tests {
         );
     }
 
-    /// Differenza media per canale tra due immagini delle stesse dimensioni.
+    /// Mean per-channel difference between two images of the same size.
     fn mean_diff(a: &image::RgbImage, b: &image::RgbImage) -> f64 {
         assert_eq!(a.dimensions(), b.dimensions());
         let sum: u64 = a
@@ -724,15 +723,15 @@ mod tests {
 
     #[test]
     fn cache_jpeg_decodes_with_image() {
-        // Le miniature si rileggono per le regolazioni e i ritagli dei volti:
-        // con le tabelle di Huffman ottimizzate `image` dava righe verdi.
+        // Thumbnails are read back for adjustments and face crops: with
+        // optimized Huffman tables `image` gave green stripes.
         let src = sky_like(512, 341);
         let bytes = encode_jpeg(&DynamicImage::ImageRgb8(src.clone()), THUMB_QUALITY).unwrap();
         let got = image::load_from_memory(&bytes).unwrap().to_rgb8();
         let d = mean_diff(&got, &src);
-        assert!(d < 8.0, "differenza media {d:.1}");
-        // Controprova: la stessa immagine con le tabelle ottimizzate dà
-        // davvero il difetto, quindi il test sopra lo coglierebbe.
+        assert!(d < 8.0, "mean difference {d:.1}");
+        // Counter-check: the same image with optimized tables really shows
+        // the defect, so the test above would catch it.
         let mut opt = Vec::new();
         let mut enc = jpeg_encoder::Encoder::new(&mut opt, THUMB_QUALITY);
         enc.set_sampling_factor(jpeg_encoder::SamplingFactor::R_4_2_0);
@@ -745,7 +744,7 @@ mod tests {
 
     #[test]
     fn open_cached_reads_old_optimized_thumbnails() {
-        // Miniatura come la scrivevano la 0.1.4 e la 0.1.5 (tabelle ottimizzate).
+        // Thumbnail as 0.1.4 and 0.1.5 wrote it (optimized tables).
         use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
         let src = sky_like(512, 341);
         let mut bytes = Vec::new();
@@ -758,12 +757,12 @@ mod tests {
         std::fs::write(&p, &bytes).unwrap();
         let got = open_cached(&p).unwrap().to_rgb8();
         let d = mean_diff(&got, &src);
-        assert!(d < 8.0, "differenza media {d:.1}");
+        assert!(d < 8.0, "mean difference {d:.1}");
     }
 
     #[test]
     fn raw_base_look_brightens_flat_dark_images() {
-        // Immagine scura e piatta, come un RAW appena demosaicizzato.
+        // Dark, flat image, like a freshly demosaiced RAW.
         let src = image::RgbImage::from_fn(200, 100, |x, y| {
             let v = 10 + ((x + y) % 60) as u8;
             image::Rgb([v, v + 5, v])
@@ -772,20 +771,20 @@ mod tests {
         let mean = |img: &image::RgbImage| {
             img.pixels().map(|p| p.0[1] as f64).sum::<f64>() / img.pixels().len() as f64
         };
-        assert!(mean(&out) > mean(&src) * 2.0, "più luminosa");
+        assert!(mean(&out) > mean(&src) * 2.0, "brighter");
         let range = |img: &image::RgbImage| {
             let v: Vec<u8> = img.pixels().map(|p| p.0[1]).collect();
             v.iter().max().unwrap() - v.iter().min().unwrap()
         };
-        assert!(range(&out) > range(&src) * 2, "più contrasto");
-        // Un'immagine già ben esposta non viene stravolta.
+        assert!(range(&out) > range(&src) * 2, "more contrast");
+        // An already well-exposed image is not distorted.
         let ok = image::RgbImage::from_fn(256, 10, |x, _| image::Rgb([x as u8; 3]));
         let o2 = raw_base_look(&ok);
         assert!((mean(&o2) - mean(&ok)).abs() < 25.0);
     }
 
-    /// CR3 sintetico: `ftyp`, un box qualunque, il box `uuid` con `PRVW` e
-    /// infine `mdat`. `jpeg_len_delta` altera la lunghezza dichiarata.
+    /// Synthetic CR3: `ftyp`, an arbitrary box, the `uuid` box with `PRVW`
+    /// and finally `mdat`. `jpeg_len_delta` alters the declared length.
     fn fake_cr3(jpeg: &[u8], jpeg_len_delta: i64) -> tempfile::NamedTempFile {
         use std::io::Write;
         let boxed = |kind: &[u8; 4], body: &[u8]| {
@@ -832,7 +831,7 @@ mod tests {
         let f = fake_cr3(&small_jpeg(), 0);
         let img = cr3_preview(f.path(), 1600).unwrap().unwrap().to_rgb8();
         assert_eq!(img.dimensions(), (64, 48));
-        // Colore vicino a quello codificato: niente righe né dati spostati.
+        // Color close to the encoded one: no stripes or shifted data.
         let p = img.get_pixel(40, 20).0;
         assert!(
             (p[0] as i32 - 160).abs() <= 8 && (p[1] as i32 - 100).abs() <= 8,
@@ -843,19 +842,19 @@ mod tests {
     #[test]
     fn cr3_preview_rejects_bad_files() {
         let jpeg = small_jpeg();
-        // Lunghezza dichiarata oltre la fine del box.
+        // Declared length past the end of the box.
         let f = fake_cr3(&jpeg, 1);
         assert!(cr3_preview(f.path(), 1600).is_err());
-        // Dati che non cominciano con FF D8.
+        // Data that does not start with FF D8.
         let mut bad = jpeg.clone();
         bad[0] = 0;
         assert!(cr3_preview(fake_cr3(&bad, 0).path(), 1600).is_err());
-        // Nessun box PRVW: nessuna anteprima, si userà `rawler`.
+        // No PRVW box: no preview, `rawler` will be used.
         let mut f = tempfile::NamedTempFile::new().unwrap();
         std::io::Write::write_all(&mut f, &[0, 0, 0, 16, b'f', b't', b'y', b'p', 0, 0, 0, 0, 0, 0, 0, 0]).unwrap();
         assert!(cr3_preview(f.path(), 1600).unwrap().is_none());
-        // Dimensione di box assurda, anche a 64 bit dopo un primo box:
-        // nessun trabocco della somma.
+        // Absurd box size, also 64-bit after a first box: no overflow of
+        // the sum.
         let mut f = tempfile::NamedTempFile::new().unwrap();
         std::io::Write::write_all(&mut f, &[0xff, 0xff, 0xff, 0xff, b'u', b'u', b'i', b'd']).unwrap();
         assert!(cr3_preview(f.path(), 1600).is_err());

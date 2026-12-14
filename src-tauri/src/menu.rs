@@ -1,11 +1,11 @@
-//! Barra dei menu nativa, con le voci nella lingua dell'interfaccia.
-//! - macOS: la stessa struttura del menu predefinito di Tauri (con le parole
-//!   che usa macOS) più il menu Opzioni; le azioni di sistema restano quelle
-//!   native di AppKit (voci predefinite).
-//! - Windows e Linux: File, Opzioni, Aiuto.
+//! Native menu bar, with items in the UI language.
+//! - macOS: the same structure as Tauri's default menu (with the words macOS
+//!   uses) plus the Options menu; system actions stay the native AppKit ones
+//!   (predefined items).
+//! - Windows and Linux: File, Options, Help.
 //!
-//! Le voci dell'app non fanno nulla qui: ognuna manda all'interfaccia
-//! l'evento "menu-action" con il proprio id (vedi [`ACTIONS`]).
+//! App items do nothing here: each sends the "menu-action" event with its own
+//! id to the UI (see [`ACTIONS`]).
 
 use photocore::tr;
 use tauri::menu::{AboutMetadata, Menu, MenuItem, PredefinedMenuItem, Submenu};
@@ -13,8 +13,8 @@ use tauri::menu::{AboutMetadata, Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::menu::{HELP_SUBMENU_ID, WINDOW_SUBMENU_ID};
 use tauri::{AppHandle, Runtime};
 
-/// Id delle voci che l'interfaccia gestisce (evento "menu-action"). Ogni id
-/// deve avere il suo gestore in `src/main.ts` (vedi il test in fondo).
+/// Ids of the items the UI handles ("menu-action" event). Each id must have
+/// its handler in `src/main.ts` (see the test at the bottom).
 pub const VERIFY: &str = "verify";
 pub const CATALOG_BACKUPS: &str = "catalog-backups";
 pub const EXPORT_LIBRARY: &str = "export-library";
@@ -23,10 +23,10 @@ pub const CHECK_UPDATES: &str = "check-updates";
 pub const BACKUP_SETTINGS: &str = "backup-settings";
 pub const BACKUP_NOW: &str = "backup-now";
 pub const BACKUP_RESTORE: &str = "backup-restore";
-/// Riga di stato della copia di sicurezza (disabilitata, solo testo).
+/// Backup status line (disabled, text only).
 const BACKUP_STATUS: &str = "backup-status";
 
-/// Tutte le voci che diventano "menu-action".
+/// All items that become "menu-action".
 pub const ACTIONS: &[&str] = &[
     VERIFY,
     CATALOG_BACKUPS,
@@ -38,13 +38,13 @@ pub const ACTIONS: &[&str] = &[
     BACKUP_RESTORE,
 ];
 
-/// Id della voce "Esci da PhotoApp". Non è la voce predefinita di AppKit:
-/// quella manda `terminate:`, che chiude l'app senza passare dagli eventi di
-/// chiusura di Tauri, quindi senza la conferma con un lavoro in corso. Questa
-/// passa dallo stesso controllo (vedi `request_quit`).
+/// Id of the "Quit PhotoApp" item. It is not AppKit's predefined item: that
+/// one sends `terminate:`, which closes the app without going through Tauri's
+/// close events, hence without the confirmation when a job is running. This
+/// one goes through the same check (see `request_quit`).
 pub const QUIT: &str = "quit";
 
-/// Menu Opzioni, uguale su tutte le piattaforme.
+/// Options menu, the same on all platforms.
 fn options_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Submenu<R>> {
     let item = |id: &str, text: &str| MenuItem::with_id(app, id, text, true, None::<&str>);
     Submenu::with_items(
@@ -71,7 +71,7 @@ fn options_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Submenu<R>> {
     )
 }
 
-/// Aggiorna la riga di stato della copia di sicurezza nel menu Opzioni.
+/// Updates the backup status line in the Options menu.
 pub fn set_backup_status<R: Runtime>(app: &AppHandle<R>, text: &str) {
     let Some(menu) = app.menu() else {
         return;
@@ -152,7 +152,7 @@ pub fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
             &PredefinedMenuItem::select_all(app, Some(tr!(MenuSelectAll)))?,
         ],
     )?;
-    // AppKit cambia da sé il titolo in "Esci da tutto schermo" (localizzato).
+    // AppKit changes the title to "Exit Full Screen" by itself (localized).
     let view_menu = Submenu::with_items(
         app,
         tr!(MenuView),
@@ -162,8 +162,8 @@ pub fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
             Some(tr!(MenuEnterFullScreen)),
         )?],
     )?;
-    // Con questi id Tauri li registra come menu Finestra e Aiuto di NSApp:
-    // elenco delle finestre e campo di ricerca gestiti da macOS.
+    // With these ids Tauri registers them as NSApp's Window and Help menus:
+    // window list and search field managed by macOS.
     let window_menu = Submenu::with_id_and_items(
         app,
         WINDOW_SUBMENU_ID,
@@ -192,8 +192,8 @@ pub fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
     )
 }
 
-/// Windows e Linux: la barra dei menu sta dentro la finestra. Niente menu
-/// Modifica: copia e incolla nei campi di testo funzionano già da tastiera.
+/// Windows and Linux: the menu bar sits inside the window. No Edit menu: copy
+/// and paste in text fields already work from the keyboard.
 #[cfg(not(target_os = "macos"))]
 pub fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
     let file_menu = Submenu::with_items(
@@ -231,20 +231,20 @@ pub fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
 mod tests {
     use super::ACTIONS;
 
-    /// Ogni voce del menu ha il suo gestore nell'interfaccia: una voce senza
-    /// gestore non farebbe nulla, in silenzio.
+    /// Every menu item has its handler in the UI: an item without a handler
+    /// would silently do nothing.
     #[test]
     fn every_menu_action_has_a_handler() {
         let main = include_str!("../../src/main.ts");
         let start = main
             .find("MENU_ACTIONS")
-            .expect("tabella MENU_ACTIONS in src/main.ts");
+            .expect("MENU_ACTIONS table in src/main.ts");
         let table = &main[start..];
-        let table = &table[..table.find("};").expect("fine della tabella")];
+        let table = &table[..table.find("};").expect("end of the table")];
         for id in ACTIONS {
             assert!(
                 table.contains(&format!("\"{id}\":")),
-                "manca il gestore di {id}"
+                "missing handler for {id}"
             );
         }
     }

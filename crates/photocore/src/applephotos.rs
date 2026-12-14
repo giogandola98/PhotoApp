@@ -1,12 +1,12 @@
-//! Import da una libreria Apple Foto (`*.photoslibrary`, macOS 10.15+).
+//! Import from an Apple Photos library (`*.photoslibrary`, macOS 10.15+).
 //!
-//! Legge `database/Photos.sqlite` in sola lettura e non modifica mai la libreria.
-//! Importa: originali (anche HEIC), video, Live Photo (clip `_3.mov` collegata),
-//! RAW+JPEG, versioni modificate (`resources/renders`), preferiti, nascosti,
-//! titoli/didascalie, GPS, data con fuso, album e cartelle.
+//! Reads `database/Photos.sqlite` read-only and never modifies the library.
+//! Imports: originals (HEIC too), videos, Live Photos (linked `_3.mov` clip),
+//! RAW+JPEG, edited versions (`resources/renders`), favorites, hidden,
+//! titles/captions, GPS, date with time zone, albums and folders.
 //!
-//! Nota: con "Ottimizza spazio su Mac" (iCloud) alcuni originali non sono sul
-//! disco. Vengono contati come mancanti e segnalati.
+//! Note: with "Optimize Mac Storage" (iCloud) some originals are not on
+//! disk. They are counted as missing and reported.
 
 use crate::import::{import_items, ImportItem, ImportOptions, Progress};
 use crate::library::Library;
@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Secondi tra l'epoca Unix e l'epoca Apple (2001-01-01).
+/// Seconds between the Unix epoch and the Apple epoch (2001-01-01).
 const APPLE_EPOCH: i64 = 978_307_200;
 const SOURCE: &str = "applephotos";
 
@@ -31,9 +31,8 @@ pub struct AppleImportReport {
     pub live_photos: usize,
     pub edited: usize,
     pub missing_examples: Vec<String>,
-    /// File in `originals/` che non corrispondono a nessun elemento di Foto
-    /// (percorsi relativi alla libreria di Foto): non importati, mai ignorati
-    /// in silenzio.
+    /// Files in `originals/` that match no Photos item (paths relative to the
+    /// Photos library): not imported, never silently ignored.
     pub unmatched: Vec<String>,
 }
 
@@ -55,10 +54,10 @@ struct PAsset {
     screenshot: bool,
 }
 
-/// Apre il catalogo di Apple Foto in sola lettura. Se non si riesce (Foto
-/// aperto, volume non scrivibile) lavora su una copia del database con il suo
-/// journal WAL, così le modifiche recenti non vanno perse. Su APFS la copia è
-/// un clone e non occupa spazio. La cartella temporanea va tenuta in vita.
+/// Opens the Apple Photos catalog read-only. If that fails (Photos open,
+/// volume not writable) it works on a copy of the database with its WAL
+/// journal, so recent changes are not lost. On APFS the copy is a clone and
+/// takes no space. The temporary folder must be kept alive.
 fn open_ro(path: &Path) -> Result<(Connection, Option<tempfile::TempDir>)> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let ok = |c: &Connection| {
@@ -93,8 +92,8 @@ fn open_ro(path: &Path) -> Result<(Connection, Option<tempfile::TempDir>)> {
     Ok((c, Some(dir)))
 }
 
-/// Nome di tabella/colonna letto dal database esterno, racchiuso tra
-/// virgolette per l'uso in SQL.
+/// Table/column name read from the external database, wrapped in double
+/// quotes for use in SQL.
 fn q(ident: &str) -> String {
     format!("\"{}\"", ident.replace('"', "\"\""))
 }
@@ -120,8 +119,8 @@ fn columns(c: &Connection, table: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Trova la tabella ponte album↔foto, il cui nome cambia tra versioni di macOS
-/// (es. `Z_26ASSETS`, `Z_28ASSETS`, `Z_30ASSETS`).
+/// Finds the album↔photo join table, whose name changes across macOS versions
+/// (e.g. `Z_26ASSETS`, `Z_28ASSETS`, `Z_30ASSETS`).
 fn album_join_table(c: &Connection) -> Option<(String, String, String, Option<String>)> {
     let mut st = c
         .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'Z\\_%ASSETS' ESCAPE '\\'")
@@ -193,7 +192,7 @@ fn read_assets(c: &Connection) -> Result<Vec<PAsset>> {
     } else {
         "0"
     };
-    // Apple marca gli screenshot con il sottotipo 10.
+    // Apple marks screenshots with subtype 10.
     let screenshot = if has("ZKINDSUBTYPE") {
         "COALESCE(a.ZKINDSUBTYPE,0) = 10"
     } else {
@@ -215,7 +214,7 @@ fn read_assets(c: &Connection) -> Result<Vec<PAsset>> {
         .query_map([], |r| {
             let lat: Option<f64> = r.get(7)?;
             let lon: Option<f64> = r.get(8)?;
-            // Apple usa -180 come "nessuna posizione".
+            // Apple uses -180 as "no location".
             let valid = |v: Option<f64>| v.filter(|x| *x != -180.0 && x.is_finite());
             let (lat, lon) = match (valid(lat), valid(lon)) {
                 (Some(a), Some(b)) if !(a == 0.0 && b == 0.0) => (Some(a), Some(b)),
@@ -261,7 +260,7 @@ fn read_albums(c: &Connection) -> Result<Vec<PAlbum>> {
     } else {
         "1"
     };
-    // ZKIND: 2 = album utente, 4000 = cartella. (3999 = radice, esclusa.)
+    // ZKIND: 2 = user album, 4000 = folder. (3999 = root, excluded.)
     let mut st = c.prepare(&format!(
         "SELECT Z_PK, ZUUID, ZTITLE, ZKIND, ZPARENTFOLDER FROM ZGENERICALBUM
          WHERE ZKIND IN (2, 4000) AND ZTITLE IS NOT NULL AND {trashed}"
@@ -280,22 +279,22 @@ fn read_albums(c: &Connection) -> Result<Vec<PAlbum>> {
     Ok(rows)
 }
 
-/// File collegati a un asset nella cartella `originals/<dir>/`.
+/// Files linked to an asset in the `originals/<dir>/` folder.
 struct Files {
     main: PathBuf,
-    /// Dimensione dell'originale principale, se letta.
+    /// Size of the main original, if read.
     main_size: Option<u64>,
     live_video: Option<PathBuf>,
-    /// Altri originali dello stesso elemento: il RAW di una coppia RAW+JPEG
-    /// (`<UUID>.<ext>` o, da Foto 5, `<UUID>_4.<ext>`) e ogni altro file
-    /// riconosciuto che comincia con il suo UUID. Diventano elementi a sé.
+    /// Other originals of the same item: the RAW of a RAW+JPEG pair
+    /// (`<UUID>.<ext>` or, since Photos 5, `<UUID>_4.<ext>`) and any other
+    /// recognized file starting with its UUID. They become items of their own.
     extras: Vec<PathBuf>,
     edited: Option<PathBuf>,
-    /// Video Live della versione modificata (`<UUID>_2_100_a.mov`).
+    /// Live video of the edited version (`<UUID>_2_100_a.mov`).
     edited_live: Option<PathBuf>,
 }
 
-/// Il nome del file comincia con l'UUID dell'elemento (seguito da `.` o `_`).
+/// The file name starts with the item's UUID (followed by `.` or `_`).
 fn belongs_to(name: &str, uuid: &str) -> bool {
     name.strip_prefix(uuid)
         .is_some_and(|rest| rest.starts_with(['.', '_']))
@@ -309,10 +308,9 @@ fn locate(lib: &Path, a: &PAsset, dir_index: &HashMap<PathBuf, Vec<String>>) -> 
     };
     let dir = originals.join(&a.directory);
     let main = dir.join(&a.filename);
-    // Solo "non esiste" vuol dire mancante: un permesso negato (accesso
-    // completo al disco non concesso) o un errore del disco si fa vedere
-    // come errore di quel file durante l'import, non si nasconde tra i
-    // mancanti di iCloud.
+    // Only "does not exist" means missing: a permission denied (Full Disk
+    // Access not granted) or a disk error shows up as an error for that file
+    // during the import, it is not hidden among the iCloud missing ones.
     let main_size = match std::fs::metadata(&main) {
         Ok(m) => Some(m.len()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
@@ -339,10 +337,10 @@ fn locate(lib: &Path, a: &PAsset, dir_index: &HashMap<PathBuf, Vec<String>>) -> 
             {
                 live_video = Some(p);
             } else if meta::classify(&p).is_some() {
-                // Qualunque altro file riconosciuto: si importa, mai scartato.
+                // Any other recognized file: imported, never discarded.
                 extras.push(p);
             }
-            // I file non riconosciuti restano tra quelli non abbinati.
+            // Unrecognized files stay among the unmatched ones.
         }
     }
     let mut edited = None;
@@ -377,8 +375,8 @@ fn locate(lib: &Path, a: &PAsset, dir_index: &HashMap<PathBuf, Vec<String>>) -> 
     })
 }
 
-/// UUID degli elementi nel cestino di Foto: i loro file restano in
-/// `originals/` ma non vanno importati (né segnalati come sconosciuti).
+/// UUIDs of the items in the Photos trash: their files stay in
+/// `originals/` but must not be imported (nor reported as unknown).
 fn trashed_uuids(c: &Connection) -> std::collections::HashSet<String> {
     let table = if has_table(c, "ZASSET") {
         "ZASSET"
@@ -398,7 +396,7 @@ fn trashed_uuids(c: &Connection) -> std::collections::HashSet<String> {
         .unwrap_or_default()
 }
 
-/// Percorso predefinito della libreria di sistema.
+/// Default path of the system library.
 pub fn default_library() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
     let p = PathBuf::from(home).join("Pictures/Photos Library.photoslibrary");
@@ -420,7 +418,7 @@ pub fn import_apple_photos(
     )
 }
 
-/// Come [`import_apple_photos`], con le opzioni (es. "Importa comunque").
+/// Like [`import_apple_photos`], with options (e.g. "Import anyway").
 pub fn import_apple_photos_with(
     lib: &Library,
     photos_lib: &Path,
@@ -439,7 +437,7 @@ pub fn import_apple_photos_with(
     };
     on_progress(&progress);
 
-    // Annullato durante la preparazione: si esce subito, senza aver scritto nulla.
+    // Cancelled during preparation: exit right away, without writing anything.
     let cancelled = |mut report: AppleImportReport,
                      mut progress: Progress,
                      on_progress: &mut dyn FnMut(&Progress)|
@@ -464,9 +462,9 @@ pub fn import_apple_photos_with(
     let join = album_join_table(&c);
     let trashed = trashed_uuids(&c);
 
-    // Indice dei file per cartella (una sola lettura per directory). Le
-    // cartelle che non si leggono si segnalano come in un import da
-    // cartella (con l'indicazione dell'accesso completo al disco).
+    // Index of files per folder (a single read per directory). Folders that
+    // cannot be read are reported as in a folder import (with the hint about
+    // Full Disk Access).
     let uuid_layout = photos_lib.join("originals").exists();
     let originals = if uuid_layout {
         photos_lib.join("originals")
@@ -506,13 +504,13 @@ pub fn import_apple_photos_with(
                 if progress.unreadable_dirs.len() < 200 {
                     progress.unreadable_dirs.push(msg.clone());
                 }
-                // Già tra le cartelle illeggibili: non è un file non importato.
+                // Already among the unreadable folders: not a non-imported file.
                 progress.log_only(msg);
             }
         }
     }
 
-    // Costruzione degli elementi da importare.
+    // Build the items to import.
     #[derive(Clone, Copy)]
     enum Role {
         Main(usize),
@@ -523,7 +521,7 @@ pub fn import_apple_photos_with(
     }
     let mut items: Vec<ImportItem> = vec![];
     let mut roles: Vec<Role> = vec![];
-    // File di `originals/` presi da qualche elemento.
+    // Files of `originals/` taken by some item.
     let mut used: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     for (i, a) in assets.iter().enumerate() {
         if stop() {
@@ -540,9 +538,9 @@ pub fn import_apple_photos_with(
             }
             continue;
         };
-        // Con il fuso noto la data di Apple è affidabile e prevale (può essere
-        // stata corretta a mano). Senza fuso è solo UTC: meglio l'EXIF, e in
-        // mancanza di quello l'ora locale di questo computer.
+        // With a known time zone Apple's date is reliable and wins (it may have
+        // been corrected by hand). Without time zone it is only UTC: EXIF is
+        // better, and failing that the local time of this computer.
         let utc = a.date.map(|d| d as i64 + APPLE_EPOCH);
         let (taken_at, fallback_taken_at) = match (utc, a.tz_offset) {
             (Some(t), Some(off)) => (Some(t + off as i64), None),
@@ -620,13 +618,12 @@ pub fn import_apple_photos_with(
         }
     }
 
-    // Ogni file di `originals/` è importato o spiegato: quelli rimasti senza
-    // elemento si segnalano (i file nascosti e quelli del cestino di Foto no).
-    // Solo nella struttura per UUID (`originals/`): nella vecchia `Masters/`
-    // i nomi non dicono a quale elemento appartengono. I file accessori di
-    // un elemento noto (`<UUID>.aae` con le modifiche, altri file non
-    // importabili che cominciano con il suo UUID) gli appartengono: non
-    // sono "senza elemento".
+    // Every file in `originals/` is imported or explained: those left without
+    // an item are reported (hidden files and those in the Photos trash are
+    // not). Only in the UUID layout (`originals/`): in the old `Masters/` the
+    // names do not tell which item they belong to. Sidecar files of a known
+    // item (`<UUID>.aae` with the edits, other non-importable files starting
+    // with its UUID) belong to it: they are not "without an item".
     let known_uuids: std::collections::HashSet<&str> =
         assets.iter().map(|a| a.uuid.as_str()).collect();
     let mut unmatched: Vec<String> = dir_index
@@ -661,12 +658,12 @@ pub fn import_apple_photos_with(
     let guard =
         crate::import::ImportGuard::begin_with(lib, items.len(), opts, &mut progress, on_progress)?;
     progress.phase = tr!(PhaseImporting).into();
-    // Import e collegamenti: se qualcosa si ferma con un errore, gli
-    // originali già scritti si ricontrollano lo stesso (vedi sotto).
+    // Import and links: if something stops with an error, the originals
+    // already written are re-checked anyway (see below).
     let res = (|| -> Result<()> {
         let ids = import_items(lib, &items, cancel, &mut progress, on_progress)?;
 
-        // Collegamenti: Live Photo, versioni modificate.
+        // Links: Live Photos, edited versions.
         let mut main_id: HashMap<usize, i64> = HashMap::new();
         let mut render_id: HashMap<usize, i64> = HashMap::new();
         for (r, id) in roles.iter().zip(&ids) {
@@ -682,11 +679,11 @@ pub fn import_apple_photos_with(
         }
         {
             let db = lib.db();
-            // Foto principali: una render modificata identica a un'altra foto
-            // (deduplicata) non deve nasconderla dalla griglia.
+            // Main photos: an edited render identical to another photo
+            // (deduplicated) must not hide it from the grid.
             let mains: std::collections::HashSet<i64> = main_id.values().copied().collect();
-            // Render diventate davvero parti di un elemento con questo import:
-            // solo a loro si collega il video Live della modifica.
+            // Renders that actually became parts of an item with this import:
+            // only they get the Live video of the edit linked.
             let mut components: std::collections::HashSet<i64> = std::collections::HashSet::new();
             db.atomic(|| -> Result<()> {
                 for ((r, id), item) in roles.iter().zip(&ids).zip(&items) {
@@ -706,21 +703,21 @@ pub fn import_apple_photos_with(
                                 let ext = meta::normalized_ext(&item.path)
                                     .unwrap_or_else(|| "jpg".into());
                                 db.set_edited(m, &hash, &ext)?;
-                                // La render è un componente della foto, non un
-                                // elemento a sé: a meno che lo stesso file sia
-                                // anche una foto principale o un elemento già
-                                // importato per conto suo (non va nascosto).
+                                // The render is a component of the photo, not an
+                                // item of its own: unless the same file is also
+                                // a main photo or an item already imported on
+                                // its own (it must not be hidden).
                                 if !mains.contains(id) && db.mark_render_component(*id)? {
                                     components.insert(*id);
                                 }
                                 report.edited += 1;
                             }
                         }
-                        // Il video Live della modifica accompagna la render, come
-                        // quello originale accompagna la foto: solo se la render
-                        // è una parte di questo elemento (non una foto a sé che
-                        // per caso ha lo stesso contenuto) e non ha già un suo
-                        // video Live, che altrimenti perderebbe.
+                        // The Live video of the edit goes with the render, as
+                        // the original one goes with the photo: only if the
+                        // render is a part of this item (not a photo of its own
+                        // that happens to have the same content) and does not
+                        // already have its own Live video, which it would lose.
                         Role::EditedLive(i) => {
                             if let Some(&r) = render_id.get(i) {
                                 if r != *id
@@ -735,11 +732,11 @@ pub fn import_apple_photos_with(
                     }
                 }
 
-                // Album e cartelle, mantenendo la gerarchia.
+                // Albums and folders, keeping the hierarchy.
                 let now = chrono::Utc::now().timestamp();
                 let mut album_map: HashMap<i64, i64> = HashMap::new();
                 let by_pk: HashMap<i64, &PAlbum> = albums.iter().map(|a| (a.pk, a)).collect();
-                // Prima le cartelle (in ordine di profondità), poi gli album.
+                // Folders first (by depth), then albums.
                 fn depth(a: &PAlbum, by_pk: &HashMap<i64, &PAlbum>) -> usize {
                     let mut d = 0;
                     let mut cur = a.parent;
@@ -810,8 +807,8 @@ pub fn import_apple_photos_with(
         return Err(e);
     }
     guard.finish(lib, &mut progress, on_progress);
-    // Solo nel registro: l'interfaccia li mostra a parte (`unmatched`), non
-    // sono tra i file non riusciti.
+    // Only in the log: the UI shows them separately (`unmatched`), they are
+    // not among the failed files.
     for u in &unmatched {
         progress.log_only(tr!(AppleUnmatched, path = u));
     }
@@ -824,7 +821,7 @@ pub fn import_apple_photos_with(
     Ok(report)
 }
 
-/// Secondi UTC → ora locale "ingenua" (come l'EXIF), col fuso di questo computer.
+/// UTC seconds → "naive" local time (like EXIF), with this computer's time zone.
 fn utc_to_local_naive(t: i64) -> i64 {
     use chrono::{Offset, TimeZone};
     let off = chrono::DateTime::from_timestamp(t, 0)

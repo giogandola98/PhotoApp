@@ -1,5 +1,5 @@
-// Operazioni lunghe in sottofondo (import, export, verifica della libreria):
-// pannello di avanzamento con Stop, esclusione reciproca, errori.
+// Long background operations (import, export, library verification):
+// progress panel with Stop, mutual exclusion, errors.
 import type { UnlistenFn } from "@tauri-apps/api/event";
 import { h } from "./api";
 import { dialog } from "./dialog";
@@ -7,7 +7,7 @@ import { errorText } from "./errors";
 import { t, type Key } from "./i18n";
 
 type JobKind = "import" | "export" | "rebuild" | "enhance";
-/** Cosa non può girare insieme: import e verifica toccano gli stessi file. */
+/** What cannot run together: import and verification touch the same files. */
 const CONFLICTS: Record<JobKind, JobKind[]> = {
   import: ["import", "rebuild"],
   rebuild: ["import", "rebuild"],
@@ -18,43 +18,43 @@ const CONFLICTS: Record<JobKind, JobKind[]> = {
 interface Panel {
   el: HTMLElement;
   detail: HTMLElement;
-  /** Vero dopo Stop: il comando sta terminando. */
+  /** True after Stop: the command is finishing. */
   stopping: boolean;
   set(done: number, total: number, text: string): void;
 }
 
-/** Messaggio breve in basso, che sparisce da solo. */
+/** Short message at the bottom that disappears by itself. */
 export function notice(text: string) {
   const n = h("div", { class: "notice", role: "status" }, text);
   document.body.append(n);
   setTimeout(() => n.remove(), 7000);
 }
 
-/** Per gli id delle etichette dei pannelli. */
+/** For the ids of the panel labels. */
 let panelSeq = 0;
 
 export class Jobs {
-  /** Pannelli di avanzamento, impilati in basso a destra. */
+  /** Progress panels, stacked at the bottom right. */
   readonly panels = h("div", { class: "panels" });
   private running = new Set<JobKind>();
-  /** Chiamata quando un'operazione inizia o finisce. */
+  /** Called when an operation starts or ends. */
   onChange: () => void = () => {};
 
   has(k: JobKind) { return this.running.has(k); }
   get any() { return this.running.size > 0; }
 
-  /** Avvisa se c'è già un'operazione in corso; vero se si può procedere. */
+  /** Warns if an operation is already running; true if it can proceed. */
   canStart(kind: JobKind | "any"): boolean {
     const busy = kind === "any" ? this.any : CONFLICTS[kind].some((k) => this.running.has(k));
     if (busy) void dialog.alert(t("job.busy"), t("job.busyMsg"));
     return !busy;
   }
 
-  /** Barra di avanzamento con pulsante Stop (se `onStop`), nella pila in basso a destra. */
+  /** Progress bar with Stop button (if `onStop`), in the stack at the bottom right. */
   panel(startLabel: string, onStop?: () => void): Panel {
     const fill = h("div", { class: "bar-fill" });
     const label = h("div", { class: "imp-label", id: `job-label-${++panelSeq}` }, startLabel);
-    // Barra di avanzamento per i lettori di schermo, con il nome dell'etichetta sopra.
+    // Progress bar for screen readers, named by the label above it.
     const bar = h("div", { class: "bar", role: "progressbar", "aria-valuemin": "0", "aria-valuemax": "100", "aria-valuenow": "0", "aria-labelledby": label.id }, fill);
     const detail = h("div", { class: "muted imp-detail" });
     const stop = onStop ? h("button", { class: "btn" }, t("common.stop")) : null;
@@ -68,7 +68,7 @@ export class Jobs {
         if (!p.stopping) label.textContent = text;
       },
     };
-    // Stop: risposta immediata, il pannello si chiude quando il comando termina.
+    // Stop: immediate response, the panel closes when the command ends.
     stop?.addEventListener("click", () => {
       if (p.stopping) return;
       p.stopping = true;
@@ -81,8 +81,8 @@ export class Jobs {
   }
 
   /**
-   * Esegue un'operazione lunga: pannello, ascolto dell'avanzamento, Stop,
-   * errore in una finestra. `null` se non è partita o è fallita.
+   * Runs a long operation: panel, progress listening, Stop, error in a
+   * dialog. `null` if it did not start or it failed.
    */
   async run<T>(kind: JobKind, o: {
     label: string;
@@ -90,7 +90,7 @@ export class Jobs {
     listen: (p: Panel) => Promise<UnlistenFn>;
     run: () => Promise<T>;
     failed: Key;
-    /** Testo dell'errore da mostrare; `null`: lo gestisce il chiamante (niente finestra). */
+    /** Error text to show; `null`: the caller handles it (no dialog). */
     errorText?: (e: unknown) => string | null;
   }): Promise<{ value: T; stopped: boolean } | null> {
     if (!this.canStart(kind)) return null;

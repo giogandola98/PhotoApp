@@ -1,17 +1,17 @@
-//! Destinazione S3 e compatibili (AWS, Backblaze B2, Cloudflare R2, Wasabi,
-//! MinIO). Sempre in formato repository (vedi `layout`).
+//! S3 and compatible destinations (AWS, Backblaze B2, Cloudflare R2, Wasabi,
+//! MinIO). Always in repository format (see `layout`).
 //!
-//! - Richieste firmate (SigV4 nell'URL, `rusty-s3`) con un client HTTP
-//!   bloccante: va usato da un thread di lavoro, mai dentro un comando
-//!   asincrono di Tauri.
-//! - Ogni corpo inviato porta `Content-MD5` (firmato): il servizio rifiuta
-//!   byte arrivati diversi. La verifica dopo la scrittura confronta
-//!   dimensione ed ETag con un `HEAD`, senza riscaricare; se l'ETag non è
-//!   l'MD5 (cifratura lato server con KMS) si rilegge.
-//! - Oltre [`PART`] byte si carica a parti; un errore annulla il caricamento
-//!   (niente parti abbandonate da pagare).
-//! - Errori senza URL (che contengono la firma), credenziali o query string;
-//!   nessun redirect seguito.
+//! - Signed requests (SigV4 in the URL, `rusty-s3`) with a blocking HTTP
+//!   client: it must be used from a worker thread, never inside an async
+//!   Tauri command.
+//! - Every body sent carries `Content-MD5` (signed): the service rejects
+//!   bytes that arrive different. The check after the write compares size
+//!   and ETag with a `HEAD`, without downloading again; if the ETag is not
+//!   the MD5 (server-side encryption with KMS) the object is read back.
+//! - Above [`PART`] bytes the upload is multipart; an error aborts the
+//!   upload (no abandoned parts to pay for).
+//! - Errors without URLs (which contain the signature), credentials or query
+//!   strings; no redirects followed.
 
 use crate::remote::{check_rel, Remote};
 use age::secrecy::{ExposeSecret, SecretString};
@@ -25,58 +25,59 @@ use std::io::{Read, Write};
 use std::sync::Mutex;
 use std::time::Duration;
 
-/// Dimensione delle parti nei caricamenti grandi (fino a 10 000 parti:
-/// oggetti fino a circa 156 GiB).
+/// Part size in large uploads (up to 10 000 parts: objects up to about
+/// 156 GiB).
 pub const PART: usize = 16 << 20;
-/// Validità delle firme: ogni richiesta parte subito.
+/// Signature validity: every request is sent right away.
 const SIGN_FOR: Duration = Duration::from_secs(3600);
-/// Attesa massima di una risposta o di una lettura del corpo.
+/// Maximum wait for a response or for a read of the body.
 const IO_TIMEOUT: Duration = Duration::from_secs(120);
-/// Invio di una parte (16 MiB): anche con una linea lenta (circa 0,25 Mbit/s).
+/// Upload of one part (16 MiB): even on a slow line (about 0.25 Mbit/s).
 const PUT_TIMEOUT: Duration = Duration::from_secs(600);
-/// Controllo di raggiungibilità.
+/// Reachability check.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
-/// Pagina di un elenco (il massimo di S3).
+/// Page of a listing (the S3 maximum).
 const LIST_PAGE: usize = 1000;
-/// Tetti alle risposte testuali: un servizio ostile o sbagliato non deve
-/// riempire la memoria.
+/// Caps on text responses: a hostile or broken service must not fill the
+/// memory.
 const ERROR_MAX: u64 = 64 << 10;
 const ANSWER_MAX: u64 = 16 << 20;
 
-/// Corpo testuale di una risposta, al massimo `cap` byte.
+/// Text body of a response, at most `cap` bytes.
 fn text_capped(r: reqwest::blocking::Response, cap: u64) -> Result<String> {
     let mut buf = Vec::new();
     r.take(cap + 1).read_to_end(&mut buf).map_err(|e| anyhow::anyhow!("S3: {e}"))?;
     if buf.len() as u64 > cap {
-        bail!("S3: risposta troppo grande");
+        bail!("S3: response too large");
     }
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
-/// Tentativi per gli errori passeggeri (rete, 500, 503).
+/// Attempts for transient errors (network, 500, 503).
 const TRIES: u32 = 4;
-/// Pagine di elenco al massimo (1000 nomi l'una): oltre, la destinazione
-/// non è nostra o è rotta.
+/// Maximum listing pages (1000 names each): beyond that, the destination is
+/// not ours or is broken.
 const MAX_LIST_PAGES: usize = 10_000;
 
-/// Configurazione di una destinazione S3 (nello stato della copia, senza
-/// segreti).
+/// Configuration of an S3 destination (in the backup state, without
+/// secrets).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct S3Config {
     /// `https://s3.eu-central-1.amazonaws.com`, `https://<id>.r2.cloudflarestorage.com`…
     pub endpoint: String,
     pub region: String,
     pub bucket: String,
-    /// Cartella nel bucket (`PhotoApp/Libreria`), senza `/` iniziale o finale.
+    /// Folder in the bucket (`PhotoApp/Library`), without leading or trailing
+    /// `/`.
     #[serde(default)]
     pub prefix: String,
-    /// Indirizzi `https://host/bucket` invece di `https://bucket.host`
-    /// (MinIO, alcuni servizi compatibili).
+    /// `https://host/bucket` addresses instead of `https://bucket.host`
+    /// (MinIO, some compatible services).
     #[serde(default)]
     pub path_style: bool,
-    /// Identificativo della chiave di accesso (non è il segreto).
+    /// Access key identifier (not the secret).
     pub access_key: String,
-    /// HTTP in chiaro: solo per un server nella rete locale, scelto
-    /// esplicitamente.
+    /// Plain-text HTTP: only for a server on the local network, chosen
+    /// explicitly.
     #[serde(default)]
     pub allow_http: bool,
 }
@@ -84,17 +85,17 @@ pub struct S3Config {
 pub struct S3Remote {
     bucket: Bucket,
     creds: Credentials,
-    /// Cartella nel bucket con `/` finale, o vuota.
+    /// Folder in the bucket with a trailing `/`, or empty.
     root: String,
     client: reqwest::blocking::Client,
-    /// Oggetti scritti da questo giro: dimensione, BLAKE3 inviato ed ETag
-    /// atteso, per la verifica senza riscaricare.
+    /// Objects written by this run: size, BLAKE3 sent and expected ETag, for
+    /// the check without downloading again.
     written: Mutex<HashMap<String, (u64, String, String)>>,
 }
 
 impl std::fmt::Debug for S3Remote {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Mai le credenziali nei log.
+        // Never the credentials in the logs.
         f.debug_struct("S3Remote")
             .field("bucket", &self.bucket.name())
             .field("root", &self.root)
@@ -102,12 +103,12 @@ impl std::fmt::Debug for S3Remote {
     }
 }
 
-/// Errore di una richiesta S3, già ripulito.
+/// Error of an S3 request, already scrubbed.
 #[derive(Debug)]
 struct S3Error {
     status: Option<u16>,
     code: String,
-    /// Vale la pena riprovare (rete, 500, 503, limite di richieste).
+    /// Worth retrying (network, 500, 503, request rate limit).
     transient: bool,
 }
 
@@ -121,15 +122,15 @@ impl std::fmt::Display for S3Error {
 }
 impl std::error::Error for S3Error {}
 
-/// Errore di rete senza l'URL firmato.
+/// Network error without the signed URL.
 fn net_error(e: reqwest::Error) -> anyhow::Error {
     let e = e.without_url();
     let code = if e.is_timeout() {
         "timeout".to_string()
     } else if e.is_connect() {
-        "connessione non riuscita".to_string()
+        "connection failed".to_string()
     } else {
-        // Il testo di reqwest senza URL: tipo di errore, mai la query.
+        // The reqwest text without URL: kind of error, never the query.
         scrub(&e.to_string())
     };
     S3Error {
@@ -140,7 +141,7 @@ fn net_error(e: reqwest::Error) -> anyhow::Error {
     .into()
 }
 
-/// Toglie da un testo ciò che sembra una firma o una credenziale.
+/// Removes from a text whatever looks like a signature or a credential.
 pub fn scrub(s: &str) -> String {
     s.split_whitespace()
         .map(|w| {
@@ -155,14 +156,14 @@ pub fn scrub(s: &str) -> String {
         .join(" ")
 }
 
-/// Testo del primo elemento `<tag>` di una risposta XML.
+/// Text of the first `<tag>` element of an XML response.
 fn xml_value(body: &str, tag: &str) -> Option<String> {
     let (_, rest) = body.split_once(&format!("<{tag}>"))?;
     let (v, _) = rest.split_once(&format!("</{tag}>"))?;
     Some(v.trim().to_string())
 }
 
-/// Codice di errore S3 dal corpo XML (`<Code>NoSuchBucket</Code>`).
+/// S3 error code from the XML body (`<Code>NoSuchBucket</Code>`).
 fn error_code(body: &str) -> String {
     xml_value(body, "Code")
         .map(|c| c.chars().filter(|c| c.is_ascii_alphanumeric()).take(64).collect())
@@ -178,7 +179,7 @@ fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-/// Legge fino a `buf.len()` byte (meno solo alla fine di `src`).
+/// Reads up to `buf.len()` bytes (fewer only at the end of `src`).
 fn read_full(src: &mut dyn Read, buf: &mut Vec<u8>, max: usize) -> Result<()> {
     buf.clear();
     let mut chunk = vec![0u8; 1 << 20];
@@ -195,20 +196,20 @@ fn read_full(src: &mut dyn Read, buf: &mut Vec<u8>, max: usize) -> Result<()> {
 
 impl S3Remote {
     pub fn new(cfg: &S3Config, secret: &SecretString) -> Result<Self> {
-        // Il fornitore di crittografia di rustls: lo stesso dell'app (che lo
-        // installa all'avvio), qui anche per i test e il comando da terminale.
+        // The rustls crypto provider: the same as the app's (which installs
+        // it at startup), here also for the tests and the command-line tool.
         #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let endpoint: url::Url = cfg.endpoint.trim().parse().context("indirizzo S3 non valido")?;
+        let endpoint: url::Url = cfg.endpoint.trim().parse().context("invalid S3 address")?;
         match endpoint.scheme() {
             "https" => {}
             "http" if cfg.allow_http => {
-                log::warn!("copia di sicurezza su S3 senza cifratura del trasporto (http)");
+                log::warn!("backup to S3 without transport encryption (http)");
             }
             _ => bail!(photocore::tr!(BackupS3NeedsHttps)),
         }
         if !endpoint.username().is_empty() || endpoint.password().is_some() || endpoint.query().is_some() {
-            bail!("l'indirizzo S3 non deve contenere credenziali o parametri");
+            bail!("the S3 address must not contain credentials or parameters");
         }
         let style = if cfg.path_style {
             UrlStyle::Path
@@ -216,7 +217,7 @@ impl S3Remote {
             UrlStyle::VirtualHost
         };
         let bucket = Bucket::new(endpoint, style, cfg.bucket.trim().to_string(), cfg.region.trim().to_string())
-            .map_err(|e| anyhow::anyhow!("bucket S3 non valido: {e}"))?;
+            .map_err(|e| anyhow::anyhow!("invalid S3 bucket: {e}"))?;
         let prefix = cfg.prefix.trim().trim_matches('/');
         let root = if prefix.is_empty() {
             String::new()
@@ -227,11 +228,10 @@ impl S3Remote {
         let client = reqwest::blocking::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(30))
-            // Nel client bloccante il limite vale per l'attesa della risposta
-            // e per ogni singola lettura del corpo, non per il totale: un
-            // video grande si scarica comunque, una connessione ferma si
-            // chiude. Gli invii di una parte hanno un limite più largo (vedi
-            // `PUT_TIMEOUT`).
+            // In the blocking client the limit applies to the wait for the
+            // response and to each single read of the body, not to the total:
+            // a large video still downloads, a stalled connection is closed.
+            // Part uploads have a wider limit (see `PUT_TIMEOUT`).
             .timeout(IO_TIMEOUT)
             .tcp_keepalive(Duration::from_secs(30))
             .https_only(!cfg.allow_http)
@@ -251,8 +251,8 @@ impl S3Remote {
         Ok(format!("{}{path}", self.root))
     }
 
-    /// Esegue una richiesta, riprovando gli errori passeggeri. `build`
-    /// prepara la richiesta a ogni tentativo.
+    /// Runs a request, retrying transient errors. `build` prepares the
+    /// request at every attempt.
     fn send(
         &self,
         build: &dyn Fn() -> reqwest::blocking::RequestBuilder,
@@ -291,7 +291,7 @@ impl S3Remote {
             if !transient {
                 return Err(err);
             }
-            log::info!("S3: tentativo {} non riuscito: {err}", attempt + 1);
+            log::info!("S3: attempt {} failed: {err}", attempt + 1);
             last = Some(err);
         }
         Err(last.unwrap_or_else(|| anyhow::anyhow!("S3")))
@@ -315,8 +315,8 @@ impl S3Remote {
         Ok(hex(&raw))
     }
 
-    /// Caricamento a parti. Restituisce l'ETag atteso (MD5 degli MD5 delle
-    /// parti, `-<numero di parti>`).
+    /// Multipart upload. Returns the expected ETag (MD5 of the parts' MD5s,
+    /// `-<number of parts>`).
     fn put_multipart(&self, key: &str, first: Vec<u8>, src: &mut dyn Read) -> Result<(u64, String)> {
         let create = actions::CreateMultipartUpload::new(&self.bucket, Some(&self.creds), key);
         let url = create.sign(SIGN_FOR);
@@ -324,17 +324,17 @@ impl S3Remote {
             .send(&|| self.client.post(url.clone()), false)?
             .context("S3")?;
         let text = text_capped(r, ANSWER_MAX)?;
-        // Letto a mano: alcuni servizi compatibili rispondono senza lo
-        // spazio dei nomi XML che il parser di `rusty-s3` richiede.
+        // Parsed by hand: some compatible services answer without the XML
+        // namespace that the `rusty-s3` parser requires.
         let id = xml_value(&text, "UploadId")
             .filter(|v| !v.is_empty())
-            .context("S3: risposta non valida all'avvio del caricamento")?;
+            .context("S3: invalid response when starting the upload")?;
         let res = self.upload_parts(key, &id, first, src);
         if res.is_err() {
             let abort = actions::AbortMultipartUpload::new(&self.bucket, Some(&self.creds), key, &id);
             let url = abort.sign(SIGN_FOR);
             if let Err(e) = self.send(&|| self.client.delete(url.clone()), true) {
-                log::warn!("S3: caricamento a parti non annullato: {e:#}");
+                log::warn!("S3: multipart upload not aborted: {e:#}");
             }
         }
         res
@@ -349,7 +349,7 @@ impl S3Remote {
             if buf.is_empty() {
                 break;
             }
-            let number = u16::try_from(etags.len() + 1).ok().filter(|&n| n <= 10_000).context("file troppo grande per S3")?;
+            let number = u16::try_from(etags.len() + 1).ok().filter(|&n| n <= 10_000).context("file too large for S3")?;
             let (md5, raw) = md5_b64(&buf);
             let mut a = actions::UploadPart::new(&self.bucket, Some(&self.creds), key, number, id);
             a.headers_mut().insert("content-md5", md5.clone());
@@ -370,7 +370,7 @@ impl S3Remote {
                 .headers()
                 .get("etag")
                 .and_then(|v| v.to_str().ok())
-                .context("S3: parte senza ETag")?
+                .context("S3: part without ETag")?
                 .to_string();
             etags.push(etag);
             digests.extend_from_slice(&raw);
@@ -400,7 +400,7 @@ impl S3Remote {
         let r = self
             .send(&|| self.client.post(url.clone()).body(body.clone()), false)?
             .context("S3")?;
-        // Un errore può arrivare con stato 200 nel corpo della risposta.
+        // An error can arrive with status 200 in the response body.
         let text = text_capped(r, ANSWER_MAX)?;
         if text.contains("<Error>") {
             bail!(S3Error {
@@ -425,7 +425,7 @@ impl S3Remote {
             .get("content-length")
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.parse().ok())
-            .context("S3: oggetto senza dimensione")?;
+            .context("S3: object without size")?;
         let etag = r
             .headers()
             .get("etag")
@@ -436,7 +436,7 @@ impl S3Remote {
         Ok(Some((size, etag)))
     }
 
-    /// Nomi e dimensioni sotto `prefix` (con `delimiter`, solo il livello).
+    /// Names and sizes under `prefix` (with `delimiter`, only that level).
     fn list_keys(&self, prefix: &str, delimiter: bool, max: Option<usize>) -> Result<Vec<(String, u64)>> {
         let mut out = Vec::new();
         let mut token: Option<String> = None;
@@ -458,7 +458,7 @@ impl S3Remote {
                 .context("S3")?;
             let text = text_capped(r, ANSWER_MAX)?;
             let page = actions::ListObjectsV2::parse_response(&text)
-                .map_err(|_| anyhow::anyhow!("S3: elenco non valido"))?;
+                .map_err(|_| anyhow::anyhow!("S3: invalid listing"))?;
             for c in page.contents {
                 if let Some(rest) = c.key.strip_prefix(prefix) {
                     out.push((rest.to_string(), c.size.unwrap_or(0)));
@@ -472,7 +472,7 @@ impl S3Remote {
                 None => return Ok(out),
             }
         }
-        bail!("S3: elenco troppo lungo")
+        bail!("S3: listing too long")
     }
 
     fn get_into(&self, path: &str, out: &mut dyn Write) -> Result<(u64, String)> {
@@ -486,36 +486,36 @@ impl S3Remote {
     }
 }
 
-/// Il bucket è protetto dalle eliminazioni (versioning o Object Lock)?
-/// Dalle risposte di `?versioning` e `?object-lock`: `None` se il servizio
-/// non lo dice (permesso negato, funzione non supportata).
+/// Is the bucket protected against deletes (versioning or Object Lock)?
+/// From the responses to `?versioning` and `?object-lock`: `None` if the
+/// service does not say (permission denied, feature not supported).
 fn protected_from(versioning: Option<&str>, lock: Option<&str>) -> Option<bool> {
     let enabled = |t: Option<&str>, tag| t.and_then(|t| xml_value(t, tag)).is_some_and(|v| v == "Enabled");
     if enabled(versioning, "Status") || enabled(lock, "ObjectLockEnabled") {
         return Some(true);
     }
-    // Versioning mai attivato o sospeso, e Object Lock assente: entrambe le
-    // risposte ci sono, senza "Enabled". Se una manca non si sa.
+    // Versioning never enabled or suspended, and no Object Lock: both
+    // responses are there, without "Enabled". If one is missing, unknown.
     versioning.and(lock).map(|_| false)
 }
 
 impl S3Remote {
-    /// Protezione del bucket dalle eliminazioni: con versioning od Object
-    /// Lock una cancellazione con le sole chiavi della copia si può
-    /// recuperare. Non è una garanzia: chi ha i permessi sulle versioni
-    /// cancella comunque, e Object Lock senza conservazione predefinita non
-    /// protegge (da controllare, vedi il piano).
+    /// Bucket protection against deletes: with versioning or Object Lock a
+    /// deletion made with only the backup's keys can be recovered. It is not
+    /// a guarantee: whoever has permissions on versions deletes anyway, and
+    /// Object Lock without default retention does not protect (to be
+    /// checked, see the plan).
     pub fn protection(&self) -> Option<bool> {
         let get = |q: &'static str| -> Option<String> {
             let mut a = actions::GetObject::new(&self.bucket, Some(&self.creds), "");
             a.query_mut().insert(q, "");
             let url = a.sign(SIGN_FOR);
-            // Senza Object Lock configurato la risposta è 404.
+            // Without Object Lock configured the response is 404.
             match self.send(&|| self.client.get(url.clone()), true) {
                 Ok(Some(r)) => text_capped(r, ERROR_MAX).ok(),
                 Ok(None) => Some(String::new()),
                 Err(e) => {
-                    log::info!("S3: protezione del bucket non letta ({q}): {e}");
+                    log::info!("S3: bucket protection not read ({q}): {e}");
                     None
                 }
             }
@@ -526,8 +526,8 @@ impl S3Remote {
 
 impl Remote for S3Remote {
     fn probe(&self) -> Result<()> {
-        // Una sola richiesta, senza tentativi ripetuti: il controllo deve
-        // rispondere in pochi secondi (vedi il PROBE_TIMEOUT dell'app).
+        // A single request, without retries: the check must answer within a
+        // few seconds (see the app's PROBE_TIMEOUT).
         let mut a = actions::ListObjectsV2::new(&self.bucket, Some(&self.creds));
         a.with_prefix(self.root.clone());
         a.with_delimiter("/");
@@ -537,7 +537,7 @@ impl Remote for S3Remote {
         match res {
             Ok(_) => Ok(()),
             Err(e) if e.downcast_ref::<S3Error>().is_some_and(|s| s.status.is_none()) => {
-                log::info!("S3 non raggiungibile: {e}");
+                log::info!("S3 not reachable: {e}");
                 Err(crate::engine::BackupError::Unreachable.into())
             }
             Err(e) => Err(e),
@@ -583,8 +583,8 @@ impl Remote for S3Remote {
                 None => return Ok(false),
                 Some((n, _)) if n != size => return Ok(false),
                 Some((_, e)) if e == etag => return Ok(true),
-                // ETag che non è l'MD5 (cifratura lato server con KMS): si
-                // rilegge.
+                // ETag that is not the MD5 (server-side encryption with KMS):
+                // read it back.
                 Some(_) => {}
             }
         }
@@ -593,9 +593,9 @@ impl Remote for S3Remote {
     }
 
     fn is_empty(&self) -> Result<bool> {
-        // Una pagina intera: i nomi che cominciano con `.` vengono per primi
-        // nell'ordine di S3 e non devono nascondere il resto. Una pagina
-        // piena di soli nomi nascosti conta come non vuota.
+        // A full page: names starting with `.` come first in S3 order and
+        // must not hide the rest. A page full of hidden names only counts as
+        // not empty.
         let page = self.list_keys(&self.root, false, Some(LIST_PAGE))?;
         Ok(page.len() < LIST_PAGE && page.iter().all(|(n, _)| n.starts_with('.')))
     }
@@ -630,7 +630,7 @@ impl Remote for S3Remote {
     }
 }
 
-/// Calcola BLAKE3 di ciò che passa.
+/// Computes the BLAKE3 of what goes through.
 struct Hashing<'a> {
     inner: &'a mut dyn Read,
     h: blake3::Hasher,
@@ -644,9 +644,9 @@ impl Read for Hashing<'_> {
     }
 }
 
-/// Destinazione S3 di prova da `PHOTOBACKUP_S3_ENDPOINT`,
-/// `PHOTOBACKUP_S3_KEY`, `PHOTOBACKUP_S3_SECRET` (MinIO nella CI Linux), in
-/// una cartella nuova del bucket `photoapp-test`; `None` se non configurata.
+/// Test S3 destination from `PHOTOBACKUP_S3_ENDPOINT`, `PHOTOBACKUP_S3_KEY`,
+/// `PHOTOBACKUP_S3_SECRET` (MinIO in the Linux CI), in a new folder of the
+/// `photoapp-test` bucket; `None` if not configured.
 #[cfg(test)]
 pub(crate) fn test_remote(prefix: &str) -> Option<S3Remote> {
     let endpoint = std::env::var("PHOTOBACKUP_S3_ENDPOINT").ok()?;
@@ -660,8 +660,8 @@ pub(crate) fn test_remote(prefix: &str) -> Option<S3Remote> {
         access_key: std::env::var("PHOTOBACKUP_S3_KEY").ok()?,
     };
     let secret = SecretString::from(std::env::var("PHOTOBACKUP_S3_SECRET").ok()?);
-    let r = S3Remote::new(&cfg, &secret).expect("configurazione S3 di prova");
-    // Il bucket può esserci già.
+    let r = S3Remote::new(&cfg, &secret).expect("test S3 configuration");
+    // The bucket may already exist.
     let url = actions::CreateBucket::new(&r.bucket, &r.creds).sign(SIGN_FOR);
     let _ = r.client.put(url).send();
     Some(r)
@@ -674,7 +674,7 @@ mod tests {
     #[test]
     fn s3_objects_roundtrip_on_a_real_server() {
         let Some(r) = test_remote("oggetti") else {
-            eprintln!("S3 di prova non configurato: test saltato");
+            eprintln!("test S3 not configured: test skipped");
             return;
         };
         r.probe().unwrap();
@@ -686,7 +686,7 @@ mod tests {
         assert!(!r.verify("a/b", 4, blake3::hash(b"altro").to_hex().as_ref()).unwrap());
         assert_eq!(r.stat("a/b").unwrap(), Some(4));
         assert!(!r.is_empty().unwrap());
-        // Grande: a parti, verificato con l'ETag delle parti.
+        // Large: multipart, verified with the parts' ETag.
         let big: Vec<u8> = (0..PART + 12_345).map(|i| (i % 251) as u8).collect();
         let (n, h) = r.put("a/grande", &mut &big[..]).unwrap();
         assert_eq!(n, big.len() as u64);
@@ -694,7 +694,7 @@ mod tests {
         let mut back = Vec::new();
         r.get("a/grande", &mut back).unwrap();
         assert!(back == big);
-        // Esattamente una parte: niente parte vuota in fondo.
+        // Exactly one part: no empty part at the end.
         let one = vec![3u8; PART];
         let (n, h) = r.put("a/una", &mut &one[..]).unwrap();
         assert!(r.verify("a/una", n, &h).unwrap());
@@ -727,7 +727,7 @@ mod tests {
         let Some(r) = test_remote("protezione") else {
             return;
         };
-        // Il server di prova può non dirlo: basta che la domanda non rompa nulla.
+        // The test server may not say: it is enough that asking breaks nothing.
         let _ = r.protection();
         r.probe().unwrap();
     }
@@ -784,7 +784,7 @@ mod tests {
         assert_eq!(protected_from(Some(off), Some("")), Some(false));
         let suspended = "<VersioningConfiguration><Status>Suspended</Status></VersioningConfiguration>";
         assert_eq!(protected_from(Some(suspended), Some("")), Some(false));
-        // Object Lock non letto: non si sa.
+        // Object Lock not read: unknown.
         assert_eq!(protected_from(Some(suspended), None), None);
         assert_eq!(protected_from(None, None), None);
     }
@@ -798,7 +798,8 @@ mod tests {
         assert!(!format!("{r:?}").contains("segreto"));
         let mut c = cfg();
         c.endpoint = "http://s3.example.com".into();
-        assert!(S3Remote::new(&c, &secret).is_err(), "http solo se scelto");
+        assert!(S3Remote::new(&c, &secret).is_err(), "http only if chosen");
+
         c.allow_http = true;
         assert!(S3Remote::new(&c, &secret).is_ok());
         let mut c = cfg();

@@ -1,21 +1,21 @@
 /**
- * Errori del backend con un tipo: il messaggio arriva come
- * "[codice] testo" (vedi `photocore::error::with_code`), con un codice di sole
- * lettere minuscole e trattini bassi. Unico punto che conosce questo formato.
+ * Typed backend errors: the message arrives as "[code] text" (see
+ * `photocore::error::with_code`), with a code of only lowercase letters and
+ * underscores. The only place that knows this format.
  */
 const CODE_RE = /^\[([a-z_]+)\] /;
 
-/** Tipo dell'errore ("no_space", "locked", "too_new"), se il messaggio ne ha uno. */
+/** Error type ("no_space", "locked", "too_new"), if the message has one. */
 export function errorCode(msg: string): string | null {
   return CODE_RE.exec(msg)?.[1] ?? null;
 }
 
-/** Il messaggio senza il codice iniziale, da mostrare all'utente. */
+/** The message without the leading code, to show to the user. */
 export function stripCode(msg: string): string {
   return msg.replace(CODE_RE, "");
 }
 
-/** Testo di un errore qualunque da mostrare all'utente, senza il codice. */
+/** Text of any error to show to the user, without the code. */
 export function errorText(e: unknown): string {
   return stripCode(String(e));
 }
