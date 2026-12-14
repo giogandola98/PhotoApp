@@ -107,7 +107,12 @@ fn decode_jpeg_reader_scaled(r: impl std::io::Read, max: u32) -> Result<DynamicI
         dec.scale(rw, rh)?;
     }
     let px = dec.decode()?;
-    let info = dec.info().context("jpeg")?;
+    jpeg_pixels(px, dec.info().context("jpeg")?)
+}
+
+/// Pixel decodificati da `jpeg-decoder` come immagine: solo RGB e grigi,
+/// gli unici formati che l'app scrive e che le fotocamere usano.
+fn jpeg_pixels(px: Vec<u8>, info: jpeg_decoder::ImageInfo) -> Result<DynamicImage> {
     let (w, h) = (info.width as u32, info.height as u32);
     Ok(match info.pixel_format {
         jpeg_decoder::PixelFormat::RGB24 => {
@@ -116,7 +121,7 @@ fn decode_jpeg_reader_scaled(r: impl std::io::Read, max: u32) -> Result<DynamicI
         jpeg_decoder::PixelFormat::L8 => {
             DynamicImage::ImageLuma8(image::GrayImage::from_raw(w, h, px).context("jpeg luma")?)
         }
-        other => bail!("jpeg: formato {other:?} non gestito dal percorso veloce"),
+        other => bail!("jpeg: formato {other:?} non gestito"),
     })
 }
 
@@ -133,7 +138,7 @@ const CR3_PRVW_UUID: [u8; 16] = [
 /// 4 byte, 2 byte, larghezza (2), altezza (2), 2 byte, lunghezza del JPEG (4)
 /// e il JPEG. La posizione del tag si cerca invece di supporla, e il JPEG
 /// deve cominciare con FF D8: se qualcosa non torna si usa `rawler`.
-fn cr3_preview(path: &Path, max: u32) -> Result<DynamicImage> {
+fn cr3_preview(path: &Path, max: u32) -> Result<Option<DynamicImage>> {
     use std::io::{Read, Seek, SeekFrom};
     let mut f = std::fs::File::open(path)?;
     let len = f.metadata()?.len();
@@ -154,8 +159,10 @@ fn cr3_preview(path: &Path, max: u32) -> Result<DynamicImage> {
             size = u64::from_be_bytes(hdr[8..16].try_into()?);
             head = 16;
         }
-        if size < head || off + size > len {
-            break;
+        // `off + 8 <= len`: la sottrazione non va sotto zero, e una
+        // dimensione enorme (a 64 bit, dal file) non fa traboccare la somma.
+        if size < head || size > len - off {
+            bail!("cr3: box `{}` troncato", String::from_utf8_lossy(&kind));
         }
         if &kind == b"uuid" && size >= head + 16 + 24 {
             let mut id = [0u8; 16];
@@ -181,7 +188,7 @@ fn cr3_preview(path: &Path, max: u32) -> Result<DynamicImage> {
                 }
                 f.seek(SeekFrom::Start(start))?;
                 let r = std::io::BufReader::new((&mut f).take(jpeg_len));
-                return decode_jpeg_reader_scaled(r, max);
+                return decode_jpeg_reader_scaled(r, max).map(Some);
             }
         }
         if &kind == b"mdat" {
@@ -189,10 +196,29 @@ fn cr3_preview(path: &Path, max: u32) -> Result<DynamicImage> {
         }
         off += size;
     }
-    bail!("cr3: anteprima PRVW non trovata")
+    // CR3 senza anteprima media (modelli vecchi): normale, nessun errore.
+    Ok(None)
 }
 
 fn decode_raw(path: &Path, ext: &str, orientation: Option<u16>, want: u32) -> Result<DynamicImage> {
+    let enough = want.min(1600);
+    let long = |i: &DynamicImage| i.width().max(i.height());
+    let mut img: Option<DynamicImage> = None;
+    // CR3: l'anteprima media, che `rawler` non legge, prima di tutto il resto
+    // e prima di aprire `rawler` (che potrebbe non conoscere il modello).
+    // Solo per miniature e visualizzatore: l'export chiede la piena
+    // risoluzione e non deve ricevere un'anteprima da 1620 px.
+    if ext.eq_ignore_ascii_case("cr3") && want <= PREVIEW_SIZE {
+        match cr3_preview(path, want) {
+            Ok(Some(i)) if long(&i) >= enough => {
+                let mut i = i;
+                i.apply_orientation(orientation_from_exif(orientation));
+                return Ok(i);
+            }
+            Ok(i) => img = i,
+            Err(e) => log::warn!("anteprima CR3 di {} non usata: {e:#}", path.display()),
+        }
+    }
     let src = rawler::rawsource::RawSource::new(path)?;
     let dec = rawler::get_decoder(&src).map_err(|e| anyhow!("rawler: {e:?}"))?;
     let params = rawler::decoders::RawDecodeParams::default();
@@ -201,20 +227,7 @@ fn decode_raw(path: &Path, ext: &str, orientation: Option<u16>, want: u32) -> Re
     // altrimenti si tiene la più grande trovata. La miniatura incorporata
     // (spesso 160 px) serve solo per richieste piccole; quella "full" è la
     // più costosa da leggere e viene per ultima.
-    let enough = want.min(1600);
-    let long = |i: &DynamicImage| i.width().max(i.height());
-    let mut img: Option<DynamicImage> = None;
-    // CR3: l'anteprima media, che `rawler` non legge, prima di tutto il resto.
-    if ext.eq_ignore_ascii_case("cr3") {
-        match cr3_preview(path, want) {
-            Ok(i) => img = Some(i),
-            Err(e) => log::debug!("anteprima CR3 non usata: {e:#}"),
-        }
-    }
     for step in 0..3 {
-        if img.as_ref().is_some_and(|i| long(i) >= enough) {
-            break;
-        }
         let got = match step {
             0 if want <= THUMB_SIZE => dec.thumbnail_image(&src, &params).ok().flatten(),
             0 => None,
@@ -501,8 +514,9 @@ pub const THUMB_QUALITY: u8 = 80;
 /// Qualità delle anteprime grandi del visualizzatore.
 pub const PREVIEW_QUALITY: u8 = 90;
 
-/// JPEG progressivo: vedi il test `optimized_huffman_shrinks_thumbnails`
-/// (che confronta anche le tabelle di Huffman ottimizzate, non più in uso).
+/// JPEG progressivo spento: vedi il test `optimized_huffman_shrinks_thumbnails`,
+/// solo un confronto di dimensioni (anche con le tabelle di Huffman
+/// ottimizzate, non più in uso).
 const PROGRESSIVE: bool = false;
 
 /// Codifica JPEG con crominanza 4:2:0 (come le fotocamere e i browser): a
@@ -534,25 +548,16 @@ pub fn encode_jpeg(img: &DynamicImage, quality: u8) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Apre un JPEG della cache (miniature, anteprime) scritto dall'app.
-/// Usa `jpeg-decoder`: le cache create dalla 0.1.4 alla 0.1.6 hanno tabelle
-/// di Huffman ottimizzate che il decodificatore di `image` legge male.
-/// Per gli altri formati di pixel si ripiega su `image`.
+/// Apre una miniatura della cache scritta dall'app.
+/// Usa `jpeg-decoder`: le miniature create dalla 0.1.4 alla 0.1.5 hanno
+/// tabelle di Huffman ottimizzate che il decodificatore di `image` legge
+/// male (righe verdi). Niente ripiego su `image`, che rifarebbe lo stesso
+/// errore senza dirlo: un formato inatteso è un errore.
 pub fn open_cached(path: &Path) -> Result<DynamicImage> {
     let file = std::io::BufReader::new(std::fs::File::open(path)?);
     let mut dec = jpeg_decoder::Decoder::new(file);
     let px = dec.decode()?;
-    let info = dec.info().context("jpeg")?;
-    let (w, h) = (info.width as u32, info.height as u32);
-    Ok(match info.pixel_format {
-        jpeg_decoder::PixelFormat::RGB24 => {
-            DynamicImage::ImageRgb8(image::RgbImage::from_raw(w, h, px).context("jpeg rgb")?)
-        }
-        jpeg_decoder::PixelFormat::L8 => {
-            DynamicImage::ImageLuma8(image::GrayImage::from_raw(w, h, px).context("jpeg luma")?)
-        }
-        _ => image::open(path)?,
-    })
+    jpeg_pixels(px, dec.info().context("jpeg")?)
 }
 
 /// Salva un JPEG in modo atomico (file temporaneo e rinomina): chi legge
@@ -726,6 +731,16 @@ mod tests {
         let got = image::load_from_memory(&bytes).unwrap().to_rgb8();
         let d = mean_diff(&got, &src);
         assert!(d < 8.0, "differenza media {d:.1}");
+        // Controprova: la stessa immagine con le tabelle ottimizzate dà
+        // davvero il difetto, quindi il test sopra lo coglierebbe.
+        let mut opt = Vec::new();
+        let mut enc = jpeg_encoder::Encoder::new(&mut opt, THUMB_QUALITY);
+        enc.set_sampling_factor(jpeg_encoder::SamplingFactor::R_4_2_0);
+        enc.set_optimized_huffman_tables(true);
+        enc.encode(src.as_raw(), 512, 341, jpeg_encoder::ColorType::Rgb)
+            .unwrap();
+        let bad = image::load_from_memory(&opt).map(|i| mean_diff(&i.to_rgb8(), &src));
+        assert!(bad.as_ref().map_or(true, |d| *d > 8.0), "{bad:?}");
     }
 
     #[test]
@@ -815,7 +830,7 @@ mod tests {
     #[test]
     fn cr3_preview_reads_prvw_box() {
         let f = fake_cr3(&small_jpeg(), 0);
-        let img = cr3_preview(f.path(), 1600).unwrap().to_rgb8();
+        let img = cr3_preview(f.path(), 1600).unwrap().unwrap().to_rgb8();
         assert_eq!(img.dimensions(), (64, 48));
         // Colore vicino a quello codificato: niente righe né dati spostati.
         let p = img.get_pixel(40, 20).0;
@@ -827,21 +842,29 @@ mod tests {
 
     #[test]
     fn cr3_preview_rejects_bad_files() {
+        let jpeg = small_jpeg();
         // Lunghezza dichiarata oltre la fine del box.
-        let f = fake_cr3(&small_jpeg(), 1);
+        let f = fake_cr3(&jpeg, 1);
         assert!(cr3_preview(f.path(), 1600).is_err());
-        // Nessun box PRVW: si torna al percorso di `rawler`.
+        // Dati che non cominciano con FF D8.
+        let mut bad = jpeg.clone();
+        bad[0] = 0;
+        assert!(cr3_preview(fake_cr3(&bad, 0).path(), 1600).is_err());
+        // Nessun box PRVW: nessuna anteprima, si userà `rawler`.
         let mut f = tempfile::NamedTempFile::new().unwrap();
-        std::io::Write::write_all(
-            &mut f,
-            &[0, 0, 0, 16, b'f', b't', b'y', b'p', 0, 0, 0, 0, 0, 0, 0, 0],
-        )
-        .unwrap();
+        std::io::Write::write_all(&mut f, &[0, 0, 0, 16, b'f', b't', b'y', b'p', 0, 0, 0, 0, 0, 0, 0, 0]).unwrap();
+        assert!(cr3_preview(f.path(), 1600).unwrap().is_none());
+        // Dimensione di box assurda, anche a 64 bit dopo un primo box:
+        // nessun trabocco della somma.
+        let mut f = tempfile::NamedTempFile::new().unwrap();
+        std::io::Write::write_all(&mut f, &[0xff, 0xff, 0xff, 0xff, b'u', b'u', b'i', b'd']).unwrap();
         assert!(cr3_preview(f.path(), 1600).is_err());
-        // Dimensione di box assurda.
         let mut f = tempfile::NamedTempFile::new().unwrap();
-        std::io::Write::write_all(&mut f, &[0xff, 0xff, 0xff, 0xff, b'u', b'u', b'i', b'd'])
-            .unwrap();
+        let mut b = vec![0, 0, 0, 16, b'f', b't', b'y', b'p', 0, 0, 0, 0, 0, 0, 0, 0];
+        b.extend_from_slice(&[0, 0, 0, 1, b'u', b'u', b'i', b'd']);
+        b.extend_from_slice(&(u64::MAX - 10).to_be_bytes());
+        b.extend_from_slice(&[0; 16]);
+        std::io::Write::write_all(&mut f, &b).unwrap();
         assert!(cr3_preview(f.path(), 1600).is_err());
     }
 }
