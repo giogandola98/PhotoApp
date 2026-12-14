@@ -6,8 +6,8 @@
 //! **Repository** (S3, cartella cifrata): niente si sovrascrive mai.
 //! - `photoapp-repository.json`: descrizione, scritta una volta sola
 //!   (libreria, destinazione, chiave pubblica se cifrato);
-//! - `keys/<destinazione>.age`: l'identità protetta dalla password (solo se
-//!   cifrato; la scrive chi configura la destinazione);
+//! - `keys/identity.age`: l'identità protetta dalla password (solo se
+//!   cifrato; scritta con la descrizione, vedi [`init_repository`]);
 //! - `manifest/<numero>.json`: lo stato della copia, uno nuovo a ogni
 //!   scrittura, vince il numero più alto; autenticato con il MAC se cifrato,
 //!   e con l'impronta del catalogo e dell'indice a cui rimanda;
@@ -26,6 +26,8 @@ use serde::{Deserialize, Serialize};
 use std::io::Read;
 
 pub const REPOSITORY: &str = "photoapp-repository.json";
+/// Identità protetta dalla password (repository cifrato).
+pub const IDENTITY: &str = "keys/identity.age";
 const MANIFEST_DIR: &str = "manifest";
 /// Manifesti tenuti sulla destinazione (gli altri si eliminano, se si può).
 const MANIFESTS_KEPT: usize = 5;
@@ -259,12 +261,9 @@ impl Layout {
                 return Err(BackupError::BadMarker.into());
             }
         }
-        if m.seq != seq
-            || m.kind != "repository"
-            || m.library_id != d.library_id
-            || m.destination_id != d.destination_id
-            || m.format > FORMAT
-        {
+        // La destinazione locale può cambiare identificativo (ricollegata
+        // dopo aver perso lo stato): la libreria no.
+        if m.seq != seq || m.kind != "repository" || m.library_id != d.library_id || m.format > FORMAT {
             return Err(BackupError::BadMarker.into());
         }
         Ok(Some(m))
@@ -277,6 +276,12 @@ impl Layout {
             return crate::engine::write_marker(remote, m);
         }
         if remote.stat(REPOSITORY)?.is_none() {
+            // Un repository cifrato nasce solo con la sua chiave protetta
+            // dalla password (vedi `init_repository`): senza, chi perde il
+            // computer non potrebbe più aprire la copia.
+            if self.encrypted() {
+                return Err(BackupError::NeedsSetup.into());
+            }
             let d = Descriptor {
                 format: FORMAT,
                 kind: "repository".into(),
@@ -323,6 +328,53 @@ impl Layout {
             },
         }
     }
+}
+
+/// Repository già creato: libreria e chiave pubblica dalla descrizione
+/// (`None` se la destinazione non ne ha una).
+pub fn describe(remote: &dyn Remote) -> Result<Option<(String, Option<String>)>> {
+    let Some(raw) = get_small(remote, REPOSITORY)? else {
+        return Ok(None);
+    };
+    let d: Descriptor = serde_json::from_slice(&raw).map_err(|_| BackupError::BadMarker)?;
+    if d.kind != "repository" || d.format > FORMAT {
+        return Err(BackupError::BadMarker.into());
+    }
+    Ok(Some((d.library_id, d.recipient)))
+}
+
+/// Crea un repository su una destinazione vuota: descrizione e, se cifrato,
+/// l'identità protetta dalla password. Così la chiave è sulla destinazione
+/// prima di qualsiasi foto.
+pub fn init_repository(
+    remote: &dyn Remote,
+    library_id: &str,
+    destination_id: &str,
+    writer: &str,
+    keys: Option<(&Keys, &[u8])>,
+) -> Result<()> {
+    if remote.stat(REPOSITORY)?.is_some() || !remote.is_empty()? {
+        return Err(BackupError::NotEmpty.into());
+    }
+    if let Some((_, protected)) = keys {
+        put_small(remote, IDENTITY, protected)?;
+    }
+    let d = Descriptor {
+        format: FORMAT,
+        kind: "repository".into(),
+        library_id: library_id.into(),
+        destination_id: destination_id.into(),
+        writer: writer.into(),
+        recipient: keys.map(|(k, _)| k.recipient()),
+        created_at: crate::state::now(),
+        app_version: env!("CARGO_PKG_VERSION").into(),
+    };
+    put_small(remote, REPOSITORY, &serde_json::to_vec_pretty(&d)?)
+}
+
+/// Identità protetta dalla password, letta da un repository esistente.
+pub fn read_identity(remote: &dyn Remote) -> Result<Vec<u8>> {
+    get_small(remote, IDENTITY)?.ok_or_else(|| BackupError::BadMarker.into())
 }
 
 /// Scrive un file piccolo e lo rilegge.

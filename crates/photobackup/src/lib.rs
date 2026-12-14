@@ -2,6 +2,7 @@
 //! (vedi `docs/plan-0.1.6.md`, sezione 2).
 
 pub mod cloud;
+pub mod connect;
 pub mod crypto;
 pub mod engine;
 pub mod layout;

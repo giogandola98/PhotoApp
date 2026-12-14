@@ -26,6 +26,16 @@ pub fn plain_path(p: PathBuf) -> PathBuf {
 /// presente lì, oppure un nome libero. Mai dentro la libreria, né una
 /// cartella che contiene la libreria stessa.
 pub fn mirror_dir(parent: &Path, lib_root: &Path, library_id: &str) -> Result<PathBuf> {
+    pick_dir(parent, lib_root, library_id, "photoapp", true)
+}
+
+/// Come [`mirror_dir`], per una copia cifrata (formato repository, non
+/// apribile come libreria): `<Nome della libreria>.photoapp-encrypted`.
+pub fn repository_dir(parent: &Path, lib_root: &Path, library_id: &str) -> Result<PathBuf> {
+    pick_dir(parent, lib_root, library_id, "photoapp-encrypted", false)
+}
+
+fn pick_dir(parent: &Path, lib_root: &Path, library_id: &str, ext: &str, mirror: bool) -> Result<PathBuf> {
     let parent = std::fs::canonicalize(parent)?;
     anyhow::ensure!(parent.is_dir(), tr!(BackupNotAFolder));
     let root = std::fs::canonicalize(lib_root)?;
@@ -37,9 +47,9 @@ pub fn mirror_dir(parent: &Path, lib_root: &Path, library_id: &str) -> Result<Pa
         .unwrap_or_else(|| "PhotoApp".into());
     for i in 1..=20 {
         let name = if i == 1 {
-            format!("{stem}.photoapp")
+            format!("{stem}.{ext}")
         } else {
-            format!("{stem} ({i}).photoapp")
+            format!("{stem} ({i}).{ext}")
         };
         let dir = parent.join(name);
         // Mai la libreria stessa (cartella scelta = quella che la contiene).
@@ -53,11 +63,15 @@ pub fn mirror_dir(parent: &Path, lib_root: &Path, library_id: &str) -> Result<Pa
         // se il suo marcatore vecchio, non rinominato, cita ancora questa
         // libreria.
         // Se non si riesce a sapere, la si tratta come staccata.
-        let detached = !matches!(
-            std::fs::symlink_metadata(dir.join(photocore::library::BACKUP_MARKER_DETACHED)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound
-        );
-        if !detached && marker_library_id(&dir).as_deref() == Some(library_id) {
+        if mirror {
+            let detached = !matches!(
+                std::fs::symlink_metadata(dir.join(photocore::library::BACKUP_MARKER_DETACHED)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound
+            );
+            if !detached && marker_library_id(&dir).as_deref() == Some(library_id) {
+                return Ok(plain_path(dir));
+            }
+        } else if json_library_id(&dir.join(crate::layout::REPOSITORY)).as_deref() == Some(library_id) {
             return Ok(plain_path(dir));
         }
     }
@@ -66,15 +80,19 @@ pub fn mirror_dir(parent: &Path, lib_root: &Path, library_id: &str) -> Result<Pa
 
 /// Identificativo della libreria nel marcatore di una copia, se c'è.
 fn marker_library_id(dir: &Path) -> Option<String> {
+    json_library_id(&dir.join(crate::engine::MARKER))
+}
+
+/// `library_id` di un file JSON piccolo (marcatore, descrizione).
+fn json_library_id(p: &Path) -> Option<String> {
     use std::io::Read;
-    let p = dir.join(crate::engine::MARKER);
     // Da una cartella non fidata si legge poco, e solo un file normale (non
     // un collegamento a un dispositivo o una pipe, che bloccherebbero).
-    if !std::fs::symlink_metadata(&p).ok()?.is_file() {
+    if !std::fs::symlink_metadata(p).ok()?.is_file() {
         return None;
     }
     let mut buf = Vec::new();
-    std::fs::File::open(&p)
+    std::fs::File::open(p)
         .ok()?
         .take(64 * 1024 + 1)
         .read_to_end(&mut buf)
