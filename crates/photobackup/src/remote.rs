@@ -37,6 +37,13 @@ pub trait Remote: Send + Sync {
     /// Rilegge l'oggetto dalla destinazione (non da una cache locale, dove
     /// si può) e ne restituisce dimensione e BLAKE3.
     fn read_back(&self, path: &str) -> Result<(u64, String)>;
+    /// L'oggetto appena scritto è quello inviato? Di base lo si rilegge
+    /// tutto; un servizio che controlla da sé i byte ricevuti (S3 con
+    /// `Content-MD5`) può rispondere senza riscaricarlo.
+    fn verify(&self, path: &str, size: u64, sent: &str) -> Result<bool> {
+        let (n, h) = self.read_back(path)?;
+        Ok(n == size && h == sent)
+    }
     /// Scarica l'oggetto in `out`.
     fn get(&self, path: &str, out: &mut dyn Write) -> Result<u64>;
     /// File contenuti direttamente in `dir` ("" = radice): nome e dimensione.
