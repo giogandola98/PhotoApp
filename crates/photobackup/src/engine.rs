@@ -382,13 +382,19 @@ fn snapshot_name(t: chrono::DateTime<chrono::Utc>) -> String {
 }
 
 /// Data di un catalogo conservato dal suo nome, anche quando iCloud Drive lo
-/// ha tolto dal disco e resta solo il segnaposto `.library-….db.icloud`.
+/// ha tolto dal disco e resta solo il segnaposto `.library-….db.icloud`, e
+/// per i duplicati creati dai conflitti di sincronizzazione (`… 2.db`).
 fn parse_snapshot_name(n: &str) -> Option<i64> {
     let n = n
         .strip_prefix('.')
         .and_then(|p| p.strip_suffix(".icloud"))
         .unwrap_or(n);
     let s = n.strip_prefix("library-")?.strip_suffix(".db")?;
+    // Duplicato di un conflitto di sincronizzazione (`… 2.db`): stesso giorno.
+    let s = match s.rsplit_once(' ') {
+        Some((d, k)) if !k.is_empty() && k.bytes().all(|c| c.is_ascii_digit()) => d,
+        _ => s,
+    };
     chrono::NaiveDateTime::parse_from_str(s, "%Y%m%dT%H%M%SZ")
         .ok()
         .map(|d| d.and_utc().timestamp())
@@ -1338,8 +1344,10 @@ fn apply_deletes(
     }
     // Si elimina solo ciò che è sparito prima del catalogo conservato più
     // vecchio, che quindi non lo cita. Prudente anche sul catalogo di questo
-    // stesso giro, che ha la data d'inizio del giro: l'attesa reale va da 30
-    // giorni a circa 7 settimane (conservazione dei cataloghi). Il passo 5
+    // stesso giro, che ha la data d'inizio del giro: l'attesa è di almeno 30
+    // giorni e finisce solo quando un catalogo più nuovo è stato scritto e
+    // quelli precedenti sono usciti dalla conservazione (di solito 5-7
+    // settimane; con la libreria ferma le copie restano). Il passo 5
     // lascia sempre almeno un catalogo: se non ce n'è nessuno valido la
     // destinazione è stata toccata da fuori, e non si elimina nulla.
     let Some(oldest_snapshot) = snapshots.iter().copied().min() else {
@@ -1668,6 +1676,36 @@ mod tests {
         assert_eq!(rep.uploaded, 1);
     }
 
+    /// Un originale segnato come sparito e tornato nel catalogo perde il
+    /// segno prima che il nuovo catalogo arrivi in `backups/`, anche se il
+    /// giro poi si ferma: altrimenti un catalogo conservato lo citerebbe
+    /// mentre il vecchio segno ne permette l'eliminazione.
+    #[test]
+    fn returned_original_loses_its_mark_even_if_the_run_stops() {
+        let f = fixture(3);
+        let r = FakeRemote::default();
+        complete(go(&f, &r, Options::default()).unwrap());
+        let name = f
+            .state
+            .objects(&f.dest.id)
+            .unwrap()
+            .into_keys()
+            .find(|n| n.starts_with("originals/"))
+            .unwrap();
+        f.state
+            .set_missing(&f.dest.id, std::slice::from_ref(&name), Some(1))
+            .unwrap();
+        // Catalogo cambiato (giro completo); dopo il marcatore ogni scrittura
+        // fallisce, quindi il giro si ferma prima delle eliminazioni.
+        let ids = f.lib.reader().library_ids().unwrap();
+        f.lib.db().trash(&ids[..1], Some(now())).unwrap();
+        r.fail_after_puts
+            .store(r.puts.load(Ordering::SeqCst) + 1, Ordering::SeqCst);
+        assert!(go(&f, &r, Options::default()).is_err());
+        let o = f.state.objects(&f.dest.id).unwrap().remove(&name).unwrap();
+        assert_eq!(o.missing_since, None);
+    }
+
     #[test]
     fn snapshot_names_include_icloud_placeholders() {
         let t = parse_snapshot_name("library-20261214T101500Z.db").unwrap();
@@ -1676,6 +1714,8 @@ mod tests {
             Some(t)
         );
         assert_eq!(parse_snapshot_name(".library-20261214T101500Z.db"), None);
+        assert_eq!(parse_snapshot_name("library-20261214T101500Z 2.db"), Some(t));
+        assert_eq!(parse_snapshot_name("library-20261214T101500Z x.db"), None);
         assert_eq!(parse_snapshot_name("library-rotto.db"), None);
     }
 
