@@ -2582,4 +2582,30 @@ mod tests {
         assert!(l.read_head(&r).unwrap().unwrap().mac.is_some());
         assert!(plain.read_head(&r2).unwrap().unwrap().mac.is_none());
     }
+
+    #[test]
+    fn encrypted_repository_on_s3() {
+        let Some(r) = crate::s3::test_remote("motore") else {
+            eprintln!("S3 di prova non configurato: test saltato");
+            return;
+        };
+        let f = fixture(4);
+        let (l, id) = encrypted();
+        let rep = complete(go_as(&f, &l, &r, Options::default()).unwrap());
+        assert_eq!((rep.uploaded, rep.remaining), (4, 0));
+        for h in hashes(&f) {
+            let mut data = Vec::new();
+            r.get(&l.blob_name(&h), &mut data).unwrap();
+            assert_eq!(
+                decrypt_all(&data, &id),
+                std::fs::read(f.lib.store.path_for(&h)).unwrap()
+            );
+        }
+        let rep = complete(go_as(&f, &l, &r, Options::default()).unwrap());
+        assert!(rep.quick);
+        // Stato perso: tutto si riconosce senza ricaricare.
+        f.state.forget_all(&f.dest.id).unwrap();
+        let rep = complete(go_as(&f, &l, &r, Options::default()).unwrap());
+        assert_eq!((rep.uploaded, rep.adopted), (0, 4));
+    }
 }

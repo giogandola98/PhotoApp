@@ -36,6 +36,20 @@ jobs:
           toolchain: stable
           components: clippy
       - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # Server S3 di prova per i test della copia di sicurezza remota (solo
+      # Linux): `rclone serve s3` (MinIO non pubblica più immagini),
+      # immagine fissata per digest (rclone 1.76.1). Senza, quei test si
+      # saltano da soli.
+      - name: Server S3 di prova
+        if: matrix.platform == 'ubuntu-22.04'
+        run: |
+          docker run -d --name s3 -p 127.0.0.1:9100:9100 --tmpfs /data \
+            rclone/rclone@sha256:62dae32d3bf7a5d665b6bdb184ae8a154f94a4ef3481de0172d9f25768166134 \
+            serve s3 --auth-key photoapptest,photoapptest-secret --addr :9100 /data
+          for i in $(seq 1 30); do curl -s -o /dev/null http://127.0.0.1:9100/ && break; sleep 1; done
+          echo "PHOTOBACKUP_S3_ENDPOINT=http://127.0.0.1:9100" >> "$GITHUB_ENV"
+          echo "PHOTOBACKUP_S3_KEY=photoapptest" >> "$GITHUB_ENV"
+          echo "PHOTOBACKUP_S3_SECRET=photoapptest-secret" >> "$GITHUB_ENV"
       - run: npm ci --ignore-scripts
       - run: npx tsc --noEmit
       - run: npm run check:i18n
