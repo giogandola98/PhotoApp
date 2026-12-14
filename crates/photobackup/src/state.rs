@@ -196,17 +196,25 @@ impl State {
     /// numero, che il marcatore porta con sé e cresce a ogni scrittura, è ciò
     /// che la tradisce quando l'altra copia scrive sulla stessa destinazione.
     pub fn marker_seq(&self, dest: &str) -> Result<u64> {
-        Ok(self
-            .meta(&format!("seq:{dest}"))?
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0))
+        match self.meta(&format!("seq:{dest}"))? {
+            None => Ok(0),
+            Some(v) => v
+                .parse()
+                .with_context(|| format!("numero del marcatore non valido: {v:?}")),
+        }
     }
 
+    /// Durevole prima di scrivere il marcatore (che lo è): dopo un'interruzione
+    /// di corrente lo stato non deve restare indietro rispetto al marcatore,
+    /// o il giro dopo chiederebbe un subentro che non serve.
     pub fn set_marker_seq(&self, dest: &str, seq: u64) -> Result<()> {
-        self.conn.execute(
+        self.conn.execute_batch("PRAGMA synchronous = FULL;")?;
+        let res = self.conn.execute(
             "INSERT INTO meta(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![format!("seq:{dest}"), seq.to_string()],
-        )?;
+        );
+        self.conn.execute_batch("PRAGMA synchronous = NORMAL;")?;
+        res?;
         Ok(())
     }
 
@@ -445,6 +453,8 @@ impl State {
             [dest],
         )?;
         tx.execute("DELETE FROM objects WHERE dest_id=?1", [dest])?;
+        // Il numero del marcatore riparte da quello che si troverà.
+        tx.execute("DELETE FROM meta WHERE key=?1", [format!("seq:{dest}")])?;
         tx.commit()?;
         Ok(())
     }

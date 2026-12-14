@@ -557,7 +557,9 @@ async fn open_library(
             // Prima di aprire: la libreria da aprire può essere la copia di
             // sicurezza su cui un giro sta scrivendo (aprirla la stacca e il
             // giro sostituirebbe il catalogo sotto la nuova libreria).
-            stop_background(&app);
+            // Se un lavoro non si ferma in tempo, la libreria non si apre:
+            // potrebbe ancora scrivere sulla cartella da aprire.
+            anyhow::ensure!(stop_background(&app), tr!(BackgroundBusy));
             Library::open(&p)
         }
     })
@@ -566,6 +568,11 @@ async fn open_library(
     let lib = match opened {
         Ok(l) => l,
         Err(err) => {
+            // La libreria che resta aperta riprende l'analisi dei volti,
+            // fermata prima di provare ad aprire l'altra.
+            if let Some(cur) = state.lib_opt() {
+                faces::start_scan(&app, cur);
+            }
             // "Riprova" sulla libreria che non si apre: il motivo vero (e il
             // ripristino, se serve) per la schermata, non un messaggio a parte.
             state.note_open_failure(&app, &p, Some(&err));
@@ -703,7 +710,8 @@ async fn restore_backup(
     let closed = blocking({
         let app = app.clone();
         move || {
-            stop_background(&app);
+            // Chi non si ferma in tempo lo scopre `close_lib`, che aspetta.
+            let _ = stop_background(&app);
             Ok(app.state::<AppState>().close_lib(&app, CLOSE_TIMEOUT))
         }
     })
@@ -865,7 +873,7 @@ const TRASH_DAYS: i64 = 30;
 /// Bloccante: va chiamata fuori dal runtime async. Se l'analisi non si
 /// ferma in tempo, sarà lei a ripartire sulla nuova libreria quando finisce
 /// (vedi `faces::start_scan`).
-fn stop_background(app: &AppHandle) {
+fn stop_background(app: &AppHandle) -> bool {
     let state = app.state::<AppState>();
     state.faces_cancel.store(true, Ordering::SeqCst);
     // Anche gli altri lavori in sottofondo (copia di sicurezza, analisi):
@@ -877,9 +885,11 @@ fn stop_background(app: &AppHandle) {
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    if !state.jobs.wait_idle(std::time::Duration::from_secs(6)) {
+    let idle = state.jobs.wait_idle(std::time::Duration::from_secs(6));
+    if !idle {
         log::warn!("lavori in sottofondo non ancora fermi al cambio di libreria");
     }
+    idle
 }
 
 /// Manutenzione all'apertura, in background: lavori rimandati dall'apertura

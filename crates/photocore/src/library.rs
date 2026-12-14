@@ -811,7 +811,9 @@ impl Library {
                         );
                         0
                     }),
-                    db.library_id().ok(),
+                    db.library_id()
+                        .inspect_err(|e| log::warn!("ripristino: identificativo attuale non letto: {e:#}"))
+                        .ok(),
                 ),
                 Err(e) => {
                     log::warn!("ripristino: catalogo attuale non letto: {e:#}");
@@ -821,6 +823,13 @@ impl Library {
         } else {
             (0, None)
         };
+        // Catalogo attuale illeggibile (spesso il motivo del ripristino):
+        // l'identificativo dal backup più recente che lo ha.
+        let old_id = old_id.or_else(|| {
+            backups_in(root).iter().find_map(|(n, _)| {
+                Db::open_reader(&dir.join(n)).ok()?.library_id().ok()
+            })
+        });
         // Il backup, con il suo WAL e il suo indice se ne ha (copia grezza di
         // un catalogo danneggiato), si prepara accanto al catalogo prima di
         // fare altri backup: da qui non dipende più dal file scelto.

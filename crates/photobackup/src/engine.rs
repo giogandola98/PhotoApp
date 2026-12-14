@@ -31,7 +31,7 @@
 
 use crate::remote::{Remote, TEMP_PREFIX};
 use crate::state::{now, Destination, Done, RunEnd, State};
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use photocore::store::{is_valid_hash, Codec, Damage};
 use photocore::Library;
 use serde::{Deserialize, Serialize};
@@ -427,6 +427,28 @@ fn portable_name(name: &str) -> bool {
     })
 }
 
+/// L'errore dice che la destinazione rifiuta il nome (e non disco pieno,
+/// permessi o altro, che restano errori veri).
+fn is_name_refused(e: &anyhow::Error) -> bool {
+    e.chain()
+        .filter_map(|c| c.downcast_ref::<std::io::Error>())
+        .any(|io| {
+            matches!(
+                io.kind(),
+                std::io::ErrorKind::InvalidInput | std::io::ErrorKind::InvalidFilename
+            ) || {
+                #[cfg(unix)]
+                {
+                    matches!(io.raw_os_error(), Some(libc::EINVAL) | Some(libc::EILSEQ))
+                }
+                #[cfg(not(unix))]
+                {
+                    false
+                }
+            }
+        })
+}
+
 /// Copie di lavoro degli editor esterni.
 struct Edits {
     /// (nome nella copia, percorso, stampo).
@@ -753,7 +775,10 @@ fn run_inner(
     let is_ours = |m: &Marker| {
         m.writer == writer
             && m.destination_id == dest.id
-            && (m.seq == 0 || state_seq == 0 || m.seq == state_seq || m.seq + 1 == state_seq)
+            && (m.seq == 0
+                || state_seq == 0
+                || m.seq == state_seq
+                || m.seq.checked_add(1) == Some(state_seq))
     };
     match &marker {
         None => {
@@ -834,7 +859,7 @@ fn run_inner(
         if remote.stat(MARKER_DETACHED)?.is_some() {
             return Err(BackupError::Detached.into());
         }
-        m.seq += 1;
+        m.seq = m.seq.checked_add(1).context("numero del marcatore")?;
         state.set_marker_seq(&dest.id, m.seq)?;
         write_marker(remote, m)
     };
@@ -997,7 +1022,7 @@ fn run_inner(
             // Nome che questa destinazione non accetta (exFAT, NTFS, SMB:
             // `? * " < > |`, punto o spazio finale, CON, NUL…): resterebbe
             // tale per sempre, come i nomi non copiabili (vedi `Edits`).
-            Err(e) if !portable_name(name) => {
+            Err(e) if !portable_name(name) && is_name_refused(&e) => {
                 log::warn!("copia di lavoro con un nome rifiutato dalla destinazione {name}: {e:#}");
                 refused_names += 1;
             }
@@ -1276,6 +1301,8 @@ fn apply_deletes(
                     state.forget(&dest.id, n)?;
                     rep.deleted += 1;
                 }
+                // Destinazione sparita: il giro si ferma.
+                Err(e) if remote.probe().is_err() => return Err(e),
                 Err(e) => log::warn!("copia scaduta non eliminata ({n}): {e:#}"),
             }
         }
@@ -1427,6 +1454,38 @@ mod tests {
         for bad in ["edits/1/a?.tif", "edits/1/x\"y.tif", "edits/1/fine.", "edits/1/fine ", "edits/1/NUL.tif", "edits/1/com3", "edits/1/Lpt1.txt", "edits/1/a*b"] {
             assert!(!portable_name(bad), "{bad}");
         }
+        // Solo un nome rifiutato vale come "non copiabile": disco pieno o
+        // permessi negati restano errori.
+        let io = |k| anyhow::Error::from(std::io::Error::from(k)).context("put");
+        assert!(is_name_refused(&io(std::io::ErrorKind::InvalidFilename)));
+        assert!(is_name_refused(&io(std::io::ErrorKind::InvalidInput)));
+        assert!(!is_name_refused(&io(std::io::ErrorKind::StorageFull)));
+        assert!(!is_name_refused(&io(std::io::ErrorKind::PermissionDenied)));
+    }
+
+    #[test]
+    fn a_copy_opened_as_library_mid_run_is_left_alone() {
+        let f = fixture(3);
+        let r = FakeRemote::default();
+        // Staccata subito dopo la prima scrittura (il marcatore iniziale).
+        r.detach_after_puts.store(1, Ordering::SeqCst);
+        let err = go(&f, &r, Options::default()).unwrap_err();
+        assert!(matches!(
+            err.downcast_ref::<BackupError>(),
+            Some(BackupError::Detached)
+        ));
+        let files = r.files.lock().unwrap();
+        assert!(!files.contains_key("library.db"), "catalogo non scritto");
+        let m: Marker = serde_json::from_slice(&files[MARKER]).unwrap();
+        assert!(!m.complete, "marcatore finale non scritto");
+    }
+
+    #[test]
+    fn markers_without_a_number_are_still_ours() {
+        let m: Marker = serde_json::from_value(serde_json::json!({"format": 1, "kind": "mirror", "library_id": "l",
+            "destination_id": "d", "writer": "w", "complete": true, "updated_at": 1, "app_version": "x"}))
+        .unwrap();
+        assert_eq!(m.seq, 0);
     }
 
     #[test]
@@ -1583,6 +1642,13 @@ mod tests {
         let rep = complete(go(&f, &r, Options::default()).unwrap());
         assert_eq!(rep.deleted, 0);
         assert_eq!(r.names("originals/").len(), 30);
+        assert_eq!(rep.failed, 0);
+        assert!(f
+            .state
+            .objects(&f.dest.id)
+            .unwrap()
+            .get(&gone[0])
+            .is_some_and(|o| o.missing_since.is_some()));
         r.fail_deletes.store(false, std::sync::atomic::Ordering::SeqCst);
         let rep = complete(go(&f, &r, Options::default()).unwrap());
         assert_eq!(rep.deleted, 1);

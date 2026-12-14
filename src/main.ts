@@ -129,7 +129,7 @@ class App {
         if (n !== backupSeq) return;
         // Nessuna libreria aperta: niente da dire sulla copia.
         // Altrimenti stato illeggibile: lo si dice, invece di tacere l'avviso.
-        if (this.info) console.error("stato della copia di sicurezza", e);
+        console.error("stato della copia di sicurezza", e);
         this.backupWarn = this.info ? t("bk.stateFailed") : "";
         this.renderSidebarFooter();
       });
