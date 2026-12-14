@@ -203,12 +203,19 @@ export class PhotoMap {
   }
 }
 
+/** Longitudine riportata tra -180 e 180. */
+export function wrapLon(lon: number): number {
+  return ((((lon + 180) % 360) + 360) % 360) - 180;
+}
+
 /**
  * Scelta di una posizione con un clic sulla mappa (o trascinando lo spillo).
  * Restituisce le coordinate, `"remove"` per togliere la posizione, oppure
  * `null` se si annulla.
  */
-export function pickLocation(lat: number | null, lon: number | null): Promise<[number, number] | "remove" | null> {
+export function pickLocation(lat: number | null, lon: number | null, canRemove = lat != null): Promise<[number, number] | "remove" | null> {
+  // Longitudine sempre tra -180 e 180 (anche un valore vecchio fuori intervallo).
+  if (lon != null) lon = wrapLon(lon);
   let picked: [number, number] | null = lat != null && lon != null ? [lat, lon] : null;
   const coords = h("span", { class: "muted pick-coords" });
   const showCoords = () => { coords.textContent = picked ? fmtCoords(picked[0], picked[1]) : t("map.clickToPick"); };
@@ -266,7 +273,7 @@ export function pickLocation(lat: number | null, lon: number | null): Promise<[n
       body: [h("div", { class: "row pick-search" }, query, go), h("div", { class: "muted pick-note" }, t("map.searchNote")), status, results, box],
       buttons: [
         coords,
-        lat != null ? { label: t("common.remove"), value: "remove", danger: true } : null,
+        canRemove ? { label: t("common.remove"), value: "remove", danger: true } : null,
         { label: t("common.cancel"), value: null },
         save,
       ],
@@ -292,8 +299,10 @@ export function pickLocation(lat: number | null, lon: number | null): Promise<[n
     showCoords();
   };
   if (picked) place(picked);
-  marker.on("dragend", () => { const l = marker.getLngLat(); place([l.lat, l.lng]); });
-  map.on("click", (e) => place([e.lngLat.lat, e.lngLat.lng]));
+  // Sulle copie ripetute del mondo maplibre dà longitudini oltre ±180:
+  // si riportano nell'intervallo, che il catalogo esige.
+  marker.on("dragend", () => { const l = marker.getLngLat().wrap(); place([l.lat, l.lng]); });
+  map.on("click", (e) => { const l = e.lngLat.wrap(); place([l.lat, l.lng]); });
   showCoords();
   requestAnimationFrame(() => map?.resize());
   return result;
