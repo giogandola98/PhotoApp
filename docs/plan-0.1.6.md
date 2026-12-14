@@ -1,4 +1,4 @@
-# PhotoApp v0.1.6–0.1.15 — piano di implementazione
+# PhotoApp v0.1.6–0.1.16 — piano di implementazione
 
 ## Sottorelease (deciso dall'utente il 2026-12-13)
 
@@ -11,30 +11,36 @@ per pubblicare prima. Ogni sottorelease passa dalla full review obbligatoria
 | 0.1.6 | Catalogo v5, menu Opzioni nativo su tutte le piattaforme, `JobRegistry`; copia di sicurezza su cartella (disco esterno, NAS, cartella cloud) | 1, 2 |
 | 0.1.7 | Correzione della copia su cartella: un originale eliminato resta finché un catalogo conservato lo cita (vedi 2.13) | — |
 | 0.1.8 | Copia di sicurezza remota su S3 (AWS, B2, R2, Wasabi, MinIO), cifratura accesa di default, portachiavi, ripristino guidato, cartella locale cifrata | 3a |
-| 0.1.9 | Copia di sicurezza su SFTP | 3b |
-| 0.1.10 | Immich: import una tantum, sincronizzazione continua, Immich come destinazione della copia (sezione 13) | 3c |
-| 0.1.11 | Modifica di più foto insieme con annulla; stelline e parole chiave (XMP); miglioramento automatico ("bacchetta magica") | 4, 5 |
-| 0.1.12 | Album smart; pipeline di analisi comune, doppioni e foto simili | 6, 7 |
-| 0.1.13 | Ricerca per contenuto (CLIP locale) | 8 |
-| 0.1.14 | Import diretto da iPhone e fotocamere | 9 |
-| 0.1.15 | Ricordi e viaggi; accessibilità (sezione 11) | 10 |
+| 0.1.9 | Correzione: le voci di menu che aprono un altro menu (es. "Aggiungi ad album" dal tasto destro sulla griglia) non facevano niente | — |
+| 0.1.10 | Copia di sicurezza su SFTP | 3b |
+| 0.1.11 | Immich: import una tantum, sincronizzazione continua, Immich come destinazione della copia (sezione 13) | 3c |
+| 0.1.12 | Modifica di più foto insieme con annulla; stelline e parole chiave (XMP); miglioramento automatico ("bacchetta magica") | 4, 5 |
+| 0.1.13 | Album smart; pipeline di analisi comune, doppioni e foto simili | 6, 7 |
+| 0.1.14 | Ricerca per contenuto (CLIP locale) | 8 |
+| 0.1.15 | Import diretto da iPhone e fotocamere | 9 |
+| 0.1.16 | Ricordi e viaggi; accessibilità (sezione 11) | 10 |
 
 Aggiornato il 2026-12-14 dopo la review del piano (architect, planner,
-security-reviewer): la vecchia 0.1.7 è divisa in S3 (0.1.8) e SFTP (0.1.9),
+security-reviewer): la vecchia 0.1.7 è divisa in S3 (0.1.8) e SFTP (0.1.10),
 la 0.1.7 è la correzione della copia su cartella e le release successive
 slittano di due posizioni. FTP/FTPS esce dal piano (eventualmente più avanti,
 solo FTPS o FTP con cifratura obbligatoria).
 
 Aggiornato di nuovo il 2026-12-14: l'utente vuole **Immich** in tutte e tre le
 forme (import una tantum, sincronizzazione continua, Immich come destinazione
-della copia). Diventa la 0.1.10, subito dopo SFTP perché riusa il motore
+della copia). Diventa la 0.1.11, subito dopo SFTP perché riusa il motore
 remoto, il portachiavi e la gestione dei segreti; le release successive
+slittano di una posizione.
+
+Aggiornato il 2026-12-14 dopo la pubblicazione della 0.1.8: una correzione
+urgente del menu contestuale esce come 0.1.9 (le versioni hanno tre numeri,
+quindi niente 0.1.8.1); SFTP diventa la 0.1.10 e le release successive
 slittano di una posizione.
 
 La migrazione v5 esce con la 0.1.6 e contiene già le colonne e le tabelle di
 tutte le release successive: resta congelata, le correzioni vanno in una v6.
 L'import da dispositivo su Windows (WPD), prima previsto per la 0.1.7, va
-dopo la 0.1.14.
+dopo la 0.1.15.
 
 Piano scritto con Fable il 2026-12-11 sul codice v0.1.4 + lavoro v0.1.5. Dimensioni di
 crate e modelli sono stime: vanno confermate negli spike indicati.
@@ -43,10 +49,10 @@ crate e modelli sono stime: vanno confermate negli spike indicati.
 
 | Domanda | Decisione |
 |---|---|
-| Forma del rilascio | Sottorelease 0.1.6–0.1.15 (vedi sopra); ognuna solo dopo la full review obbligatoria (vedi `CLAUDE.md`) |
+| Forma del rilascio | Sottorelease 0.1.6–0.1.16 (vedi sopra); ognuna solo dopo la full review obbligatoria (vedi `CLAUDE.md`) |
 | Backup solo con l'app aperta | Sì, con avvisi quando la copia è vecchia |
 | Rilettura di verifica per SFTP/FTPS | Attiva di default, con l'opzione "fidati del trasferimento (più veloce)"; FTP in chiaro sempre riletto |
-| Import da dispositivo su Windows (WPD) | Rinviato a dopo la 0.1.14. Nella 0.1.6: volumi con DCIM ovunque, iPhone diretto su macOS, gvfs su Linux |
+| Import da dispositivo su Windows (WPD) | Rinviato a dopo la 0.1.15. Nella 0.1.6: volumi con DCIM ovunque, iPhone diretto su macOS, gvfs su Linux |
 | XMP all'export | `dc:subject` = parole chiave vere; album come `Albums|<nome>` con opzione (attiva per Esporta libreria); preferiti come 5 stelle solo se rating 0 e opzione attiva |
 | Modello per la ricerca | CLIP ViT-B/32 + text tower multilingue (int8 se lo spike lo consente), su `tract`, con `candle` come ripiego |
 | Richieste del Portachiavi dopo ogni aggiornamento (firma ad-hoc) | Accettate e documentate |
@@ -124,7 +130,7 @@ Restano fuori dai backup del catalogo, sono indicizzati per hash e quindi non si
 
 Restano fuori cache, log e indici.
 
-**B. Repository**: S3 e cartella cifrata (0.1.8), SFTP (0.1.9); FTP e FTPS fuori dal piano:
+**B. Repository**: S3 e cartella cifrata (0.1.8), SFTP (0.1.10); FTP e FTPS fuori dal piano:
 - `photoapp-backup.json`: il manifesto;
 - `blobs/ab/<nome>`: i blob, cifrati se richiesto;
 - `catalog/library-<UTC>.db.zst[.age]`: gli snapshot del catalogo;
@@ -136,7 +142,7 @@ Restano fuori cache, log e indici.
 - **Lo specchio esclude `backup/`**, quindi una copia aperta come libreria non può fare backup di se stessa.
 
 ### 2.3 Motore
-Nuovo crate `crates/photobackup`, con API sincrona; S3 e SFTP usano internamente tokio. Trait `Remote` con `probe`, `stat`, `put_atomic`, `get`, `list`, `delete`, `rename`. Implementazioni: `fs` e `s3` (0.1.8), `sftp` (0.1.9), più un finto backend con iniezione di guasti per i test.
+Nuovo crate `crates/photobackup`, con API sincrona; S3 e SFTP usano internamente tokio. Trait `Remote` con `probe`, `stat`, `put_atomic`, `get`, `list`, `delete`, `rename`. Implementazioni: `fs` e `s3` (0.1.8), `sftp` (0.1.10), più un finto backend con iniezione di guasti per i test.
 
 Un giro di copia:
 1. **Verifica della destinazione**: il marcatore o manifesto deve avere l'id destinazione e il `library_id` attesi. Un percorso che semplicemente esiste non viene mai scritto. Se l'ultimo a scrivere non siamo noi, ci si ferma e si chiede se subentrare.
@@ -314,7 +320,7 @@ catalogo conservato più vecchio.
   endpoint personalizzati.
 - *Linux senza Secret Service*: la destinazione non si aggiunge, con un
   errore chiaro; mai un file in chiaro.
-- *SFTP (0.1.9)*: impronta della chiave del server mostrata e confermata al
+- *SFTP (0.1.10)*: impronta della chiave del server mostrata e confermata al
   primo collegamento, cambio bloccante; eccezione per RUSTSEC-2023-0071
   motivata in `cargo audit` oppure `russh` senza RSA.
 
@@ -479,7 +485,7 @@ Stima: 5 giorni.
   - **Flusso**: lista, selezione, staging sul volume della libreria, `import_items`, pulizia dello staging.
   - **Limiti**: niente "elimina dal dispositivo"; le foto che stanno solo su iCloud non sono raggiungibili, e va detto.
 - **Linux**: mount gvfs (`gphoto2:`, `mtp:`, `afc:`), senza garanzie.
-- **Windows WPD**: dopo la 0.1.14.
+- **Windows WPD**: dopo la 0.1.15.
 - **File**: `src-tauri/src/devices/`, `src/devices.ts`.
 
 Stima: 7,5 giorni.
@@ -549,7 +555,7 @@ Regole tra i lavori:
 
 Prima della pubblicazione: full review con tutti gli agenti (vedi `CLAUDE.md`).
 
-## 13. Funzione 10 — Immich (0.1.10)
+## 13. Funzione 10 — Immich (0.1.11)
 
 L'utente ha un server Immich e vuole le tre forme insieme. Si usa solo l'API
 pubblica di Immich (chiave API, mai la password dell'account) e si controlla la

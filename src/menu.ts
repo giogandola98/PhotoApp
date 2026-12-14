@@ -19,7 +19,10 @@ export function menu(e: MouseEvent, entries: MenuEntry[]) {
   const m = h("div", { class: "menu" });
   for (const en of entries) {
     if (en === "-") { m.append(h("div", { class: "menu-sep" })); continue; }
-    m.append(h("button", { class: "menu-item", onclick: () => { m.remove(); en[1](); } }, en[0]));
+    // Il clic su una voce non arriva al documento: altrimenti un menu aperto
+    // dalla voce stessa (es. "Aggiungi ad album" → scelta dell'album) verrebbe
+    // chiuso subito dal gestore che chiude i menu al clic altrove.
+    m.append(h("button", { class: "menu-item", onclick: (ev: MouseEvent) => { ev.stopPropagation(); m.remove(); en[1](); } }, en[0]));
   }
   document.body.append(m);
   const r = m.getBoundingClientRect();
