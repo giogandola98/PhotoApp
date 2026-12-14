@@ -449,6 +449,40 @@ impl S3Remote {
     }
 }
 
+/// Il bucket è protetto dalle eliminazioni (versioning o Object Lock)?
+/// Dalle risposte di `?versioning` e `?object-lock`: `None` se il servizio
+/// non lo dice (permesso negato, funzione non supportata).
+fn protected_from(versioning: Option<&str>, lock: Option<&str>) -> Option<bool> {
+    let enabled = |t: Option<&str>, tag| t.and_then(|t| xml_value(t, tag)).is_some_and(|v| v == "Enabled");
+    if enabled(versioning, "Status") || enabled(lock, "ObjectLockEnabled") {
+        return Some(true);
+    }
+    // Versioning mai attivato o sospeso: la risposta c'è, senza "Enabled".
+    versioning.map(|_| false)
+}
+
+impl S3Remote {
+    /// Protezione del bucket dalle eliminazioni: con versioning od Object
+    /// Lock, chi ottiene le chiavi di accesso non può cancellare la copia.
+    pub fn protection(&self) -> Option<bool> {
+        let get = |q: &'static str| -> Option<String> {
+            let mut a = actions::GetObject::new(&self.bucket, Some(&self.creds), "");
+            a.query_mut().insert(q, "");
+            let url = a.sign(SIGN_FOR);
+            // Senza Object Lock configurato la risposta è 404.
+            match self.send(&|| self.client.get(url.clone()), true) {
+                Ok(Some(r)) => r.text().ok(),
+                Ok(None) => Some(String::new()),
+                Err(e) => {
+                    log::info!("S3: protezione del bucket non letta ({q}): {e}");
+                    None
+                }
+            }
+        };
+        protected_from(get("versioning").as_deref(), get("object-lock").as_deref())
+    }
+}
+
 impl Remote for S3Remote {
     fn probe(&self) -> Result<()> {
         match self.list_keys(&self.root, true, Some(1)) {
@@ -628,6 +662,16 @@ mod tests {
     }
 
     #[test]
+    fn s3_bucket_protection_does_not_fail() {
+        let Some(r) = test_remote("protezione") else {
+            return;
+        };
+        // Il server di prova può non dirlo: basta che la domanda non rompa nulla.
+        let _ = r.protection();
+        r.probe().unwrap();
+    }
+
+    #[test]
     fn s3_wrong_secret_is_an_error_not_unreachable() {
         let Some(good) = test_remote("credenziali") else {
             return;
@@ -667,6 +711,19 @@ mod tests {
             access_key: "AKIAEXAMPLE".into(),
             allow_http: false,
         }
+    }
+
+    #[test]
+    fn bucket_protection_is_read_from_the_answers() {
+        let on = "<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>";
+        let off = "<VersioningConfiguration/>";
+        let lock = "<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled></ObjectLockConfiguration>";
+        assert_eq!(protected_from(Some(on), None), Some(true));
+        assert_eq!(protected_from(Some(off), Some(lock)), Some(true));
+        assert_eq!(protected_from(Some(off), Some("")), Some(false));
+        let suspended = "<VersioningConfiguration><Status>Suspended</Status></VersioningConfiguration>";
+        assert_eq!(protected_from(Some(suspended), None), Some(false));
+        assert_eq!(protected_from(None, None), None);
     }
 
     #[test]

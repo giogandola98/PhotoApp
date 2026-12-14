@@ -20,6 +20,7 @@ use photobackup::{Destination, FsRemote, Layout, Options, Outcome, Remote, RunEn
 use photocore::{tr, Library};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::io::Read;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex};
@@ -881,6 +882,167 @@ fn add_remote(app: &AppHandle, lib: &Arc<Library>, req: NewRemote) -> anyhow::Re
         return Err(e);
     }
     views(app, lib)
+}
+
+/// Il bucket S3 della destinazione è protetto dalle eliminazioni
+/// (versioning od Object Lock)? `None` se non si sa (o non è S3).
+#[tauri::command]
+pub async fn backup_s3_protection(app: AppHandle, id: String) -> R<Option<bool>> {
+    let lib = app.state::<AppState>().lib()?;
+    blocking(move || {
+        let Some(d) = State::open(&lib.root)?.destination(&id)? else {
+            return Ok(None);
+        };
+        if d.kind != connect::S3 {
+            return Ok(None);
+        }
+        let cfg = connect::s3_config(&d)?;
+        let Some(secret) = Keychain.get(&d.id, SecretKind::S3)? else {
+            return Ok(None);
+        };
+        Ok(photobackup::s3::S3Remote::new(&cfg, &secret)?.protection())
+    })
+    .await
+}
+
+// --- Ripristino ---
+
+/// Da dove si ripristina: una destinazione già configurata (segreti dal
+/// portachiavi) o una indicata ora (computer nuovo, libreria persa). La
+/// chiave di recupero arriva come percorso del file: la legge Rust.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreFrom {
+    dest: Option<String>,
+    kind: Option<String>,
+    path: Option<String>,
+    s3: Option<photobackup::s3::S3Config>,
+    s3_secret: Option<String>,
+    password: Option<String>,
+    recovery_file: Option<String>,
+}
+
+type Pending = (Arc<dyn Remote>, photobackup::restore::Source);
+
+/// Copia aperta e sbloccata in attesa della cartella: solo in memoria, fino
+/// al ripristino riuscito o alla chiusura della procedura.
+static PENDING: Mutex<Option<Pending>> = Mutex::new(None);
+
+fn pending() -> std::sync::MutexGuard<'static, Option<Pending>> {
+    PENDING.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+fn restore_remote(app: &AppHandle, req: &RestoreFrom) -> anyhow::Result<Arc<dyn Remote>> {
+    if let Some(id) = &req.dest {
+        let lib = app.state::<AppState>().lib().map_err(anyhow::Error::msg)?;
+        let d = State::open(&lib.root)?
+            .destination(id)?
+            .ok_or_else(|| anyhow::anyhow!("destinazione non trovata"))?;
+        return connect::remote(&d, &Keychain);
+    }
+    match req.kind.as_deref() {
+        Some(connect::FOLDER_ENCRYPTED) => Ok(Arc::new(FsRemote::new(PathBuf::from(
+            req.path.clone().unwrap_or_default(),
+        )))),
+        Some(connect::S3) => {
+            let cfg = req
+                .s3
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("configurazione S3 mancante"))?;
+            let secret = SecretString::from(req.s3_secret.clone().unwrap_or_default());
+            Ok(Arc::new(photobackup::s3::S3Remote::new(cfg, &secret)?))
+        }
+        k => anyhow::bail!("tipo di destinazione sconosciuto: {k:?}"),
+    }
+}
+
+/// Apre e sblocca la copia; restituisce cosa contiene. La chiave sbloccata
+/// resta qui (mai verso l'interfaccia) fino al ripristino.
+#[tauri::command]
+pub async fn backup_restore_open(
+    app: AppHandle,
+    req: RestoreFrom,
+) -> R<photobackup::restore::Summary> {
+    use photobackup::restore::Credential;
+    blocking(move || {
+        let remote = restore_remote(&app, &req)?;
+        let cred = match (req.recovery_file.filter(|p| !p.is_empty()), req.password.filter(|p| !p.is_empty())) {
+            (Some(path), _) => {
+                // Il file salvato alla configurazione è piccolo: un file
+                // enorme non è una chiave di recupero.
+                let mut text = String::new();
+                std::fs::File::open(&path)
+                    .and_then(|f| f.take(64 * 1024).read_to_string(&mut text))
+                    .map_err(|_| photobackup::BackupError::WrongPassword)?;
+                Some(Credential::RecoveryKey(SecretString::from(text)))
+            }
+            (None, Some(pw)) => Some(Credential::Password(SecretString::from(pw))),
+            (None, None) => None,
+        };
+        let src = photobackup::restore::open(remote.as_ref(), cred.as_ref())?;
+        let summary = src.summary();
+        *pending() = Some((remote, src));
+        Ok(summary)
+    })
+    .await
+}
+
+/// Esito del ripristino per l'interfaccia.
+#[derive(Serialize)]
+pub struct RestoreDone {
+    path: String,
+    report: photobackup::restore::Report,
+}
+
+/// Ripristina la copia aperta con `backup_restore_open` nella cartella
+/// scelta: dentro, in `PhotoApp.photoapp` (o nella cartella stessa se è già
+/// una `.photoapp`, per riprendere un ripristino interrotto).
+#[tauri::command]
+pub async fn backup_restore_run(app: AppHandle, folder: String) -> R<RestoreDone> {
+    let Some(job) = app.state::<AppState>().jobs.start(JobKind::Restore) else {
+        return Err(tr!(RestoreBusy).into());
+    };
+    blocking(move || {
+        let _job = job;
+        let Some((remote, src)) = pending().take() else {
+            anyhow::bail!("copia di sicurezza non aperta");
+        };
+        let picked = PathBuf::from(folder);
+        let target = if picked.extension().is_some_and(|e| e == "photoapp") {
+            picked
+        } else {
+            picked.join("PhotoApp.photoapp")
+        };
+        let cancel = _job.cancel_flag();
+        let mut last: Option<Instant> = None;
+        let res = photobackup::restore::restore(remote.as_ref(), &src, &target, &cancel, &mut |p| {
+            if last.is_none_or(|t| t.elapsed() >= Duration::from_millis(250)) {
+                last = Some(Instant::now());
+                let _ = app.emit("restore-progress", p.clone());
+            }
+        });
+        let finished = res.as_ref().is_ok_and(|r| !r.cancelled && r.failed.is_empty());
+        if !finished {
+            // Si può riprovare o riprendere senza reinserire la password.
+            *pending() = Some((remote, src));
+        }
+        Ok(RestoreDone {
+            path: target.display().to_string(),
+            report: res?,
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+pub fn backup_restore_cancel(app: AppHandle) {
+    app.state::<AppState>().jobs.cancel(JobKind::Restore);
+}
+
+/// Procedura chiusa: la chiave sbloccata si dimentica.
+#[tauri::command]
+pub fn backup_restore_forget() {
+    *pending() = None;
 }
 
 #[tauri::command]

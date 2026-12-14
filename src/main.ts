@@ -15,7 +15,7 @@ import { beginDrag, dropTarget } from "./dnd";
 import { getPref, setPref } from "./prefs";
 import { errorCode, errorText, stripCode } from "./errors";
 import { sameView, navKey, type View } from "./view";
-import { backupDialog, progressLine, staleLine } from "./backup";
+import { backupDialog, progressLine, restoreWizard, setRestoreOpener, staleLine } from "./backup";
 // La mappa (MapLibre, ~1 MB) si carica solo quando serve.
 import type { PhotoMap } from "./map";
 
@@ -98,6 +98,7 @@ class App {
     this.bindToolbar();
     this.buildToolbar();
     this.setupDragDrop();
+    setRestoreOpener((path) => void this.openRestored(path));
     // Voci della barra dei menu nativa: id definiti in src-tauri/src/menu.rs
     // (un test lì controlla che ognuno abbia il suo gestore qui).
     const MENU_ACTIONS: Record<string, () => unknown> = {
@@ -108,6 +109,11 @@ class App {
       "check-updates": () => this.checkUpdates(true),
       "backup-settings": () => backupDialog(),
       "backup-now": () => api.backupRunNow(null).catch((e) => dialog.alert(t("common.opFailed"), errorText(e))),
+      "backup-restore": async () => {
+        const dests = await api.backupDestinations().catch(() => []);
+        const path = await restoreWizard(dests);
+        if (path) void this.openRestored(path);
+      },
     };
     api.onMenuAction((id) => { if (Object.prototype.hasOwnProperty.call(MENU_ACTIONS, id)) void MENU_ACTIONS[id](); }).catch(noop);
     api.onLibraryWarning(showWarning).catch(noop);
@@ -338,6 +344,22 @@ class App {
     void dialog.alert(t("backup.restored"), t("backup.restoredMsg"));
   }
 
+  /** Apre la libreria appena ripristinata al posto di quella aperta. */
+  private async openRestored(path: string) {
+    // Un import, export o verifica in corso lavora sulla libreria aperta.
+    if (!this.jobs.canStart("any")) return;
+    try {
+      this.info = await api.openLibrary(path, false);
+      this.grid.clearSelection();
+      await this.loadAlbums();
+      await this.go({ kind: "filter", filter: "all" });
+    } catch (e) {
+      void dialog.alert(t("welcome.openFailed"), errorText(e));
+      return;
+    }
+    this.checkWarnings();
+  }
+
   // ---------- Schermata iniziale ----------
 
   /** Primo avvio, oppure `switching`: cambio di libreria da quella aperta. */
@@ -381,6 +403,10 @@ class App {
             const dir = await open({ directory: true, title: t("welcome.pickOpen") });
             if (typeof dir === "string") { pathInput.value = dir; void create(true); }
           } }, t("welcome.openExisting")),
+          h("button", { class: "btn", onclick: async () => {
+            const path = await restoreWizard();
+            if (path) { pathInput.value = path; void create(true); }
+          } }, t("rs.button")),
           switching ? h("button", { class: "btn", onclick: () => { this.renderSidebar(); void this.go(back); } }, t("common.cancel")) : null),
       ),
     );

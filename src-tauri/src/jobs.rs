@@ -26,6 +26,8 @@ pub enum JobKind {
     Analysis,
     /// Import diretto da iPhone o fotocamera.
     DeviceImport,
+    /// Ripristino da una copia di sicurezza in una cartella nuova.
+    Restore,
 }
 
 impl JobKind {
@@ -34,8 +36,9 @@ impl JobKind {
         match self {
             // Riprendono da soli alla prossima apertura.
             JobKind::Backup | JobKind::Analysis => false,
-            // Un import interrotto va rifatto dall'utente.
-            JobKind::DeviceImport => true,
+            // Un import interrotto va rifatto dall'utente; un ripristino
+            // riprende, ma solo se l'utente lo rilancia.
+            JobKind::DeviceImport | JobKind::Restore => true,
         }
     }
 }
