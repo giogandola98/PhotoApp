@@ -1108,18 +1108,17 @@ fn run_inner(
         } else {
             done.len()
         };
-        apply_deletes(
-            lib,
-            state,
-            dest,
-            remote,
-            &done,
-            &live,
-            known,
-            quick,
-            opts,
-            rep,
-        )?;
+        if let Err(e) = apply_deletes(
+            lib, state, dest, remote, &done, &live, known, quick, opts, rep,
+        ) {
+            // Il giro breve guarda solo gli originali già segnati: senza
+            // questo, quelli spariti in questo giro non verrebbero mai
+            // segnati finché il catalogo non cambia.
+            if let Err(e2) = state.set_catalog_mark(&dest.id, None) {
+                log::warn!("segno del catalogo non azzerato: {e2:#}");
+            }
+            return Err(e);
+        }
     }
 
     // 10. Conservazione dei cataloghi nella copia.
@@ -1801,12 +1800,8 @@ mod tests {
         assert_eq!(rep.deleted, 0);
         assert_eq!(r.names("originals/").len(), 30);
         r.delete(&old).unwrap();
-        // Elenco dei cataloghi illeggibile: il giro si ferma, niente si
-        // elimina; senza cataloghi validi si rimanda.
-        r.fail_list.store(true, std::sync::atomic::Ordering::SeqCst);
-        assert!(go(&f, &r, Options::default()).is_err());
-        r.fail_list.store(false, std::sync::atomic::Ordering::SeqCst);
-        assert_eq!(r.names("originals/").len(), 30);
+        // Nessun catalogo valido in `backups/` (destinazione toccata da
+        // fuori): le eliminazioni si rimandano.
         let kept = r.names("backups/");
         for n in &kept {
             r.delete(n).unwrap();
@@ -1816,11 +1811,19 @@ mod tests {
         assert!(rep.quick, "catalogo invariato: giro breve, senza passo 5");
         assert_eq!(rep.deleted, 0);
         assert_eq!(r.names("originals/").len(), 30);
-        // Con un catalogo conservato più recente della sparizione si elimina.
         r.delete("backups/library-rotto.db").unwrap();
         let fresh = format!("backups/{}", snapshot_name(chrono::Utc::now()));
         r.put(&fresh, &mut &b"catalogo"[..]).unwrap();
+        // Elenco dei cataloghi illeggibile: il giro si ferma e niente si
+        // elimina; il successivo è completo (quello breve non segnerebbe
+        // gli originali spariti) e, con un catalogo conservato più recente
+        // della sparizione, elimina.
+        r.fail_list.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(go(&f, &r, Options::default()).is_err());
+        r.fail_list.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(r.names("originals/").len(), 30);
         let rep = complete(go(&f, &r, Options::default()).unwrap());
+        assert!(!rep.quick);
         assert_eq!(rep.deleted, 1);
         assert_eq!(r.names("originals/").len(), 29);
         // Tante eliminazioni in un giro: niente senza conferma.
