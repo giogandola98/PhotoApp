@@ -149,34 +149,82 @@ fn catalog_key(root: &Path) -> PathBuf {
     root.canonicalize().unwrap_or_else(|_| root.to_path_buf())
 }
 
-/// Segno nella cache: miniature con regolazioni e ritagli dei volti rotti
-/// dalla 0.1.4 alla 0.1.6 già tolti.
-const THUMB_FIX_MARKER: &str = "cache/.thumbs-huffman-fix";
+/// Segno nella cache: miniature e ritagli dei volti rotti dalla 0.1.4 alla
+/// 0.1.5 già tolti. Il nome cambia se cambia ciò che la pulizia toglie.
+const THUMB_FIX_MARKER: &str = "cache/.thumbs-huffman-fix-2";
 
-/// Toglie, una volta sola, le miniature con regolazioni (`<hash>-<versione>.jpg`)
-/// e i ritagli dei volti fatti dalla 0.1.4 alla 0.1.6: erano ricavati da
-/// miniature lette male (righe verdi) e si rigenerano quando servono. Le
-/// miniature di base restano: il loro contenuto è corretto. Tocca solo la
-/// cache, mai originali o catalogo.
+/// Nome di una miniatura derivata, da togliere nella pulizia una tantum:
+/// `<hash>-<versione>.jpg` (con regolazioni) e, se `all`, anche
+/// `<hash>.jpg`. Il filtro è stretto: niente che l'app non abbia scritto.
+fn is_thumb_derivative(name: &str, all: bool) -> bool {
+    let Some(stem) = name.strip_suffix(".jpg") else {
+        return false;
+    };
+    match stem.split_once('-') {
+        Some((hash, ver)) => {
+            crate::store::is_valid_hash(hash)
+                && ver.len() == 10
+                && ver.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        }
+        None => all && crate::store::is_valid_hash(stem),
+    }
+}
+
+/// Toglie, una volta sola, ciò che le versioni dalla 0.1.4 alla 0.1.5
+/// ricavavano rileggendo miniature con il decodificatore di `image` (righe
+/// verdi): miniature con regolazioni (`<hash>-<versione>.jpg`), tutte le
+/// miniature piccole (a volte ricavate dalla normale) e i ritagli dei volti.
+/// Si rigenerano quando servono. Le miniature normali di base restano: il
+/// loro contenuto è corretto. Tocca solo la cache, mai originali o
+/// catalogo, e non segue collegamenti simbolici.
 fn drop_unreadable_thumb_derivatives(root: &Path) {
     let marker = root.join(THUMB_FIX_MARKER);
     if marker.exists() {
         return;
     }
     let mut ok = true;
-    for cache in ["cache/thumbs", "cache/thumbs-s"] {
-        for sub in std::fs::read_dir(root.join(cache)).into_iter().flatten().flatten() {
-            for e in std::fs::read_dir(sub.path()).into_iter().flatten().flatten() {
-                let name = e.file_name();
-                let name = name.to_string_lossy();
-                if name.ends_with(".jpg") && name.contains('-') {
-                    if let Err(err) = std::fs::remove_file(e.path()) {
-                        log::warn!("miniatura con regolazioni non tolta: {err}");
-                        ok = false;
-                    }
+    // Errori di lettura: la cartella che manca va bene, il resto no (si
+    // riprova alla prossima apertura invece di scrivere il segno).
+    let mut read = |p: &Path| match std::fs::read_dir(p) {
+        Ok(it) => it.filter_map(|e| e.map_err(|_| ok = false).ok()).collect::<Vec<_>>(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => {
+            log::warn!("cache delle miniature non letta ({}): {e}", p.display());
+            ok = false;
+            Vec::new()
+        }
+    };
+    let mut doomed = Vec::new();
+    for (cache, all) in [("cache/thumbs", false), ("cache/thumbs-s", true)] {
+        let dir = root.join(cache);
+        // `symlink_metadata` e `DirEntry::file_type` non seguono i
+        // collegamenti: una cartella collegata altrove non si tocca.
+        if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+            continue;
+        }
+        for sub in read(&dir) {
+            if !sub.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            for e in read(&sub.path()) {
+                let is_file = e.file_type().is_ok_and(|t| t.is_file());
+                if is_file && is_thumb_derivative(&e.file_name().to_string_lossy(), all) {
+                    doomed.push(e.path());
                 }
             }
         }
+    }
+    let mut failed = 0usize;
+    for p in doomed {
+        if let Err(e) = std::fs::remove_file(&p) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                failed += 1;
+            }
+        }
+    }
+    if failed > 0 {
+        log::warn!("{failed} miniature da rigenerare non tolte");
+        ok = false;
     }
     match std::fs::remove_dir_all(root.join("cache/faces")) {
         Ok(()) => {}
@@ -215,6 +263,23 @@ fn bump_catalog_generation(root: &Path) {
     }
 }
 
+/// Miniatura della cache già pronta. Se c'è ma non si legge (file troncato
+/// da un arresto, formato inatteso) si toglie, così si rigenera invece di
+/// fallire a ogni richiesta: è solo cache.
+fn open_cached_or_drop(p: &Path) -> Option<image::DynamicImage> {
+    if !thumbs::usable(p) {
+        return None;
+    }
+    match thumbs::open_cached(p) {
+        Ok(img) => Some(img),
+        Err(e) => {
+            log::warn!("miniatura illeggibile {}, si rifà: {e:#}", p.display());
+            let _ = std::fs::remove_file(p);
+            None
+        }
+    }
+}
+
 impl Library {
     pub fn open(root: impl Into<PathBuf>) -> Result<Self> {
         let root = root.into();
@@ -234,7 +299,6 @@ impl Library {
         // che lo sostituisce da qui in poi la fa avanzare, e questa istanza
         // lo saprà (vedi `is_closed`).
         let generation = catalog_generation(&root);
-        drop_unreadable_thumb_derivatives(&root);
         let path = root.join("library.db");
         // Una copia di sicurezza ancora senza catalogo (primo giro non
         // finito) non si apre: diventerebbe una libreria vuota con gli
@@ -242,6 +306,8 @@ impl Library {
         if root.join(BACKUP_MARKER).exists() && !path.exists() {
             anyhow::bail!("{}", tr!(BackupMirrorIncomplete));
         }
+        // Dopo il rifiuto qui sopra: una copia che non si apre resta com'è.
+        drop_unreadable_thumb_derivatives(&root);
         let db = Db::open(&path).context(tr!(OpeningCatalog))?;
         detach_backup_mirror(&root, &db)?;
         // Prima di ogni altra attività (nessun lettore ancora aperto): un
@@ -972,12 +1038,14 @@ impl Library {
         }
         // Manca solo la piccola (miniature fatte da versioni precedenti):
         // si ricava dalla normale.
-        if small && thumbs::usable(&t.big) {
-            thumbs::save_small(&thumbs::open_cached(&t.big)?, &t.small)?;
-            return Ok(t.small);
+        if small {
+            if let Some(big) = open_cached_or_drop(&t.big) {
+                thumbs::save_small(&big, &t.small)?;
+                return Ok(t.small);
+            }
         }
-        let base = if thumbs::usable(&t.base_big) {
-            thumbs::open_cached(&t.base_big)?
+        let base = if let Some(base) = open_cached_or_drop(&t.base_big) {
+            base
         } else {
             // Un file che non si riesce a decodificare (video rotto, formato
             // senza ffmpeg) non va ritentato a ogni scorrimento: ogni tentativo
@@ -1772,11 +1840,11 @@ impl Library {
             .ok_or_else(|| anyhow!(tr!(FaceNotFound, id = face)))?;
         let a = self.asset(asset)?;
         let (hash, ..) = Self::display(&a);
-        let mut thumb = self.thumb_path(&hash);
-        if !thumbs::usable(&thumb) {
-            thumb = self.thumbnail(asset)?;
+        let img = match open_cached_or_drop(&self.thumb_path(&hash)) {
+            Some(img) => img,
+            None => thumbs::open_cached(&self.thumbnail(asset)?)?,
         }
-        let img = thumbs::open_cached(&thumb)?.into_rgb8();
+        .into_rgb8();
         let crop = faces::crop_face(&img, rect, FACE_CROP);
         thumbs::save_jpeg(&image::DynamicImage::ImageRgb8(crop), &dest, FACE_QUALITY)?;
         Ok(dest)
@@ -3302,7 +3370,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn thumb_fix_drops_only_adjusted_thumbs_and_faces_once() {
+    fn thumb_fix_drops_only_derivatives_and_faces_once() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let h = "ab".repeat(32);
@@ -3318,14 +3386,45 @@ mod tests {
         let adj_s = write(format!("cache/thumbs-s/ab/{h}-0123456789.jpg"));
         let face = write("cache/faces/07/7.jpg".into());
         let preview = write(format!("cache/previews/ab/{h}.jpg"));
+        // Nomi che l'app non scrive: restano.
+        let other = write("cache/thumbs/ab/IMG-0001.jpg".into());
+        let failed = write(format!("cache/thumbs/ab/{h}-failed"));
         drop_unreadable_thumb_derivatives(root);
-        assert!(base.exists() && base_s.exists() && preview.exists());
-        assert!(!adj.exists() && !adj_s.exists() && !face.exists());
+        assert!(base.exists() && preview.exists() && other.exists() && failed.exists());
+        assert!(!adj.exists() && !adj_s.exists() && !base_s.exists() && !face.exists());
         assert!(root.join(THUMB_FIX_MARKER).exists());
         // Dopo il segno non si tocca più nulla.
         let adj2 = write(format!("cache/thumbs/ab/{h}-9876543210.jpg"));
         drop_unreadable_thumb_derivatives(root);
         assert!(adj2.exists());
+    }
+
+    /// Una cartella della cache che è un collegamento a una cartella di foto
+    /// non va seguita.
+    #[cfg(unix)]
+    #[test]
+    fn thumb_fix_does_not_follow_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("lib");
+        let photos = dir.path().join("foto");
+        std::fs::create_dir_all(&photos).unwrap();
+        std::fs::create_dir_all(root.join("cache/thumbs")).unwrap();
+        let h = "cd".repeat(32);
+        let photo = photos.join(format!("{h}-0123456789.jpg"));
+        std::fs::write(&photo, b"x").unwrap();
+        std::os::unix::fs::symlink(&photos, root.join("cache/thumbs/cd")).unwrap();
+        std::os::unix::fs::symlink(&photos, root.join("cache/thumbs-s")).unwrap();
+        drop_unreadable_thumb_derivatives(&root);
+        assert!(photo.exists());
+    }
+
+    #[test]
+    fn unreadable_cached_thumb_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("t.jpg");
+        std::fs::write(&p, b"non un jpeg").unwrap();
+        assert!(open_cached_or_drop(&p).is_none());
+        assert!(!p.exists());
     }
 
     #[test]
