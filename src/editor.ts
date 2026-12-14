@@ -51,6 +51,9 @@ export const SLIDERS: { key: NumericKey; label: Key; min: number; max: number; s
   { key: "vignette", label: "edit.vignette", min: -100, max: 100, step: 1, group: "edit.effects" },
 ];
 
+/** Cursori che il miglioramento automatico calcola (luce e colore). */
+export const AUTO_KEYS = ["exposure", "contrast", "highlights", "shadows", "whites", "blacks", "temp", "tint", "vibrance"] as const satisfies readonly NumericKey[];
+
 /** Legge le regolazioni salvate, scartando valori non validi o fuori scala. */
 export function parseAdj(json: string | null): Adjustments | null {
   if (!json) return null;

@@ -6,7 +6,7 @@ import { dialog } from "./dialog";
 import { errorText } from "./errors";
 import { t, type Key } from "./i18n";
 import { askDate } from "./dates";
-import { GlRenderer, DEFAULT_ADJ, FULL_CROP, SLIDERS, parseAdj, isIdentity, cloneAdj, type Adjustments } from "./editor";
+import { GlRenderer, DEFAULT_ADJ, FULL_CROP, SLIDERS, AUTO_KEYS, parseAdj, isIdentity, cloneAdj, type Adjustments } from "./editor";
 
 /** Cosa è cambiato in un elemento mentre era aperto (per aggiornare la griglia). */
 export type ChangeKind = "fav" | "trash" | "edit" | "date" | "other";
@@ -46,6 +46,10 @@ export class Viewer {
   private mode: "none" | "info" | "edit" = "none";
   private gl?: GlRenderer;
   private adj: Adjustments = cloneAdj(DEFAULT_ADJ);
+  /** Luce e colore di prima del miglioramento automatico: se c'è, è attivo e un clic lo toglie. */
+  private autoPrev: Pick<Adjustments, (typeof AUTO_KEYS)[number]> | null = null;
+  /** Miglioramento automatico in calcolo. */
+  private autoBusy = false;
   /** Sotto-modalità ritaglio: si vede tutta la foto con il riquadro sopra. */
   private cropping = false;
   private cropRatio: number | "orig" = 0;
@@ -308,6 +312,7 @@ export class Viewer {
     if (token !== this.loadToken) return;
     this.cur = a;
     this.adj = parseAdj(a.adjustments) ?? cloneAdj(DEFAULT_ADJ);
+    this.autoPrev = null;
     this.cropping = false;
     this.resetZoom();
     this.setTitle(a.taken_at, a.filename);
@@ -492,6 +497,14 @@ export class Viewer {
     }
     // Modalità modifica.
     const panel = h("div", { class: "edit" });
+    // Miglioramento automatico: valori nei cursori, da cambiare a piacere.
+    panel.append(h("button", {
+      class: `btn auto-btn${this.autoPrev ? " primary" : ""}`,
+      "aria-pressed": String(!!this.autoPrev),
+      disabled: this.autoBusy,
+      title: t("edit.autoHint"),
+      onclick: () => void this.toggleAuto(),
+    }, icon("wand", 15), t(this.autoBusy ? "edit.autoWorking" : "edit.auto")));
     let group = "";
     for (const s of SLIDERS) {
       if (s.group !== group) { group = s.group; panel.append(h("h4", {}, t(s.group))); }
@@ -535,7 +548,7 @@ export class Viewer {
         h("button", { class: "btn", onclick: () => { this.adj.flip = !this.adj.flip; const [x, y, w, hh] = this.adj.crop; this.adj.crop = [1 - x - w, y, w, hh]; this.adj.angle = -this.adj.angle; this.drawGl(); } }, icon("flip", 15), t("edit.flip")),
       ),
       h("div", { class: "side-actions" },
-        h("button", { class: "btn", onclick: () => { this.adj = cloneAdj(DEFAULT_ADJ); this.renderSide(); this.drawGl(); } }, t("edit.revert")),
+        h("button", { class: "btn", onclick: () => { this.adj = cloneAdj(DEFAULT_ADJ); this.autoPrev = null; this.renderSide(); this.drawGl(); } }, t("edit.revert")),
         h("button", { class: "btn primary", onclick: () => this.setMode("none") }, t("edit.done")),
       ),
     );
@@ -758,6 +771,40 @@ export class Viewer {
         this.applyZoom();
       }, () => this.stage.classList.remove("panning"));
     });
+  }
+
+  /**
+   * Bacchetta magica: calcola luce e colore dalla foto e li mette nei
+   * cursori; un secondo clic rimette i valori di prima. Si salva come ogni
+   * altra modifica, all'uscita dall'editor.
+   */
+  private async toggleAuto() {
+    const a = this.cur;
+    if (!a || a.kind === "video" || this.autoBusy) return;
+    if (this.autoPrev) {
+      Object.assign(this.adj, this.autoPrev);
+      this.autoPrev = null;
+    } else {
+      this.autoBusy = true;
+      this.renderSide();
+      let v: Awaited<ReturnType<typeof api.autoAdjust>>;
+      try {
+        v = await api.autoAdjust(a.id);
+      } catch (e) {
+        this.autoBusy = false;
+        this.renderSide();
+        return dialog.alert(t("edit.autoFailed"), errorText(e));
+      }
+      this.autoBusy = false;
+      // Nel frattempo si è passati a un'altra foto o si è usciti dall'editor.
+      if (this.cur !== a || this.mode !== "edit") { this.renderSide(); return; }
+      const prev: Record<string, number> = {};
+      for (const k of AUTO_KEYS) { prev[k] = this.adj[k]; this.adj[k] = v[k]; }
+      this.autoPrev = prev as NonNullable<typeof this.autoPrev>;
+    }
+    this.renderSide();
+    this.side.querySelector<HTMLElement>(".auto-btn")?.focus();
+    this.drawGl();
   }
 
   /** Salva le regolazioni della foto attuale; falso (con avviso) se non riesce. */

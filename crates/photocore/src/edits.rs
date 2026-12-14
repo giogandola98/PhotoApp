@@ -71,7 +71,7 @@ fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
     let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
 }
-fn to_lin(c: f32) -> f32 {
+pub(crate) fn to_lin(c: f32) -> f32 {
     if c < 0.04045 {
         c / 12.92
     } else {
@@ -91,7 +91,7 @@ fn luma(p: [f32; 3]) -> f32 {
 }
 
 /// Parametri ricavati dalle regolazioni, calcolati una volta per immagine.
-struct Params {
+pub(crate) struct Params {
     wb_gain: [f32; 3],
     shadows: f32,
     highlights: f32,
@@ -104,7 +104,7 @@ struct Params {
 }
 
 impl Params {
-    fn new(a: &Adjustments) -> Self {
+    pub(crate) fn new(a: &Adjustments) -> Self {
         let (temp, tint) = (a.temp / 100.0, a.tint / 100.0);
         let gain = a.exposure.exp2();
         let contrast = a.contrast / 100.0;
@@ -127,7 +127,7 @@ impl Params {
 }
 
 /// Colore di un pixel; `u, v` in [0,1] servono per la vignettatura.
-fn pixel(rgb: [u8; 3], u: f32, v: f32, k: &Params, lut: &[f32; 256]) -> [u8; 3] {
+pub(crate) fn pixel(rgb: [u8; 3], u: f32, v: f32, k: &Params, lut: &[f32; 256]) -> [u8; 3] {
     let mut p = [0f32; 3];
     for i in 0..3 {
         p[i] = to_srgb(lut[rgb[i] as usize] * k.wb_gain[i]);

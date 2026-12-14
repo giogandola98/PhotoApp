@@ -967,6 +967,44 @@ async fn set_adjustments(state: State<'_, AppState>, id: i64, json: Option<Strin
     blocking(move || lib.set_adjustments(id, json.as_deref())).await
 }
 
+/// Regolazioni automatiche ("bacchetta magica") per l'editor: non salva,
+/// i valori vanno nei cursori.
+#[tauri::command]
+async fn auto_adjust(state: State<'_, AppState>, id: i64) -> R<photocore::auto::Auto> {
+    let lib = state.lib()?;
+    blocking(move || lib.auto_adjust(id)).await
+}
+
+/// Miglioramento automatico di più elementi, salvato per ognuno; avanzamento
+/// come evento "auto-progress" ([fatti, totale]).
+#[tauri::command]
+async fn auto_adjust_many(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    ids: Vec<i64>,
+) -> R<photocore::library::AutoReport> {
+    let lib = state.lib()?;
+    let Some(job) = state.jobs.start(jobs::JobKind::Enhance) else {
+        return Err(tr!(EnhanceBusy).into());
+    };
+    blocking(move || {
+        let cancel = job.cancel_flag();
+        let mut last: Option<std::time::Instant> = None;
+        lib.auto_adjust_many(&ids, &cancel, &mut |done, total| {
+            if done == total || last.is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(200)) {
+                last = Some(std::time::Instant::now());
+                let _ = app.emit("auto-progress", (done, total));
+            }
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+fn cancel_auto_adjust(state: State<'_, AppState>) {
+    state.jobs.cancel(jobs::JobKind::Enhance);
+}
+
 #[tauri::command]
 async fn set_location(
     state: State<'_, AppState>,
@@ -1673,6 +1711,9 @@ pub fn run() {
             purge,
             empty_trash,
             set_adjustments,
+            auto_adjust,
+            auto_adjust_many,
+            cancel_auto_adjust,
             set_location,
             import_folder,
             import_apple,

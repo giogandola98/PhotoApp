@@ -64,6 +64,12 @@ export class GridData {
     return out;
   }
 }
+/** Luce e colore proposti dal miglioramento automatico (stessi nomi dei cursori). */
+export interface AutoAdj {
+  exposure: number; contrast: number; highlights: number; shadows: number; whites: number; blacks: number;
+  temp: number; tint: number; vibrance: number;
+}
+export interface AutoReport { total: number; done: number; skipped: number; failed: number; errors: string[]; cancelled: boolean }
 export interface GeoPlace { name: string; lat: number; lon: number }
 export type MapPoint = [number, number, number]; // id, lat, lon
 
@@ -272,6 +278,13 @@ export const api = {
     listen<[number, number | null]>("update-progress", (e) => cb(e.payload[0], e.payload[1])),
   export: (ids: number[], dest: string, options: ExportOptions) => invoke<ExportProgress>("export", { ids, dest, options }),
   cancelExport: () => invoke<void>("cancel_export"),
+  /** Regolazioni automatiche per l'editor (non salvate). */
+  autoAdjust: (id: number) => invoke<AutoAdj>("auto_adjust", { id }),
+  /** Miglioramento automatico salvato per ogni elemento; avanzamento con `onAutoProgress`. */
+  autoAdjustMany: (ids: number[]) => invoke<AutoReport>("auto_adjust_many", { ids }),
+  cancelAutoAdjust: () => invoke<void>("cancel_auto_adjust"),
+  onAutoProgress: (cb: (done: number, total: number) => void): Promise<UnlistenFn> =>
+    listen<[number, number]>("auto-progress", (e) => cb(e.payload[0], e.payload[1])),
   onExportProgress: (cb: (p: ExportProgress) => void): Promise<UnlistenFn> => listen<ExportProgress>("export-progress", (e) => cb(e.payload)),
   /** Verifica tutti gli originali e, con `regenerate`, rigenera anteprime e miniature. */
   rebuildLibrary: (regenerate: boolean) => invoke<RebuildReport>("rebuild_library", { regenerate }),

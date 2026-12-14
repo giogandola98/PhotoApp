@@ -1,6 +1,6 @@
 //! Registro dei lavori in sottofondo che non hanno un flag proprio in
-//! `AppState`: oggi copia di sicurezza e ripristino (analisi e import da
-//! dispositivo previsti). Uno per tipo alla volta, ognuno con il suo
+//! `AppState`: oggi copia di sicurezza, ripristino e miglioramento
+//! automatico di più foto (analisi e import da dispositivo previsti). Uno per tipo alla volta, ognuno con il suo
 //! annullamento.
 //!
 //! Regole comuni:
@@ -29,6 +29,8 @@ pub enum JobKind {
     DeviceImport,
     /// Ripristino da una copia di sicurezza in una cartella nuova.
     Restore,
+    /// Miglioramento automatico di più foto scelte.
+    Enhance,
 }
 
 impl JobKind {
@@ -37,6 +39,8 @@ impl JobKind {
         match self {
             // Riprendono da soli alla prossima apertura.
             JobKind::Backup | JobKind::Analysis => false,
+            // Ogni foto si salva da sé: fermarsi a metà non lascia niente a metà.
+            JobKind::Enhance => false,
             // Un import interrotto va rifatto dall'utente; un ripristino
             // riprende, ma solo se l'utente lo rilancia.
             JobKind::DeviceImport | JobKind::Restore => true,

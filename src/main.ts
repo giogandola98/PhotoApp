@@ -953,6 +953,33 @@ class App {
     await this.act(() => api.setLocation(ids, lat, lon), { refresh: false });
   }
 
+  /**
+   * Miglioramento automatico di più elementi: per ognuno luce e colore si
+   * calcolano dalla sua foto e sostituiscono quelli di prima (ritaglio e
+   * rotazione restano). Cambia solo il catalogo; i video si saltano.
+   */
+  private async enhanceSel(ids: number[]) {
+    if (!ids.length) return;
+    const ok = await dialog.confirm(t("auto.q", { count: ids.length }), t("auto.msg"), t("auto.ok"));
+    if (!ok) return;
+    const res = await this.jobs.run("enhance", {
+      label: t("auto.running"),
+      cancel: api.cancelAutoAdjust,
+      listen: (panel) => api.onAutoProgress((done, total) => panel.set(done, total, t("auto.progress", { done, total }))),
+      run: () => api.autoAdjustMany(ids),
+      failed: "auto.failed",
+    });
+    // Anche dopo un errore o uno Stop, quelle già fatte hanno miniature nuove.
+    try { this.grid.update(await api.gridIds(ids)); } catch { await this.refresh(true); }
+    if (!res) return;
+    const r = res.value;
+    if (r.failed) {
+      void dialog.alert(t("auto.withErrors"), t("auto.errorsMsg", { done: r.done, count: r.failed, ...fmtList(r.errors, 10, r.failed) }));
+    } else {
+      notice(r.cancelled ? t("auto.stopped", { count: r.done }) : t("auto.done", { count: r.done }));
+    }
+  }
+
   /** Backup del catalogo: elenco, backup immediato, ripristino. */
   private async backupsDialog(): Promise<void> {
     const list = await api.backups().catch(() => []);
@@ -1120,6 +1147,7 @@ class App {
       v.kind === "filter" && v.filter === "hidden" ? [t("ctx.unhide"), () => this.hide(false)] : [t("ctx.hide"), () => this.hide(true)],
       [t("ctx.editDate"), () => this.editDate(sel)],
       [t("ctx.editLocation"), () => this.editLocation(sel)],
+      [t("ctx.autoEnhance"), () => this.enhanceSel(sel)],
       v.kind === "filter" && v.filter === "screenshots"
         ? [t("ctx.notScreenshot"), () => this.act(() => api.setScreenshot(sel, false), { local: () => this.grid.remove(sel) })]
         : [t("ctx.markScreenshot"), () => this.act(() => api.setScreenshot(sel, true), { refresh: false })],

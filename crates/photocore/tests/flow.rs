@@ -2723,3 +2723,72 @@ fn location_for_many_items() {
         assert_eq!(pos(id), (None, None));
     }
 }
+
+/// Miglioramento automatico di più elementi: luce e colore calcolati e
+/// salvati, ritaglio e rotazione conservati, video saltati, originali
+/// intatti; uno Stop prima di cominciare non tocca niente.
+#[test]
+fn auto_enhance_many_items() {
+    let src = tempfile::tempdir().unwrap();
+    let libdir = tempfile::tempdir().unwrap();
+    // Foto scure: il miglioramento deve schiarirle.
+    // Contenuti diversi, altrimenti l'import le riconosce come doppioni.
+    for (k, name) in ["scura1.jpg", "scura2.jpg"].iter().enumerate() {
+        let img = image::RgbImage::from_fn(320, 240, |x, y| {
+            let v = ((x + y + k as u32 * 7) % 60) as u8 + 10;
+            image::Rgb([v, v, v])
+        });
+        img.save(src.path().join(name)).unwrap();
+    }
+    write_mp4(&src.path().join("clip.mp4"), 1500);
+    let lib = Library::open(libdir.path().join("T.photoapp")).unwrap();
+    import::import_folder(&lib, src.path(), &AtomicBool::new(false), &mut |_| {}).unwrap();
+    let ids: Vec<i64> = lib
+        .reader()
+        .grid(photocore::db::Filter::All)
+        .unwrap()
+        .iter()
+        .map(|g| g.0)
+        .collect();
+    assert_eq!(ids.len(), 3);
+    let originals: Vec<String> = ids.iter().map(|&id| lib.asset(id).unwrap().hash).collect();
+    let photo = ids
+        .iter()
+        .copied()
+        .find(|&id| lib.asset(id).unwrap().kind != "video")
+        .unwrap();
+    lib.set_adjustments(photo, Some(r#"{"rot":90,"crop":[0.1,0,0.8,1],"saturation":15}"#))
+        .unwrap();
+
+    // Stop prima di cominciare: niente cambia.
+    let stopped = lib
+        .auto_adjust_many(&ids, &AtomicBool::new(true), &mut |_, _| {})
+        .unwrap();
+    assert!(stopped.cancelled && stopped.done == 0);
+
+    let mut seen = Vec::new();
+    let rep = lib
+        .auto_adjust_many(&ids, &AtomicBool::new(false), &mut |d, t| seen.push((d, t)))
+        .unwrap();
+    assert_eq!((rep.done, rep.skipped, rep.failed), (2, 1, 0), "{rep:?}");
+    assert_eq!(seen.last(), Some(&(3, 3)));
+    for &id in &ids {
+        let a = lib.asset(id).unwrap();
+        if a.kind == "video" {
+            assert!(a.adjustments.is_none());
+            continue;
+        }
+        let adj = photocore::edits::Adjustments::parse(a.adjustments.as_deref().unwrap()).unwrap();
+        assert!(adj.exposure > 0.3, "foto scura schiarita: {:?}", a.adjustments);
+        if id == photo {
+            assert_eq!(adj.rot, 90);
+            assert_eq!(adj.crop, Some([0.1, 0.0, 0.8, 1.0]));
+            assert_eq!(adj.saturation, 15.0);
+        }
+    }
+    // Lo stesso calcolo per l'editor, senza salvare.
+    let one = lib.auto_adjust(photo).unwrap();
+    assert!(one.exposure > 0.3);
+    let after: Vec<String> = ids.iter().map(|&id| lib.asset(id).unwrap().hash).collect();
+    assert_eq!(originals, after, "originali mai toccati");
+}

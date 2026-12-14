@@ -6,12 +6,13 @@ import { dialog } from "./dialog";
 import { errorText } from "./errors";
 import { t, type Key } from "./i18n";
 
-type JobKind = "import" | "export" | "rebuild";
+type JobKind = "import" | "export" | "rebuild" | "enhance";
 /** Cosa non può girare insieme: import e verifica toccano gli stessi file. */
 const CONFLICTS: Record<JobKind, JobKind[]> = {
   import: ["import", "rebuild"],
   rebuild: ["import", "rebuild"],
   export: ["export"],
+  enhance: ["enhance"],
 };
 
 interface Panel {

@@ -1,5 +1,6 @@
 //! Motore di PhotoApp: catalogo, archivio compresso lossless, import, miniature.
 pub mod applephotos;
+pub mod auto;
 pub mod db;
 pub mod edits;
 pub mod error;

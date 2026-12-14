@@ -4091,7 +4091,7 @@ dependencies = [
 
 [[package]]
 name = "photoapp"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4118,7 +4118,7 @@ dependencies = [
 
 [[package]]
 name = "photobackup"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "age",
  "anyhow",
@@ -4144,7 +4144,7 @@ dependencies = [
 
 [[package]]
 name = "photocore"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "anyhow",
  "blake3",

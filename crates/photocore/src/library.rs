@@ -12,6 +12,7 @@
 //!   library.lock        chi ha la libreria aperta (pid e computer)
 //! ```
 
+use crate::auto;
 use crate::db::{AssetDetail, Db};
 use crate::edits::{self, Adjustments};
 use crate::faces::{self, FaceModels};
@@ -104,6 +105,23 @@ const EMPTY_TRASH_BATCH: usize = 500;
 
 /// Ogni quante anteprime nuove si controlla lo spazio della loro cache.
 const PREVIEW_TRIM_EVERY: usize = 200;
+
+/// Lato lungo dell'immagine su cui si calcola il miglioramento automatico:
+/// basta per le statistiche e tiene veloce anche una selezione grande.
+const AUTO_SIZE: u32 = 768;
+
+/// Resoconto del miglioramento automatico di più elementi.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct AutoReport {
+    pub total: usize,
+    pub done: usize,
+    /// Video, che non hanno regolazioni.
+    pub skipped: usize,
+    pub failed: usize,
+    /// I primi errori (al massimo 100), con il nome del file.
+    pub errors: Vec<String>,
+    pub cancelled: bool,
+}
 
 /// Copie di lavoro degli editor esterni non toccate da così tanto vengono
 /// tolte (si ricreano dall'originale quando servono; vedi
@@ -1129,6 +1147,61 @@ impl Library {
 
     /// Salva (o toglie, con `None`) le regolazioni di un elemento. Togliendole
     /// si eliminano anche le miniature che le riflettevano.
+    /// Regolazioni automatiche ("bacchetta magica") per un elemento,
+    /// calcolate sulla stessa immagine da cui parte l'editor, senza le
+    /// regolazioni salvate. Non salva niente.
+    pub fn auto_adjust(&self, id: i64) -> Result<auto::Auto> {
+        let a = self.asset(id)?;
+        if Self::display(&a).2 == Kind::Video {
+            anyhow::bail!(tr!(AutoNotForVideo));
+        }
+        let img = self.render_display(&a, AUTO_SIZE)?;
+        Ok(auto::auto(&img.to_rgb8()))
+    }
+
+    /// Miglioramento automatico di più elementi: per ognuno luce e colore si
+    /// calcolano dalla sua foto e sostituiscono quelli salvati; ritaglio,
+    /// rotazione e il resto restano. I video si saltano. Ogni elemento si
+    /// salva da sé: un'interruzione lascia fatti quelli già fatti.
+    pub fn auto_adjust_many(
+        &self,
+        ids: &[i64],
+        cancel: &AtomicBool,
+        on_progress: &mut dyn FnMut(usize, usize),
+    ) -> Result<AutoReport> {
+        let mut rep = AutoReport { total: ids.len(), ..Default::default() };
+        for (i, &id) in ids.iter().enumerate() {
+            if cancel.load(Ordering::SeqCst) {
+                rep.cancelled = true;
+                break;
+            }
+            on_progress(i, ids.len());
+            let res = (|| -> Result<bool> {
+                let a = self.asset(id)?;
+                if Self::display(&a).2 == Kind::Video {
+                    return Ok(false);
+                }
+                let img = self.render_display(&a, AUTO_SIZE)?;
+                let json = auto::auto(&img.to_rgb8()).merge_into(a.adjustments.as_deref());
+                self.set_adjustments(id, Some(&json))?;
+                Ok(true)
+            })();
+            match res {
+                Ok(true) => rep.done += 1,
+                Ok(false) => rep.skipped += 1,
+                Err(e) => {
+                    rep.failed += 1;
+                    if rep.errors.len() < 100 {
+                        let name = self.asset(id).map(|a| a.filename).unwrap_or_else(|_| id.to_string());
+                        rep.errors.push(format!("{name}: {e:#}"));
+                    }
+                }
+            }
+        }
+        on_progress(rep.done + rep.skipped + rep.failed, ids.len());
+        Ok(rep)
+    }
+
     pub fn set_adjustments(&self, id: i64, json: Option<&str>) -> Result<()> {
         self.db().set_adjustments(id, json)?;
         if json.is_none() {
