@@ -929,13 +929,17 @@ class App {
   private async editLocation(ids: number[]) {
     if (!ids.length) return;
     let start: [number, number] | null = null;
+    // Solo un punto di partenza per la mappa: un elemento che non si legge
+    // (es. appena eliminato) non ferma la modifica.
+    const some = await Promise.allSettled(ids.slice(0, 20).map((id) => api.asset(id)));
+    for (const r of some) {
+      if (r.status === "fulfilled" && r.value.lat != null && r.value.lon != null) { start = [r.value.lat, r.value.lon]; break; }
+    }
+    let r: [number, number] | "remove" | null;
     try {
-      const some = await Promise.all(ids.slice(0, 20).map((id) => api.asset(id)));
-      const a = some.find((x) => x.lat != null && x.lon != null);
-      if (a) start = [a.lat!, a.lon!];
+      const { pickLocation } = await import("./map");
+      r = await pickLocation(start?.[0] ?? null, start?.[1] ?? null);
     } catch (e) { return dialog.alert(t("common.opFailed"), errorText(e)); }
-    const { pickLocation } = await import("./map");
-    const r = await pickLocation(start?.[0] ?? null, start?.[1] ?? null);
     if (r === null) return;
     const [lat, lon] = r === "remove" ? [null, null] : r;
     if (ids.length > 1) {
@@ -1114,7 +1118,7 @@ class App {
       "-",
       v.kind === "filter" && v.filter === "hidden" ? [t("ctx.unhide"), () => this.hide(false)] : [t("ctx.hide"), () => this.hide(true)],
       [t("ctx.editDate"), () => this.editDate(sel)],
-      [t("ctx.editLocation"), () => void this.editLocation(sel)],
+      [t("ctx.editLocation"), () => this.editLocation(sel)],
       v.kind === "filter" && v.filter === "screenshots"
         ? [t("ctx.notScreenshot"), () => this.act(() => api.setScreenshot(sel, false), { local: () => this.grid.remove(sel) })]
         : [t("ctx.markScreenshot"), () => this.act(() => api.setScreenshot(sel, true), { refresh: false })],

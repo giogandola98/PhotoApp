@@ -2677,3 +2677,49 @@ fn a_repaired_original_counts_once() {
     assert!(lib.store.path_for(&a.hash).exists());
     assert_eq!(p.repaired, 1);
 }
+
+/// La stessa posizione per più elementi insieme, poi tolta; le posizioni non
+/// valide si rifiutano senza toccare il catalogo.
+#[test]
+fn location_for_many_items() {
+    let src = tempfile::tempdir().unwrap();
+    let libdir = tempfile::tempdir().unwrap();
+    for (i, name) in ["a.jpg", "b.jpg", "c.jpg"].iter().enumerate() {
+        write_jpeg(&src.path().join(name), 200 + i as u32 * 10, 100);
+    }
+    let lib = Library::open(libdir.path().join("T.photoapp")).unwrap();
+    import::import_folder(&lib, src.path(), &AtomicBool::new(false), &mut |_| {}).unwrap();
+    let ids: Vec<i64> = lib
+        .reader()
+        .grid(photocore::db::Filter::All)
+        .unwrap()
+        .iter()
+        .map(|g| g.0)
+        .collect();
+    assert_eq!(ids.len(), 3);
+    let db = lib.db();
+    let pos = |id| {
+        let a = db.asset(id).unwrap().unwrap();
+        (a.lat, a.lon)
+    };
+    db.set_location(&ids, Some(45.4642), Some(9.19)).unwrap();
+    for &id in &ids {
+        assert_eq!(pos(id), (Some(45.4642), Some(9.19)));
+    }
+    for (lat, lon) in [
+        (Some(91.0), Some(0.0)),
+        (Some(0.0), Some(-181.0)),
+        (Some(f64::NAN), Some(0.0)),
+        (Some(1.0), None),
+        (None, Some(1.0)),
+    ] {
+        assert!(db.set_location(&ids, lat, lon).is_err());
+    }
+    for &id in &ids {
+        assert_eq!(pos(id), (Some(45.4642), Some(9.19)));
+    }
+    db.set_location(&ids, None, None).unwrap();
+    for &id in &ids {
+        assert_eq!(pos(id), (None, None));
+    }
+}

@@ -4,12 +4,19 @@
 // Una voce può aprire un altro menu (es. "Aggiungi ad album" → scelta
 // dell'album): è "annidato" se si apre subito, durante l'azione della voce.
 import { h } from "./api";
+import { dialog } from "./dialog";
+import { errorText } from "./errors";
+import { t } from "./i18n";
 
-export type MenuEntry = [string, () => void] | "-";
+/** Azione di una voce; se è asincrona, un suo errore si mostra all'utente. */
+export type MenuAction = () => void | Promise<unknown>;
+export type MenuEntry = [string, MenuAction] | "-";
 
 // Elemento che aveva il fuoco prima del menu; resta lo stesso nel menu annidato.
 let opener: HTMLElement | null = null;
-// Vero mentre gira, in modo sincrono, l'azione di una voce.
+// Vero mentre gira, in modo sincrono, l'azione di una voce: un menu aperto
+// dopo un `await` non conta come annidato (le voci attuali aprono il menu
+// annidato subito).
 let fromItem = false;
 
 document.addEventListener("click", () => closeMenu(false));
@@ -58,8 +65,10 @@ export function menu(e: MouseEvent, entries: MenuEntry[]) {
   const ready = nested ? performance.now() + 350 : 0;
   const m = h("div", { class: "menu", role: "menu" });
   m.addEventListener("keydown", (ev) => onMenuKey(m, ev));
-  // Un clic sul bordo o su un separatore non chiude il menu.
+  // Un clic sul bordo o su un separatore non chiude il menu e non toglie il
+  // fuoco alla voce (le frecce continuano a funzionare).
   m.addEventListener("click", (ev) => ev.stopPropagation());
+  m.addEventListener("mousedown", (ev) => ev.preventDefault());
   for (const en of entries) {
     if (en === "-") { m.append(h("div", { class: "menu-sep", role: "separator" })); continue; }
     const item = h("button", { class: "menu-item", role: "menuitem", tabindex: "-1", onclick: (ev: MouseEvent) => {
@@ -71,7 +80,10 @@ export function menu(e: MouseEvent, entries: MenuEntry[]) {
       // dall'azione lo ricorda e ce lo riporta quando si chiude.
       if (opener?.isConnected) opener.focus({ preventScroll: true });
       fromItem = true;
-      try { en[1](); } finally {
+      try {
+        const r = en[1]();
+        if (r instanceof Promise) r.catch((err: unknown) => void dialog.alert(t("common.opFailed"), errorText(err)));
+      } finally {
         fromItem = false;
         if (!document.querySelector(".menu")) opener = null;
       }

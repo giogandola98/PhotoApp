@@ -74,9 +74,10 @@ function custom<T>(spec: DialogSpec<T> | ((close: (v: T) => void) => DialogSpec<
       if (e.key === "Escape") {
         e.stopPropagation(); e.preventDefault();
         dismiss();
-      } else if (e.key === "Enter" && e.repeat) {
+      } else if (e.key === "Enter" && e.repeat && box.contains(target) && target.tagName === "BUTTON") {
         // Invio tenuto premuto (es. dalla voce di menu che ha aperto la
-        // finestra) non attiva il pulsante a fuoco, magari "Elimina".
+        // finestra) non attiva il pulsante a fuoco, magari "Elimina". Nei
+        // campi di testo la ripetizione resta normale.
         e.stopPropagation(); e.preventDefault();
       } else if (e.key === "Enter" && !e.isComposing) {
         // Un pulsante con il focus si attiva da sé; nelle aree di testo Invio va a capo.

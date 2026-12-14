@@ -1954,6 +1954,16 @@ impl Db {
     }
 
     pub fn set_location(&self, ids: &[i64], lat: Option<f64>, lon: Option<f64>) -> Result<()> {
+        // Entrambe le coordinate o nessuna, e solo valori veri sulla Terra:
+        // una mezza posizione o un NaN non devono finire nel catalogo.
+        let valid = match (lat, lon) {
+            (None, None) => true,
+            (Some(la), Some(lo)) => (-90.0..=90.0).contains(&la) && (-180.0..=180.0).contains(&lo),
+            _ => false,
+        };
+        if !valid {
+            anyhow::bail!(tr!(LocationInvalid));
+        }
         self.update_each(
             "UPDATE assets SET lat=?2, lon=?3 WHERE id=?1",
             ids,

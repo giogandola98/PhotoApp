@@ -669,6 +669,9 @@ export class Grid {
     if (e.key === "Escape") { this.clearSelection(); return; }
     const n = this.data.n;
     const cur = this.lastClicked < n ? this.lastClicked : -1;
+    // Invio o Spazio tenuti premuti (es. dopo una voce di menu che riporta
+    // qui il fuoco) non aprono il visualizzatore.
+    if ((e.key === " " || e.key === "Enter") && e.repeat) { e.preventDefault(); return; }
     if ((e.key === " " || e.key === "Enter") && cur >= 0) { e.preventDefault(); this.onOpen(cur); return; }
     if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(e.key) && n) {
       e.preventDefault();
