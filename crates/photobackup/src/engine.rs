@@ -216,6 +216,8 @@ pub enum BackupError {
     SecretMissing,
     /// Password della copia cifrata sbagliata.
     WrongPassword,
+    /// Spazio insufficiente nella cartella del ripristino.
+    NoSpace,
 }
 
 impl BackupError {
@@ -233,6 +235,7 @@ impl BackupError {
             BackupError::NeedsSetup => "needs_setup",
             BackupError::SecretMissing => "secret_missing",
             BackupError::WrongPassword => "wrong_password",
+            BackupError::NoSpace => "no_space",
         }
     }
 }
@@ -246,6 +249,12 @@ impl std::error::Error for BackupError {}
 
 /// Codice per l'interfaccia di un errore del giro: quello di
 /// [`BackupError`] se c'è, altrimenti il testo dell'errore.
+/// L'errore dice che la destinazione non risponde più (disco scollegato,
+/// rete caduta).
+pub fn is_unreachable(e: &anyhow::Error) -> bool {
+    matches!(e.downcast_ref::<BackupError>(), Some(BackupError::Unreachable))
+}
+
 pub fn error_code(e: &anyhow::Error) -> String {
     match e.downcast_ref::<BackupError>() {
         Some(b) => b.code().to_string(),
@@ -2651,5 +2660,165 @@ mod tests {
         f.state.forget_all(&f.dest.id).unwrap();
         let rep = complete(go_as(&f, &l, &r, Options::default()).unwrap());
         assert_eq!((rep.uploaded, rep.adopted), (0, 4));
+        // Ripristino da S3 in una cartella nuova.
+        let target = f._dir.path().join("Ripristino");
+        let rep = restore_into(&r, &password(), &target);
+        assert_eq!((rep.originals, rep.failed.len()), (4, 0));
+        assert_restored(&f, &target);
+    }
+
+    // --- Ripristino ---
+
+    fn password() -> crate::restore::Credential {
+        crate::restore::Credential::Password(age::secrecy::SecretString::from(
+            "una password lunga".to_string(),
+        ))
+    }
+
+    fn restore_into(r: &dyn Remote, c: &crate::restore::Credential, target: &Path) -> crate::restore::Report {
+        let src = crate::restore::open(r, Some(c)).unwrap();
+        crate::restore::restore(r, &src, target, &AtomicBool::new(false), &mut |_| {}).unwrap()
+    }
+
+    /// La cartella ripristinata è una libreria con gli stessi originali, byte
+    /// per byte, e lo stesso identificativo.
+    fn assert_restored(f: &Fixture, target: &Path) {
+        assert!(!target.join(crate::restore::WORK_DIR).exists());
+        let lib = Library::open(target).unwrap();
+        assert_eq!(lib.reader().library_id().unwrap(), f.lib.reader().library_id().unwrap());
+        let mut a = hashes(f);
+        let mut b: Vec<String> = {
+            let db = lib.reader();
+            db.library_ids()
+                .unwrap()
+                .into_iter()
+                .map(|id| db.asset_hash(id).unwrap().unwrap())
+                .collect()
+        };
+        a.sort();
+        b.sort();
+        assert_eq!(a, b);
+        for h in &a {
+            assert_eq!(
+                std::fs::read(lib.store.path_for(h)).unwrap(),
+                std::fs::read(f.lib.store.path_for(h)).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn encrypted_repository_restores_with_password_or_recovery_key() {
+        let f = fixture(3);
+        let r = FakeRemote::default();
+        let (l, id) = encrypted();
+        init(&f, &l, &id, &r);
+        complete(go_as(&f, &l, &r, Options::default()).unwrap());
+        // Password o chiave sbagliate: niente.
+        let wrong = crate::restore::Credential::Password(age::secrecy::SecretString::from(
+            "un'altra password".to_string(),
+        ));
+        assert_eq!(error_code(&crate::restore::open(&r, Some(&wrong)).err().unwrap()), "wrong_password");
+        assert_eq!(error_code(&crate::restore::open(&r, None).err().unwrap()), "wrong_password");
+        let (_, other) = crate::crypto::Keys::generate();
+        let other = crate::connect::recovery_file(&other, "x");
+        let other = crate::restore::Credential::RecoveryKey(other);
+        assert_eq!(error_code(&crate::restore::open(&r, Some(&other)).err().unwrap()), "wrong_password");
+        // Con la password.
+        let t1 = f._dir.path().join("R1");
+        let rep = restore_into(&r, &password(), &t1);
+        assert_eq!((rep.originals, rep.missing, rep.failed.len()), (3, 0, 0));
+        assert!(rep.bytes > 0 && !rep.cancelled);
+        assert_restored(&f, &t1);
+        // Con il file della chiave di recupero, così come è stato salvato.
+        let t2 = f._dir.path().join("R2");
+        let key = crate::restore::Credential::RecoveryKey(crate::connect::recovery_file(&id, "Prova"));
+        restore_into(&r, &key, &t2);
+        assert_restored(&f, &t2);
+        // Mai dentro una cartella con altri file, né sopra una libreria.
+        let err = crate::restore::restore(
+            &r,
+            &crate::restore::open(&r, Some(&password())).unwrap(),
+            &t1,
+            &AtomicBool::new(false),
+            &mut |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(error_code(&err), "not_empty");
+    }
+
+    #[test]
+    fn interrupted_restore_resumes_and_bad_bytes_are_refused() {
+        let f = fixture(4);
+        let r = FakeRemote::default();
+        let (l, id) = encrypted();
+        init(&f, &l, &id, &r);
+        complete(go_as(&f, &l, &r, Options::default()).unwrap());
+        let src = crate::restore::open(&r, Some(&password())).unwrap();
+        let target = f._dir.path().join("R");
+        // Annullato dopo il primo originale.
+        let cancel = AtomicBool::new(false);
+        let rep = crate::restore::restore(&r, &src, &target, &cancel, &mut |p| {
+            if p.phase == crate::restore::Phase::Originals && p.done == 1 {
+                cancel.store(true, Ordering::SeqCst);
+            }
+        })
+        .unwrap();
+        assert!(rep.cancelled);
+        assert!(target.join(crate::restore::WORK_DIR).exists());
+        // Un originale alterato sulla destinazione: non si scrive, gli altri sì.
+        let bad = l.blob_name(&hashes(&f)[3]);
+        r.files.lock().unwrap().get_mut(&bad).unwrap()[200] ^= 1;
+        let puts = r.puts.load(Ordering::SeqCst);
+        let rep = crate::restore::restore(&r, &src, &target, &AtomicBool::new(false), &mut |_| {}).unwrap();
+        assert_eq!(rep.failed, vec![hashes(&f)[3].clone()]);
+        assert_eq!(rep.originals, 3);
+        // Il ripristino non scrive mai sulla destinazione.
+        assert_eq!(r.puts.load(Ordering::SeqCst), puts);
+        // Resta da riprendere; con la copia sistemata si finisce.
+        assert!(target.join(crate::restore::WORK_DIR).exists());
+        r.files.lock().unwrap().get_mut(&bad).unwrap()[200] ^= 1;
+        let rep = crate::restore::restore(&r, &src, &target, &AtomicBool::new(false), &mut |_| {}).unwrap();
+        assert_eq!((rep.originals, rep.failed.len()), (4, 0));
+        assert_restored(&f, &target);
+    }
+
+    #[test]
+    fn a_tampered_index_or_catalog_is_refused() {
+        let f = fixture(2);
+        let r = FakeRemote::default();
+        let (l, id) = encrypted();
+        init(&f, &l, &id, &r);
+        complete(go_as(&f, &l, &r, Options::default()).unwrap());
+        let head = l.read_head(&r).unwrap().unwrap();
+        let cat = head.catalog.unwrap();
+        r.files.lock().unwrap().get_mut(&cat).unwrap()[300] ^= 1;
+        let src = crate::restore::open(&r, Some(&password())).unwrap();
+        let target = f._dir.path().join("R");
+        assert!(crate::restore::restore(&r, &src, &target, &AtomicBool::new(false), &mut |_| {}).is_err());
+        assert!(!target.join("library.db").exists());
+        let idx = head.index.unwrap();
+        r.files.lock().unwrap().get_mut(&idx).unwrap()[100] ^= 1;
+        assert!(crate::restore::open(&r, Some(&password())).is_err());
+    }
+
+    #[test]
+    fn unencrypted_repository_restores_without_password() {
+        let f = fixture(2);
+        let r = FakeRemote::default();
+        let l = Layout::Repository(None);
+        crate::layout::init_repository(
+            &r,
+            &f.lib.reader().library_id().unwrap(),
+            &f.dest.id,
+            &f.state.writer().unwrap(),
+            None,
+        )
+        .unwrap();
+        complete(go_as(&f, &l, &r, Options::default()).unwrap());
+        let src = crate::restore::open(&r, None).unwrap();
+        assert!(!src.summary().encrypted);
+        let target = f._dir.path().join("R");
+        crate::restore::restore(&r, &src, &target, &AtomicBool::new(false), &mut |_| {}).unwrap();
+        assert_restored(&f, &target);
     }
 }
