@@ -440,6 +440,7 @@ export const ru: Dict = {
   "map.clickToPick": "Нажмите на карту, чтобы выбрать точку",
   "map.found": "Найдено мест: {count}",
   "map.searchPlaceholder": "Адрес или место",
+  "map.searchNote": "Текст поиска отправляется в OpenStreetMap (Nominatim).",
   "map.search": "Найти",
   "map.searching": "Поиск…",
   "map.noResults": "Ничего не найдено. Попробуйте добавить город или страну.",

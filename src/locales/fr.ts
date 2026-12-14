@@ -424,6 +424,7 @@ export const fr: Dict = {
   "map.clickToPick": "Cliquez sur la carte pour choisir l’emplacement",
   "map.found": "Lieux trouvés : {count}",
   "map.searchPlaceholder": "Adresse ou lieu",
+  "map.searchNote": "Le texte recherché est envoyé à OpenStreetMap (Nominatim).",
   "map.search": "Rechercher",
   "map.searching": "Recherche…",
   "map.noResults": "Aucun résultat. Essayez d’ajouter la ville ou le pays.",

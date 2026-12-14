@@ -425,6 +425,7 @@ export const pt: Dict = {
   "map.clickToPick": "Clique no mapa para escolher o ponto",
   "map.found": "Lugares encontrados: {count}",
   "map.searchPlaceholder": "Endereço ou lugar",
+  "map.searchNote": "O texto buscado é enviado ao OpenStreetMap (Nominatim).",
   "map.search": "Buscar",
   "map.searching": "Buscando…",
   "map.noResults": "Nada encontrado. Tente adicionar a cidade ou o país.",

@@ -450,6 +450,7 @@ export const en = {
   "map.clickToPick": "Click on the map to choose the spot",
   "map.found": "{count} places found",
   "map.searchPlaceholder": "Address or place",
+  "map.searchNote": "The text you search for is sent to OpenStreetMap (Nominatim).",
   "map.search": "Search",
   "map.searching": "Searching…",
   "map.noResults": "Nothing found. Try adding the city or the country.",

@@ -561,6 +561,13 @@ impl Batch {
 /// non ci sono più (o hanno un'altra dimensione) si dimenticano, così il
 /// giro li ricopia. Toglie anche i temporanei rimasti da scritture
 /// interrotte. Restituisce quanti originali vanno ricopiati.
+/// Segnaposto di iCloud Drive per un file tolto dal disco:
+/// `originals/ab/hash` → `originals/ab/.hash.icloud`.
+fn icloud_placeholder(name: &str) -> Option<String> {
+    let (dir, file) = name.rsplit_once('/')?;
+    Some(format!("{dir}/.{file}.icloud"))
+}
+
 fn check_destination(
     state: &State,
     dest: &Destination,
@@ -587,6 +594,32 @@ fn check_destination(
             present.insert(name, size);
         }
     }
+    // iCloud Drive con "Ottimizza spazio" (macOS fino al 13) sostituisce i
+    // file tolti dal disco con un segnaposto `.<nome>.icloud`: il file è
+    // ancora nel cloud, non va ricaricato.
+    if dest.cloud {
+        let held: Vec<(String, u64)> = done
+            .iter()
+            .filter(|(n, _)| !present.contains_key(*n))
+            .filter_map(|(n, o)| icloud_placeholder(n).map(|p| (n.clone(), p, o.size)))
+            .filter(|(_, p, _)| remote.stat(p).ok().flatten().is_some())
+            .map(|(n, _, size)| (n, size))
+            .collect();
+        present.extend(held);
+    }
+    // Copie di lavoro: poche, si controllano una per una.
+    for (n, o) in done.iter().filter(|(n, _)| n.starts_with("edits/")) {
+        if cancel.load(Ordering::SeqCst) {
+            bail!("copia annullata");
+        }
+        if let Some(size) = remote.stat(n)? {
+            present.insert(n.clone(), size);
+        } else if o.missing_since.is_some() {
+            // Già tolta dalla libreria e in attesa di eliminazione: non si
+            // ricopia.
+            present.insert(n.clone(), o.size);
+        }
+    }
     // Un volume di rete staccato a metà elenco fa sembrare vuote le cartelle
     // rimaste: prima di dimenticare qualcosa, la copia dev'essere ancora lì.
     if read_marker(remote)?.is_none() {
@@ -594,7 +627,9 @@ fn check_destination(
     }
     let gone: Vec<String> = done
         .iter()
-        .filter(|(n, o)| n.starts_with("originals/") && present.get(*n) != Some(&o.size))
+        .filter(|(n, o)| {
+            (n.starts_with("originals/") || n.starts_with("edits/")) && present.get(*n) != Some(&o.size)
+        })
         .map(|(n, _)| n.clone())
         .collect();
     if !gone.is_empty() {
@@ -1558,6 +1593,29 @@ mod tests {
         };
         let rep = complete(go(&f, &r, opts).unwrap());
         assert_eq!(rep.uploaded, 2);
+    }
+
+    #[test]
+    fn icloud_placeholders_count_as_present_on_cloud_destinations() {
+        let f = fixture(2);
+        f.state.set_cloud(&f.dest.id, true).unwrap();
+        let r = FakeRemote::default();
+        complete(go(&f, &r, Options::default()).unwrap());
+        // Un originale tolto dal disco da iCloud: resta il segnaposto.
+        let name = {
+            let files = r.files.lock().unwrap();
+            files.keys().find(|n| n.starts_with("originals/")).unwrap().clone()
+        };
+        {
+            let mut files = r.files.lock().unwrap();
+            files.remove(&name);
+            files.insert(icloud_placeholder(&name).unwrap(), b"x".to_vec());
+        }
+        f.state.set_checked(&f.dest.id, 0).unwrap();
+        let puts = r.puts.load(Ordering::SeqCst);
+        complete(go(&f, &r, Options::default()).unwrap());
+        assert!(!r.has(&name), "non ricaricato");
+        assert!(r.puts.load(Ordering::SeqCst) - puts <= 2, "solo catalogo e marcatore");
     }
 
     #[test]

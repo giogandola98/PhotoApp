@@ -263,7 +263,7 @@ export function pickLocation(lat: number | null, lon: number | null): Promise<[n
     return {
       title: t("map.title"),
       cls: "pick",
-      body: [h("div", { class: "row pick-search" }, query, go), status, results, box],
+      body: [h("div", { class: "row pick-search" }, query, go), h("div", { class: "muted pick-note" }, t("map.searchNote")), status, results, box],
       buttons: [
         coords,
         lat != null ? { label: t("common.remove"), value: "remove", danger: true } : null,

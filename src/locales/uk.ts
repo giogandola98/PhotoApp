@@ -440,6 +440,7 @@ export const uk: Dict = {
   "map.clickToPick": "Клацніть на мапі, щоб вибрати точку",
   "map.found": "Знайдено місць: {count}",
   "map.searchPlaceholder": "Адреса або місце",
+  "map.searchNote": "Текст пошуку надсилається до OpenStreetMap (Nominatim).",
   "map.search": "Шукати",
   "map.searching": "Пошук…",
   "map.noResults": "Нічого не знайдено. Спробуйте додати місто або країну.",

@@ -133,7 +133,14 @@ pub async fn share_asset(
 ) -> R<()> {
     let lib = state.lib()?;
     let path = blocking(move || prepare(&lib, id)).await?;
-    show(window, state, path, (x, y, w, h)).await
+    // Valori dal webview: se non sono numeri finiti la finestra si ancora
+    // a un punto qualunque invece che al pulsante.
+    let rect = if [x, y, w, h].iter().all(|v| v.is_finite()) {
+        (x, y, w, h)
+    } else {
+        (0.0, 0.0, 1.0, 1.0)
+    };
+    show(window, state, path, rect).await
 }
 
 #[cfg(target_os = "macos")]

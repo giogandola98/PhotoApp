@@ -91,6 +91,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_marker_is_read_only_from_a_small_regular_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join(crate::engine::MARKER);
+        assert_eq!(marker_library_id(dir.path()), None);
+        std::fs::write(&p, br#"{"library_id":"abc"}"#).unwrap();
+        assert_eq!(marker_library_id(dir.path()).as_deref(), Some("abc"));
+        std::fs::write(&p, vec![b' '; 70 * 1024]).unwrap();
+        assert_eq!(marker_library_id(dir.path()), None);
+        #[cfg(unix)]
+        {
+            let other = dir.path().join("altro.json");
+            std::fs::write(&other, br#"{"library_id":"abc"}"#).unwrap();
+            std::fs::remove_file(&p).unwrap();
+            std::os::unix::fs::symlink(&other, &p).unwrap();
+            assert_eq!(marker_library_id(dir.path()), None);
+        }
+    }
+
+    #[test]
     fn the_copy_never_goes_inside_or_onto_the_library() {
         let dir = tempfile::tempdir().unwrap();
         let lib = dir.path().join("Foto.photoapp");
