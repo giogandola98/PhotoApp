@@ -974,12 +974,19 @@ type Pending = (Arc<dyn Remote>, photobackup::restore::Source);
 
 /// Copia aperta e sbloccata in attesa della cartella: solo in memoria, fino
 /// al ripristino riuscito o alla chiusura della procedura.
-static PENDING: Mutex<Option<Pending>> = Mutex::new(None);
-/// Procedura chiusa durante un ripristino: alla fine la chiave non torna in
-/// `PENDING`.
-static FORGOTTEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+struct PendingSlot {
+    /// Cresce a ogni apertura e chiusura della procedura: un ripristino
+    /// rimette la copia solo se nel frattempo non è cambiato nulla.
+    generation: u64,
+    open: Option<Pending>,
+}
 
-fn pending() -> std::sync::MutexGuard<'static, Option<Pending>> {
+static PENDING: Mutex<PendingSlot> = Mutex::new(PendingSlot {
+    generation: 0,
+    open: None,
+});
+
+fn pending() -> std::sync::MutexGuard<'static, PendingSlot> {
     PENDING.lock().unwrap_or_else(|p| p.into_inner())
 }
 
@@ -1017,8 +1024,6 @@ pub async fn backup_restore_open(
     use photobackup::restore::Credential;
     blocking(move || {
         let (remote, pinned) = restore_remote(&app, &req)?;
-        // Nuova apertura: un ripristino in corso o finito prima non c'entra.
-        FORGOTTEN.store(false, std::sync::atomic::Ordering::SeqCst);
         let cred = match (req.recovery_file.filter(|p| !p.is_empty()), req.password.filter(|p| !p.is_empty())) {
             (Some(path), _) => {
                 // Il file salvato alla configurazione è piccolo: un file
@@ -1034,7 +1039,11 @@ pub async fn backup_restore_open(
         };
         let src = photobackup::restore::open(remote.as_ref(), cred.as_ref(), pinned.as_deref())?;
         let summary = src.summary();
-        *pending() = Some((remote, src));
+        // Nuova apertura: un ripristino ancora in corso non la sostituisce.
+        let mut p = pending();
+        p.generation += 1;
+        p.open = Some((remote, src));
+        drop(p);
         Ok(summary)
     })
     .await
@@ -1057,7 +1066,11 @@ pub async fn backup_restore_run(app: AppHandle, folder: String) -> R<RestoreDone
     };
     blocking(move || {
         let _job = job;
-        let Some((remote, src)) = pending().take() else {
+        let (generation, taken) = {
+            let mut p = pending();
+            (p.generation, p.open.take())
+        };
+        let Some((remote, src)) = taken else {
             anyhow::bail!(tr!(RestoreNotOpen));
         };
         let picked = PathBuf::from(folder);
@@ -1077,8 +1090,11 @@ pub async fn backup_restore_run(app: AppHandle, folder: String) -> R<RestoreDone
         let finished = res.as_ref().is_ok_and(|r| !r.cancelled && r.failed.is_empty());
         // Si può riprovare o riprendere senza reinserire la password, se la
         // procedura è ancora aperta.
-        if !finished && !FORGOTTEN.load(std::sync::atomic::Ordering::SeqCst) {
-            *pending() = Some((remote, src));
+        if !finished {
+            let mut p = pending();
+            if p.generation == generation && p.open.is_none() {
+                p.open = Some((remote, src));
+            }
         }
         Ok(RestoreDone {
             path: target.display().to_string(),
@@ -1097,8 +1113,9 @@ pub fn backup_restore_cancel(app: AppHandle) {
 /// ripristino che sta ancora finendo.
 #[tauri::command]
 pub fn backup_restore_forget() {
-    FORGOTTEN.store(true, std::sync::atomic::Ordering::SeqCst);
-    *pending() = None;
+    let mut p = pending();
+    p.generation += 1;
+    p.open = None;
 }
 
 #[tauri::command]
