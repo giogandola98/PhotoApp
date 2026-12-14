@@ -50,7 +50,8 @@ const MARKER_DETACHED: &str = photocore::library::BACKUP_MARKER_DETACHED;
 const MARKER_MAX: u64 = 64 * 1024;
 /// Versione del formato della copia.
 pub const FORMAT: u32 = 1;
-/// Dopo quanto un originale tolto dalla libreria sparisce anche dalla copia.
+/// Dopo quanto un originale tolto dalla libreria sparisce anche dalla copia,
+/// e solo quando nessun catalogo conservato in `backups/` può ancora citarlo.
 pub const DELETE_AFTER_SECS: i64 = 30 * 86_400;
 /// Oltre questa quota (o [`MASS_DELETE_MAX`]) di originali spariti in un
 /// solo giro non si segna nulla senza conferma: può essere un catalogo
@@ -1291,11 +1292,28 @@ fn apply_deletes(
         state.set_missing(&dest.id, &newly, Some(t))?;
         state.set_pending_deletes(&dest.id, 0)?;
     }
+    // I cataloghi conservati in `backups/` possono citare file spariti dopo
+    // di loro: un ripristino di quel catalogo li cercherebbe. Si elimina solo
+    // ciò che è sparito prima del catalogo conservato più vecchio, che quindi
+    // non lo cita (il catalogo si copia prima che il giro segni le assenze).
+    let oldest_snapshot = match remote.list("backups") {
+        Ok(names) => names
+            .iter()
+            .filter_map(|(n, _)| parse_snapshot_name(n))
+            .min(),
+        Err(e) if remote.probe().is_err() => return Err(e),
+        Err(e) => {
+            log::warn!("cataloghi della copia non elencati, eliminazioni rimandate: {e:#}");
+            return Ok(());
+        }
+    };
     for (n, o) in done {
         if is_live(n) {
             continue;
         }
-        if o.missing_since.is_some_and(|s| t - s >= DELETE_AFTER_SECS) {
+        if o.missing_since.is_some_and(|s| {
+            t - s >= DELETE_AFTER_SECS && oldest_snapshot.is_none_or(|c| c > s)
+        }) {
             // Un file che non si toglie (sola lettura, tenuto aperto da un
             // antivirus) non ferma il giro né lo rende fallito: le copie ci
             // sono tutte. Resta registrato e si riprova al prossimo giro.
@@ -1653,6 +1671,18 @@ mod tests {
             .get(&gone[0])
             .is_some_and(|o| o.missing_since.is_some()));
         r.fail_deletes.store(false, std::sync::atomic::Ordering::SeqCst);
+        // Un catalogo conservato di prima della sparizione la cita ancora:
+        // finché resta, la copia non si elimina.
+        let missing = now() - DELETE_AFTER_SECS - 1;
+        let old = format!(
+            "backups/{}",
+            snapshot_name(chrono::DateTime::from_timestamp(missing - 86_400, 0).unwrap())
+        );
+        r.put(&old, &mut &b"catalogo"[..]).unwrap();
+        let rep = complete(go(&f, &r, Options::default()).unwrap());
+        assert_eq!(rep.deleted, 0);
+        assert_eq!(r.names("originals/").len(), 30);
+        r.delete(&old).unwrap();
         let rep = complete(go(&f, &r, Options::default()).unwrap());
         assert_eq!(rep.deleted, 1);
         assert_eq!(r.names("originals/").len(), 29);
