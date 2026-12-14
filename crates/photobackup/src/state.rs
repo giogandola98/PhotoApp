@@ -513,6 +513,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_state_from_a_newer_version_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        drop(State::open(dir.path()).unwrap());
+        let c = Connection::open(state_path(dir.path())).unwrap();
+        c.execute_batch(&format!("PRAGMA user_version = {};", STATE_VERSION + 1))
+            .unwrap();
+        drop(c);
+        assert!(State::open(dir.path()).is_err());
+    }
+
+    #[test]
     fn destinations_and_objects_roundtrip() {
         let dir = tempfile::tempdir().unwrap();
         let s = State::open(dir.path()).unwrap();
