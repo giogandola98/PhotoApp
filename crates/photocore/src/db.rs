@@ -832,7 +832,7 @@ impl Db {
                 backup_to_with(
                     &conn,
                     &backup_dir(path),
-                    &format!("prima-della-v{SCHEMA_VERSION}"),
+                    &format!("{BEFORE_MIGRATION_PREFIX}{SCHEMA_VERSION}"),
                     BackupKind::Migration,
                 )?;
             }
@@ -2918,9 +2918,14 @@ pub fn backup_dir(db_path: &Path) -> std::path::PathBuf {
 /// [`AUTO_BACKUPS_KEPT`] applies; manual ones are never deleted automatically.
 pub const BACKUPS_KEPT_PER_LABEL: usize = 2;
 
-/// Label of the periodic backups made on open (file name on
-/// disk: must not be changed).
-pub const AUTO_BACKUP_LABEL: &str = "automatico";
+/// Label of the periodic backups made on open (part of the file name on
+/// disk). Up to 0.1.9 the labels were Italian: `backup_family` still reads
+/// those names, so old backups keep their retention.
+pub const AUTO_BACKUP_LABEL: &str = "auto";
+
+/// Label of the backups made before a catalog migration, followed by the
+/// new schema version (`before-v6`).
+pub const BEFORE_MIGRATION_PREFIX: &str = "before-v";
 
 /// Periodic backups kept (at most one every 24 hours, only if the catalog
 /// changed and another backup isn't already running).
@@ -2939,29 +2944,45 @@ fn kept_for(family: &str) -> usize {
 /// (`library-YYYYMMDD-HHMMSS-<label>.db`): backups of the same family
 /// are counted together for cleanup (see `kept_for`). `None` for those
 /// never to touch (manual or unknown). Backups before migrations
-/// (`prima-della-vN`) are a single family, whatever the version.
-/// `giornaliero` is the label used by previous versions for periodic
-/// backups (now `automatico`): it counts in the same family, so the
-/// old ones go away as new ones are made.
+/// (`before-vN`) are a single family, whatever the version.
+/// The Italian labels written up to 0.1.9 count in the same family as
+/// their English names (`giornaliero` is the even older name of the
+/// periodic ones), so the old backups go away as new ones are made.
 fn backup_family(name: &str) -> Option<&'static str> {
     let label = name
         .strip_prefix("library-")?
         .strip_suffix(".db")?
         .get(16..)?;
     match label {
-        "prima-dell-import" => Some("prima-dell-import"),
-        "prima-del-ripristino" => Some("prima-del-ripristino"),
-        "danneggiato" => Some("danneggiato"),
-        // Legacy: periodic backups from previous versions.
-        "giornaliero" | "automatico" => Some(AUTO_BACKUP_LABEL),
-        l if l.starts_with("prima-della-v") => Some("prima-della-v"),
+        "before-import" | "prima-dell-import" => Some("before-import"),
+        "before-restore" | "prima-del-ripristino" => Some("before-restore"),
+        "damaged" | "danneggiato" => Some("damaged"),
+        "auto" | "automatico" | "giornaliero" => Some(AUTO_BACKUP_LABEL),
+        l if l.starts_with(BEFORE_MIGRATION_PREFIX) || l.starts_with("prima-della-v") => {
+            Some(BEFORE_MIGRATION_PREFIX)
+        }
         _ => None,
     }
 }
 
+/// Is this file name a periodic backup (also with the labels written up
+/// to 0.1.9)?
+pub fn is_auto_backup(name: &str) -> bool {
+    backup_family(name) == Some(AUTO_BACKUP_LABEL)
+}
+
 /// Suffix of the copies of the catalog (and of WAL and index) set aside
 /// at the start of a restore, in the backups folder.
-pub const RESTORE_ASIDE_SUFFIX: &str = ".ripristino.tmp";
+pub const RESTORE_ASIDE_SUFFIX: &str = ".restore-aside.tmp";
+
+/// The same suffix as written up to 0.1.9: such leftovers are still
+/// recognized and cleaned up.
+pub const LEGACY_RESTORE_ASIDE_SUFFIX: &str = ".ripristino.tmp";
+
+/// Copy set aside by a restore, with the current or the old suffix.
+pub fn is_restore_aside(name: &str) -> bool {
+    name.ends_with(RESTORE_ASIDE_SUFFIX) || name.ends_with(LEGACY_RESTORE_ASIDE_SUFFIX)
+}
 
 /// After how long a temporary file in the backups folder (backup being
 /// written, copy set aside by a restore) is a leftover to remove.
@@ -3064,7 +3085,7 @@ pub fn prune_backups(dir: &Path) {
     let mut seen: std::collections::HashMap<&'static str, usize> = std::collections::HashMap::new();
     let restoring = restore_in_progress(dir);
     for n in &names {
-        let aside = n.ends_with(RESTORE_ASIDE_SUFFIX);
+        let aside = is_restore_aside(n);
         let temp = (n.starts_with(".library-") && n.ends_with(".tmp")) || aside;
         if temp {
             // Copies set aside by a restore still in progress: they are needed.
@@ -3541,7 +3562,7 @@ mod tests {
         assert!(
             backups
                 .iter()
-                .any(|b| b.ends_with(&format!("-prima-della-v{SCHEMA_VERSION}.db"))),
+                .any(|b| b.ends_with(&format!("-before-v{SCHEMA_VERSION}.db"))),
             "{backups:?}"
         );
         // Face vectors: half the bytes, same values (within f16 error).
@@ -3675,6 +3696,7 @@ mod tests {
         assert!(std::fs::metadata(&path).unwrap().len() < before / 4);
     }
 
+    /// Italian labels written up to 0.1.9: same families and retention.
     #[test]
     fn backups_keep_two_per_label_and_never_manual_ones() {
         let dir = tempfile::tempdir().unwrap();
@@ -3984,7 +4006,7 @@ mod tests {
         assert!(backups[0]
             .file_name()
             .to_string_lossy()
-            .contains(&format!("prima-della-v{SCHEMA_VERSION}")));
+            .contains(&format!("before-v{SCHEMA_VERSION}")));
         // The backup is the v1 catalog, openable.
         let old = Db::open_reader(&backups[0].path()).unwrap();
         let ov: String = old
@@ -4455,11 +4477,59 @@ mod tests {
         assert_eq!((at(a), at(b)), (Some(5000), None));
     }
 
+    /// Old Italian and new English labels of the same kind are counted
+    /// together: the newest ones are kept, whatever the name.
+    #[test]
+    fn legacy_and_new_labels_share_retention() {
+        let dir = tempfile::tempdir().unwrap();
+        for n in [
+            "library-20260101-120000-automatico.db",
+            "library-20260102-120000-giornaliero.db",
+            "library-20260103-120000-automatico.db",
+            "library-20260104-120000-auto.db",
+            "library-20260105-120000-auto.db",
+            "library-20260101-120000-prima-dell-import.db",
+            "library-20260102-120000-before-import.db",
+            "library-20260103-120000-before-import.db",
+            "library-20260101-120000-manuale.db",
+            "library-20260102-120000-prima-della-v5.db",
+            "library-20260103-120000-before-v6.db",
+            "library-20260104-120000-before-v7.db",
+        ] {
+            std::fs::write(dir.path().join(n), b"x").unwrap();
+        }
+        prune_backups(dir.path());
+        let mut left: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            [
+                "library-20260101-120000-manuale.db",
+                "library-20260102-120000-before-import.db",
+                "library-20260103-120000-automatico.db",
+                "library-20260103-120000-before-import.db",
+                "library-20260103-120000-before-v6.db",
+                "library-20260104-120000-auto.db",
+                "library-20260104-120000-before-v7.db",
+                "library-20260105-120000-auto.db",
+            ]
+        );
+        assert!(is_auto_backup("library-20260101-120000-automatico.db"));
+        assert!(is_auto_backup("library-20260101-120000-auto.db"));
+        assert!(!is_auto_backup("library-20260101-120000-manual.db"));
+        assert!(is_restore_aside("library.db-wal.ripristino.tmp"));
+        assert!(is_restore_aside("library.db.restore-aside.tmp"));
+    }
+
     #[test]
     fn only_three_automatic_backups_are_kept() {
         let dir = tempfile::tempdir().unwrap();
         for d in 1..=5 {
-            for label in ["automatico", "manuale"] {
+            for label in ["auto", "manual"] {
                 std::fs::write(
                     dir.path()
                         .join(format!("library-2026010{d}-120000-{label}.db")),
@@ -4475,20 +4545,17 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
         left.sort();
-        let auto: Vec<_> = left
-            .iter()
-            .filter(|n| n.ends_with("-automatico.db"))
-            .collect();
+        let auto: Vec<_> = left.iter().filter(|n| n.ends_with("-auto.db")).collect();
         assert_eq!(
             auto,
             [
-                "library-20260103-120000-automatico.db",
-                "library-20260104-120000-automatico.db",
-                "library-20260105-120000-automatico.db"
+                "library-20260103-120000-auto.db",
+                "library-20260104-120000-auto.db",
+                "library-20260105-120000-auto.db"
             ]
         );
         assert_eq!(
-            left.iter().filter(|n| n.ends_with("-manuale.db")).count(),
+            left.iter().filter(|n| n.ends_with("-manual.db")).count(),
             5,
             "manual ones are not touched"
         );

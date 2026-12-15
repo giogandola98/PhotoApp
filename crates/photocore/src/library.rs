@@ -132,7 +132,7 @@ const STALE_TEMP_SECS: u64 = 3600;
 
 /// Label of the backup made before restoring another one (name of files on
 /// disk: must not change).
-const BACKUP_BEFORE_RESTORE: &str = "prima-del-ripristino";
+const BACKUP_BEFORE_RESTORE: &str = "before-restore";
 
 /// How often the automatic catalog backup is made (if it has changed).
 pub const AUTO_BACKUP_EVERY: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
@@ -426,10 +426,9 @@ impl Library {
     /// backup dated in the future (clock moved) does not count as recent.
     fn newest_auto_backup_age(&self) -> Option<std::time::Duration> {
         let dir = crate::db::backup_dir(&self.db_path());
-        let suffix = format!("-{}.db", crate::db::AUTO_BACKUP_LABEL);
         self.backups()
             .into_iter()
-            .filter(|(n, _)| n.ends_with(&suffix))
+            .filter(|(n, _)| crate::db::is_auto_backup(n))
             .filter_map(|(n, _)| {
                 std::fs::metadata(dir.join(n))
                     .and_then(|m| m.modified())
@@ -760,8 +759,8 @@ impl Library {
     /// `abandon`, the restore refuses (library busy). Its connections keep
     /// the catalog files open: on Windows they could be neither removed nor
     /// replaced. The current catalog is kept among the backups
-    /// ("prima-del-ripristino"; if it does not open, a raw copy of it
-    /// "danneggiato" with WAL and index). A backup made by a newer version of
+    /// ("before-restore"; if it does not open, a raw copy of it
+    /// "damaged" with WAL and index). A backup made by a newer version of
     /// PhotoApp, unreadable or not a catalog is refused before touching
     /// anything. The backup is prepared next to the catalog (with its WAL, if
     /// it has one; trash dates, deletions to retry, counters) and only at the
@@ -785,7 +784,7 @@ impl Library {
         let _lock = LibraryLock::acquire_unshared(root)?;
         let src = dir.join(name);
         // The chosen backup is not deleted until the restore is finished:
-        // the backups made below ("prima-del-ripristino", "danneggiato")
+        // the backups made below ("before-restore", "damaged")
         // prune their own family, which may be its family.
         let _protected = crate::db::ProtectedBackup::new(&src);
 
@@ -930,7 +929,7 @@ impl Library {
     /// never a path elsewhere.
     fn cache_file(&self, cache: &str, hash: &str) -> PathBuf {
         if !crate::store::is_valid_hash(hash) {
-            return self.root.join(cache).join("__").join("hash-non-valido.jpg");
+            return self.root.join(cache).join("__").join("invalid-hash.jpg");
         }
         self.root
             .join(cache)
@@ -2726,7 +2725,7 @@ fn remove_restore_temps(root: &Path) {
 /// which the new catalog has the old generation. If the rename fails the
 /// current catalog reopens normally: its WAL was already checkpointed into
 /// the main file (see `ensure_wal_checkpointed`) or, if the catalog did not
-/// open, it is kept in the "danneggiato" copy.
+/// open, it is kept in the "damaged" copy.
 fn install_restored(root: &Path, tmp: &Path, path: &Path) -> Result<()> {
     for ext in ["-shm", "-wal"] {
         let mut side = path.as_os_str().to_owned();
@@ -2821,7 +2820,7 @@ impl AsideCopy {
         Ok(me)
     }
 
-    /// The copies become a "danneggiato" backup (free name: never over
+    /// The copies become a "damaged" backup (free name: never over
     /// another), synced to disk with the folder. If something fails, the files
     /// already renamed are removed and the error is returned.
     fn keep_as_damaged(mut self, dir: &Path) -> Result<PathBuf> {
@@ -2844,7 +2843,7 @@ impl AsideCopy {
         };
         let files = std::mem::take(&mut self.files);
         let mut done: Vec<PathBuf> = Vec::new();
-        // WAL and index first, the catalog last: a listed "danneggiato"
+        // WAL and index first, the catalog last: a listed "damaged"
         // backup always has its files next to it.
         let mut order = files.clone();
         order.sort_by_key(|(ext, _)| ext.is_empty());
@@ -2883,7 +2882,7 @@ impl Drop for AsideCopy {
 
 /// Label of the raw copy of a catalog that does not open (name of files on
 /// disk: must not change).
-const DAMAGED_LABEL: &str = "danneggiato";
+const DAMAGED_LABEL: &str = "damaged";
 
 /// Lock of a library: `library.lock` with pid and computer of the process
 /// that holds it open, locked by the operating system while the process
@@ -3309,7 +3308,7 @@ fn is_stale(p: &Path) -> bool {
 /// Old temporary files and folders in `dir`, up to `depth` levels: the names
 /// of `tempfile` temps (`.tmp…`, also working copies), of backups being
 /// written (`.library-….tmp`) and of the copies set aside during a restore
-/// (`….ripristino.tmp`).
+/// (`….restore-aside.tmp`).
 pub(crate) fn stale_temps_in(dir: &Path, depth: usize) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut walk = walkdir::WalkDir::new(dir)
@@ -3321,9 +3320,9 @@ pub(crate) fn stale_temps_in(dir: &Path, depth: usize) -> Vec<PathBuf> {
         let n = e.file_name().to_string_lossy();
         let temp = n.starts_with(".tmp")
             || (n.starts_with(".library-") && n.ends_with(".tmp"))
-            || n.ends_with(crate::db::RESTORE_ASIDE_SUFFIX);
+            || crate::db::is_restore_aside(&n);
         // Aside copies of a restore running in this process: still needed.
-        let restoring = n.ends_with(crate::db::RESTORE_ASIDE_SUFFIX)
+        let restoring = crate::db::is_restore_aside(&n)
             && e.path()
                 .parent()
                 .is_some_and(crate::db::restore_in_progress);
@@ -3412,7 +3411,15 @@ const FACE_QUALITY: u8 = 85;
 /// Marker the backup copy (mirror) leaves in its folder.
 pub const BACKUP_MARKER: &str = "photoapp-backup.json";
 /// The same marker after the copy has been opened as a library.
-pub const BACKUP_MARKER_DETACHED: &str = "photoapp-backup.staccato.json";
+pub const BACKUP_MARKER_DETACHED: &str = "photoapp-backup.detached.json";
+
+/// Name of the detached marker up to 0.1.9: a copy that has it is
+/// detached too (see [`BACKUP_MARKERS_DETACHED`]).
+pub const LEGACY_BACKUP_MARKER_DETACHED: &str = "photoapp-backup.staccato.json";
+
+/// Every name that marks a detached backup copy, current first.
+pub const BACKUP_MARKERS_DETACHED: [&str; 2] =
+    [BACKUP_MARKER_DETACHED, LEGACY_BACKUP_MARKER_DETACHED];
 
 /// A backup copy opened as a library becomes a library of its own: new
 /// identifier and marker set aside, so the backup copy of the original
@@ -3426,7 +3433,10 @@ fn detach_backup_mirror(root: &Path, db: &Db) -> Result<()> {
     let detached = root.join(BACKUP_MARKER_DETACHED);
     // Already detached in a previous opening (the marker could not be
     // renamed): the id does not change again, only the rename is retried.
-    if !detached.exists() {
+    if !BACKUP_MARKERS_DETACHED
+        .iter()
+        .any(|m| root.join(m).exists())
+    {
         let id = db.reset_library_id()?;
         log::warn!("backup copy opened as a library: detached (new id {id})");
     }
@@ -3829,7 +3839,7 @@ mod tests {
         // Not even restoring a backup touches a library in use.
         let backup = Db::open(&root.join("library.db"))
             .unwrap()
-            .backup(&root.join("library.db"), "manuale")
+            .backup(&root.join("library.db"), "manual")
             .unwrap();
         let name = backup.file_name().unwrap().to_string_lossy().into_owned();
         assert!(Library::restore_backup(&root, &name).is_err());
@@ -3884,7 +3894,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("L.photoapp");
         let lib = Library::open(&root).unwrap();
-        let path = lib.backup_catalog("manuale").unwrap();
+        let path = lib.backup_catalog("manual").unwrap();
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
         drop(lib);
         let id = Db::open_reader(&root.join("library.db"))
@@ -3905,7 +3915,7 @@ mod tests {
         // Backup with a different identifier (e.g. from when the library was
         // a backup copy): the current one wins.
         let lib = Library::open(&root).unwrap();
-        let path = lib.backup_catalog("manuale").unwrap();
+        let path = lib.backup_catalog("manual").unwrap();
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
         drop(lib);
         rusqlite::Connection::open(&path)
@@ -3926,7 +3936,7 @@ mod tests {
         let root = dir.path().join("L.photoapp");
         let lib = Library::open(&root).unwrap();
         let name = lib
-            .backup_catalog("manuale")
+            .backup_catalog("manual")
             .unwrap()
             .file_name()
             .unwrap()
@@ -3956,7 +3966,7 @@ mod tests {
         assert!(lib
             .backups()
             .iter()
-            .any(|(n, _)| n.ends_with("-prima-del-ripristino.db")));
+            .any(|(n, _)| n.ends_with("-before-restore.db")));
     }
 
     /// A failed opening after the lock does not leave the folder counted as
@@ -3970,7 +3980,7 @@ mod tests {
         let root = dir.path().join("L.photoapp");
         let name = {
             let lib = Library::open(&root).unwrap();
-            lib.backup_catalog("manuale")
+            lib.backup_catalog("manual")
                 .unwrap()
                 .file_name()
                 .unwrap()
@@ -4238,15 +4248,15 @@ mod tests {
     }
 
     /// Restoring the older of two backups of a family: the backup made during
-    /// the restore (prima-del-ripristino, or danneggiato if the current
+    /// the restore (before-restore, or damaged if the current
     /// catalog does not open) does not delete it before it is copied.
     #[test]
     fn restoring_the_oldest_backup_of_a_family_works() {
-        for (label, break_current) in [("prima-del-ripristino", false), ("danneggiato", true)] {
+        for (label, break_current) in [("before-restore", false), ("damaged", true)] {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path().join("L.photoapp");
             let lib = Library::open(&root).unwrap();
-            let made = lib.backup_catalog("manuale").unwrap();
+            let made = lib.backup_catalog("manual").unwrap();
             lib.close();
             drop(lib);
             let backups = made.parent().unwrap().to_path_buf();

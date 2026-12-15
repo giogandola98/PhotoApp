@@ -36,7 +36,7 @@
 //! files or [`BATCH_BYTES`] bytes) instead of one by one.
 
 use crate::layout::Layout;
-use crate::remote::{Remote, TEMP_PREFIX};
+use crate::remote::{Remote, LEGACY_TEMP_PREFIX, TEMP_PREFIX};
 use crate::state::{now, Destination, Done, RunEnd, State};
 use anyhow::{bail, Context, Result};
 use photocore::store::{is_valid_hash, Codec, Damage};
@@ -50,8 +50,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// Name of the marker on the destination (the same one a library recognizes
 /// and "detaches" if the backup is opened).
 pub const MARKER: &str = photocore::library::BACKUP_MARKER;
-/// Marker of a backup opened as a library (and so detached).
-const MARKER_DETACHED: &str = photocore::library::BACKUP_MARKER_DETACHED;
 /// The marker is read from an untrusted destination: beyond this size it is
 /// not ours.
 const MARKER_MAX: u64 = 64 * 1024;
@@ -363,8 +361,10 @@ pub(crate) fn read_marker(remote: &dyn Remote) -> Result<Option<Marker>> {
 /// A backup opened as a library ("detached" marker, even next to the old
 /// not renamed one) is no longer touched.
 pub(crate) fn ensure_not_detached(remote: &dyn Remote) -> Result<()> {
-    if remote.stat(MARKER_DETACHED)?.is_some() {
-        return Err(BackupError::Detached.into());
+    for m in photocore::library::BACKUP_MARKERS_DETACHED {
+        if remote.stat(m)?.is_some() {
+            return Err(BackupError::Detached.into());
+        }
     }
     Ok(())
 }
@@ -770,7 +770,9 @@ fn check_destination(
         let dir = format!("{}/{i:02x}", layout.blob_root());
         for (n, size) in remote.list(&dir)? {
             let name = format!("{dir}/{n}");
-            if n.starts_with(TEMP_PREFIX) && n.ends_with(".tmp") {
+            if (n.starts_with(TEMP_PREFIX) || n.starts_with(LEGACY_TEMP_PREFIX))
+                && n.ends_with(".tmp")
+            {
                 // A name the destination accepts but we do not (invalid
                 // characters) must not stop the check.
                 if let Err(e) = remote.delete(&name) {
@@ -2339,22 +2341,25 @@ mod tests {
 
     #[test]
     fn a_detached_copy_is_left_alone_even_with_the_old_marker() {
-        let f = fixture(1);
-        let r = FakeRemote::default();
-        complete(go(&f, &r, Options::default()).unwrap());
-        // Backup opened as a library: marker not renamed, "detached" written
-        // next to it.
-        r.files
-            .lock()
-            .unwrap()
-            .insert(MARKER_DETACHED.to_string(), b"{}".to_vec());
-        let puts = r.puts.load(Ordering::SeqCst);
-        let err = go(&f, &r, Options::default()).unwrap_err();
-        assert!(
-            matches!(err.downcast_ref(), Some(BackupError::Detached)),
-            "{err:#}"
-        );
-        assert_eq!(r.puts.load(Ordering::SeqCst), puts, "nothing written");
+        // Current name, and the one written up to 0.1.9.
+        for detached in photocore::library::BACKUP_MARKERS_DETACHED {
+            let f = fixture(1);
+            let r = FakeRemote::default();
+            complete(go(&f, &r, Options::default()).unwrap());
+            // Backup opened as a library: marker not renamed, "detached"
+            // written next to it.
+            r.files
+                .lock()
+                .unwrap()
+                .insert(detached.to_string(), b"{}".to_vec());
+            let puts = r.puts.load(Ordering::SeqCst);
+            let err = go(&f, &r, Options::default()).unwrap_err();
+            assert!(
+                matches!(err.downcast_ref(), Some(BackupError::Detached)),
+                "{detached}: {err:#}"
+            );
+            assert_eq!(r.puts.load(Ordering::SeqCst), puts, "nothing written");
+        }
     }
 
     #[test]

@@ -65,7 +65,7 @@ and model sizes are estimates: they must be confirmed in the listed spikes.
 
 - **Catalog** (`crates/photocore/src/db.rs`):
   - `SCHEMA_VERSION = 4`; `MIGRATIONS` is an append-only list, run inside a single `atomic`.
-  - Before migrating, the `prima-della-vN` backup is made; afterwards `VACUUM` runs; a catalog newer than the build is rejected.
+  - Before migrating, the `before-vN` backup is made (`prima-della-vN` up to 0.1.9); afterwards `VACUUM` runs; a catalog newer than the build is rejected.
   - `Db.conn` is private.
 - **Library**:
   - one writer and three readers;
@@ -99,7 +99,7 @@ In v0.1.5 `SCHEMA_VERSION` stays 4 (the `damaged` and `pending_deletes` tables a
   - `asset_keywords(keyword_id, asset_id)`;
   - `assets(place_id)`.
 - **`meta.library_id`** (UUID): set at open if missing.
-- **Rule**: once merged, v5 is never touched again; fixes go into v6. Downgrade uses the `prima-della-v5` backup.
+- **Rule**: once merged, v5 is never touched again; fixes go into v6. Downgrade uses the `prima-della-v5` backup (named `before-vN` from 0.1.10).
 
 ### 1.2 Hook points, so agents do not collide
 - **`db.rs`**: `conn` becomes `pub(crate)`; each feature's queries live in their own module (`keywords.rs`, `smart.rs`, `undo.rs`, `dupes.rs`, `memories.rs`).

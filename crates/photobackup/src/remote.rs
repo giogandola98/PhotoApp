@@ -102,7 +102,11 @@ pub struct FsRemote {
 /// Prefix of temporary files: it starts with ".tmp" so that whoever opens the
 /// backup as a library recognizes them as leftovers and cleans them up, and
 /// the run removes them from the originals folders (see `engine`).
-pub const TEMP_PREFIX: &str = ".tmp-copia-";
+pub const TEMP_PREFIX: &str = ".tmp-copy-";
+
+/// Prefix of the temporary files written up to 0.1.9: leftovers with it
+/// are cleaned up too.
+pub const LEGACY_TEMP_PREFIX: &str = ".tmp-copia-";
 
 /// Some file systems (FUSE, certain network shares) do not support syncing
 /// and answer EINVAL or ENOTSUP: there we carry on, because the read-back

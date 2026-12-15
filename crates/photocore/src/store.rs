@@ -270,7 +270,7 @@ pub(crate) fn is_content_error(e: &anyhow::Error) -> bool {
 }
 
 /// Name (never created) used as the path for invalid hashes.
-const INVALID_HASH_PATH: &str = ".hash-non-valido";
+const INVALID_HASH_PATH: &str = ".invalid-hash";
 
 /// Minimum saving (fraction) for the compressed version to be worth keeping.
 const MIN_SAVING: f64 = 0.03;

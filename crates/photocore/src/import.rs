@@ -86,7 +86,7 @@ pub struct Progress {
     /// The import was interrupted by the user (what was done stays).
     pub cancelled: bool,
     /// Names of the files that, read back after the import, do not match
-    /// what was imported. If not empty the "prima-dell-import" backup is
+    /// what was imported. If not empty the "before-import" backup is
     /// kept.
     pub unverified: Vec<String>,
     /// Warnings about the import as a whole, not about one file (backup not
@@ -154,7 +154,7 @@ pub struct Written {
 /// Label of the catalog backup made before an import (name of the files
 /// on disk: must not change). Not made for an empty catalog nor for a small
 /// import after a recent automatic backup (see [`ImportGuard::begin`]).
-pub const BACKUP_BEFORE_IMPORT: &str = "prima-dell-import";
+pub const BACKUP_BEFORE_IMPORT: &str = "before-import";
 
 /// Small imports (files) for which the recent automatic backup suffices.
 pub const SMALL_IMPORT: usize = 20;

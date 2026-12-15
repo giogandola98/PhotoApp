@@ -683,7 +683,7 @@ async fn backup_now(state: State<'_, AppState>) -> R<String> {
     let lib = state.lib()?;
     // One at a time with the other backups (see `Library::backup_catalog`).
     blocking(move || {
-        let p = lib.backup_catalog("manuale")?;
+        let p = lib.backup_catalog("manual")?;
         Ok(p.file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default())
@@ -901,7 +901,7 @@ fn stop_background(app: &AppHandle) -> bool {
 /// originals or cache), temporary files left by interrupted operations,
 /// editor working copies no longer used, trash and preview cache cleanup,
 /// then the face analysis. The other catalog backups: before format
-/// migrations ("prima-della-vN"), before an import (not for an empty catalog
+/// migrations ("before-vN"), before an import (not for an empty catalog
 /// nor for a small import after a recent automatic backup), before a
 /// restore, and the manual ones. Original verification is in "Verify
 /// library". Each step is skipped if the library has been closed in the

@@ -1306,7 +1306,7 @@ fn restore_backup_checks_names_and_keeps_cache_gen_growing() {
     let root = d.path().join("T.photoapp");
     let name = lib
         .reader()
-        .backup(&root.join("library.db"), "manuale")
+        .backup(&root.join("library.db"), "manual")
         .unwrap()
         .file_name()
         .unwrap()
@@ -1345,7 +1345,7 @@ fn restore_backup_checks_names_and_keeps_cache_gen_growing() {
     assert!(lib
         .backups()
         .iter()
-        .any(|b| b.0.ends_with("-prima-del-ripristino.db")));
+        .any(|b| b.0.ends_with("-before-restore.db")));
 }
 
 #[test]
@@ -1714,7 +1714,7 @@ fn restored_backup_does_not_purge_its_trash_at_once() {
     lib.db().trash(&[a.id], Some(1)).unwrap();
     let name = lib
         .reader()
-        .backup(&root.join("library.db"), "manuale")
+        .backup(&root.join("library.db"), "manual")
         .unwrap()
         .file_name()
         .unwrap()
@@ -1739,7 +1739,7 @@ fn automatic_backup_copies_the_catalog_only_when_it_changed() {
             .flatten()
             .flatten()
             .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|n| n.ends_with("-automatico.db"))
+            .filter(|n| n.ends_with("-auto.db"))
             .collect();
         v.sort();
         v
@@ -1928,7 +1928,7 @@ fn pending_deletes_never_remove_a_blob_the_catalog_knows() {
     // stays and the backup's request no longer applies.
     let name = lib
         .reader()
-        .backup(&root.join("library.db"), "manuale")
+        .backup(&root.join("library.db"), "manual")
         .unwrap()
         .file_name()
         .unwrap()
@@ -2138,7 +2138,7 @@ fn newer_backups_are_refused_before_touching_the_catalog() {
     let root = d.path().join("T.photoapp");
     let backup = lib
         .reader()
-        .backup(&root.join("library.db"), "manuale")
+        .backup(&root.join("library.db"), "manual")
         .unwrap();
     photocore::db::Db::open(&backup)
         .unwrap()
@@ -2157,7 +2157,7 @@ fn newer_backups_are_refused_before_touching_the_catalog() {
         before,
         "catalog not touched"
     );
-    assert!(backups_labelled(&Library::open(&root).unwrap(), "prima-del-ripristino").is_empty());
+    assert!(backups_labelled(&Library::open(&root).unwrap(), "before-restore").is_empty());
 }
 
 #[test]
@@ -2168,7 +2168,7 @@ fn restore_waits_until_no_old_instance_is_alive() {
     let a = first(&lib);
     let name = lib
         .reader()
-        .backup(&root.join("library.db"), "manuale")
+        .backup(&root.join("library.db"), "manual")
         .unwrap()
         .file_name()
         .unwrap()
@@ -2206,7 +2206,7 @@ fn restoring_over_an_unreadable_catalog_keeps_its_wal() {
     let root = d.path().join("T.photoapp");
     let name = lib
         .reader()
-        .backup(&root.join("library.db"), "manuale")
+        .backup(&root.join("library.db"), "manual")
         .unwrap()
         .file_name()
         .unwrap()
@@ -2223,7 +2223,7 @@ fn restoring_over_an_unreadable_catalog_keeps_its_wal() {
         .collect();
     let wal = saved
         .iter()
-        .find(|n| n.ends_with("-danneggiato.db-wal"))
+        .find(|n| n.ends_with("-damaged.db-wal"))
         .unwrap_or_else(|| panic!("WAL kept: {saved:?}"));
     assert_eq!(
         std::fs::read(root.join("backups").join(wal)).unwrap(),
@@ -2400,8 +2400,8 @@ fn preflight_reports_progress_respects_cancel_and_can_be_skipped() {
 fn backups_in_the_same_second_never_collide() {
     let src = tempfile::tempdir().unwrap();
     let (_d, lib) = open_with(src.path(), &["a.jpg"]);
-    let a = lib.backup_catalog("manuale").unwrap();
-    let b = lib.backup_catalog("manuale").unwrap();
+    let a = lib.backup_catalog("manual").unwrap();
+    let b = lib.backup_catalog("manual").unwrap();
     assert_ne!(a, b);
     assert!(a.exists() && b.exists());
 }
@@ -2440,7 +2440,7 @@ fn export_reports_a_preparing_phase_first() {
 /// File name of a manual backup just made.
 fn manual_backup(lib: &Library) -> String {
     lib.reader()
-        .backup(&lib.root.join("library.db"), "manuale")
+        .backup(&lib.root.join("library.db"), "manual")
         .unwrap()
         .file_name()
         .unwrap()
@@ -2507,7 +2507,7 @@ fn restore_works_without_a_catalog() {
     Library::restore_backup(&root, &name).unwrap();
     let lib = Library::open(&root).unwrap();
     assert!(lib.asset(a.id).is_ok());
-    assert!(backups_labelled(&lib, "danneggiato").is_empty());
+    assert!(backups_labelled(&lib, "damaged").is_empty());
 }
 
 #[test]
@@ -2526,14 +2526,14 @@ fn broken_backups_leave_the_catalog_and_its_sidecars_untouched() {
     let backups = root.join("backups");
     let cases: [(&str, Vec<u8>); 3] = [
         (
-            "library-20000101-000001-manuale.db",
+            "library-20000101-000001-manual.db",
             b"not a catalog".to_vec(),
         ),
         (
-            "library-20000101-000002-manuale.db",
+            "library-20000101-000002-manual.db",
             good[..good.len().min(2048)].to_vec(),
         ),
-        ("library-20000101-000003-manuale.db", vec![0; 8192]),
+        ("library-20000101-000003-manual.db", vec![0; 8192]),
     ];
     for (name, bytes) in &cases {
         std::fs::write(backups.join(name), bytes).unwrap();
@@ -2548,12 +2548,12 @@ fn broken_backups_leave_the_catalog_and_its_sidecars_untouched() {
     assert!(
         names
             .iter()
-            .all(|n| !n.contains("ripristino") && !n.ends_with(".restore")),
+            .all(|n| !photocore::db::is_restore_aside(n) && !n.ends_with(".restore")),
         "no temporary file left: {names:?}"
     );
     let lib = Library::open(&root).unwrap();
-    assert!(backups_labelled(&lib, "prima-del-ripristino").is_empty());
-    assert!(backups_labelled(&lib, "danneggiato").is_empty());
+    assert!(backups_labelled(&lib, "before-restore").is_empty());
+    assert!(backups_labelled(&lib, "damaged").is_empty());
 }
 
 #[test]

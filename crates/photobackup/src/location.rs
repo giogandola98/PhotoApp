@@ -69,10 +69,12 @@ fn pick_dir(
         // if its old marker, not renamed, still names this library.
         // If it cannot be told, it is treated as detached.
         if mirror {
-            let detached = !matches!(
-                std::fs::symlink_metadata(dir.join(photocore::library::BACKUP_MARKER_DETACHED)),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound
-            );
+            let detached = photocore::library::BACKUP_MARKERS_DETACHED.iter().any(|m| {
+                !matches!(
+                    std::fs::symlink_metadata(dir.join(m)),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound
+                )
+            });
             if !detached && marker_library_id(&dir).as_deref() == Some(library_id) {
                 return Ok(plain_path(dir));
             }

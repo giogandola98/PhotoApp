@@ -1435,25 +1435,25 @@ class App {
 // The language must be loaded before building the UI.
 initLang().finally(() => new App().start());
 
-/**
- * Readable name of a catalog backup: date and reason. The file name
- * suffixes are fixed (written by the backend in Italian); "giornaliero"
- * is no longer created (now "automatico"), but old backups stay listed.
- */
-/** Start of the label of backups made before a catalog migration ("prima-della-v4"). */
-const BEFORE_UPDATE = "prima-della-v";
+/** Start of the label of backups made before a catalog migration ("before-v6"). */
+const BEFORE_UPDATE = "before-v";
+/** The same, as written up to 0.1.9. */
+const BEFORE_UPDATE_LEGACY = "prima-della-v";
 
 function backupLabel(n: string): string {
   const m = n.match(/^library-(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})\d{2}-(.+)\.db$/);
   if (!m) return n;
+  // The file-name labels are fixed; up to 0.1.9 they were Italian, and
+  // those backups stay listed with the same names.
   const kind: Record<string, Key> = {
-    "prima-dell-import": "backup.beforeImport", automatico: "backup.auto",
-    // Legacy: name of automatic backups from earlier versions.
-    giornaliero: "backup.auto",
+    "before-import": "backup.beforeImport", auto: "backup.auto", manual: "backup.manual",
+    "before-restore": "backup.beforeRestore", damaged: "backup.corrupt",
+    "prima-dell-import": "backup.beforeImport", automatico: "backup.auto", giornaliero: "backup.auto",
     manuale: "backup.manual", "prima-del-ripristino": "backup.beforeRestore", danneggiato: "backup.corrupt",
   };
+  const update = [BEFORE_UPDATE, BEFORE_UPDATE_LEGACY].find((p) => m[6].startsWith(p));
   const why = kind[m[6]] ? t(kind[m[6]])
-    : m[6].startsWith(BEFORE_UPDATE) ? t("backup.beforeUpdate", { version: m[6].slice(BEFORE_UPDATE.length) }) : m[6];
+    : update ? t("backup.beforeUpdate", { version: m[6].slice(update.length) }) : m[6];
   return `${fmtShortDate(Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]) / 1000)} — ${why}`;
 }
 
