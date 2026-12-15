@@ -617,6 +617,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn exif_orientation_rotates_or_leaves_alone() {
+        let img = || DynamicImage::new_rgb8(4, 2);
+        let dims = |o| {
+            let mut i = img();
+            apply_exif_orientation(&mut i, o);
+            (i.width(), i.height())
+        };
+        assert_eq!(dims(None), (4, 2));
+        assert_eq!(dims(Some(1)), (4, 2));
+        assert_eq!(dims(Some(3)), (4, 2));
+        assert_eq!(dims(Some(6)), (2, 4));
+        assert_eq!(dims(Some(8)), (2, 4));
+        // Invalid value: unchanged.
+        assert_eq!(dims(Some(42)), (4, 2));
+    }
+
+    #[test]
     fn heic_decodes_without_external_tools() {
         // Reference: the same file converted by macOS (sips).
         let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/small.heic");

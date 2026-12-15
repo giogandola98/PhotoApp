@@ -88,6 +88,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn wait_ok_survives_a_poisoned_mutex() {
+        use std::sync::{Arc, Condvar};
+        let pair = Arc::new((Mutex::new(false), Condvar::new()));
+        let p = pair.clone();
+        let _ = std::thread::spawn(move || {
+            let _g = p.0.lock().unwrap();
+            panic!("poison");
+        })
+        .join();
+        assert!(pair.0.is_poisoned());
+        let p = pair.clone();
+        let t = std::thread::spawn(move || {
+            *p.0.lock_ok() = true;
+            p.1.notify_all();
+        });
+        let mut g = pair.0.lock_ok();
+        while !*g {
+            g = pair.1.wait_ok(g);
+        }
+        drop(g);
+        t.join().unwrap();
+    }
+
+    #[test]
     fn throttle_fires_first_then_waits() {
         let mut t = Throttle::new(Duration::from_secs(3600));
         assert!(t.ready());
