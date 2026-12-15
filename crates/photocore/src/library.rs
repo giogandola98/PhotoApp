@@ -19,6 +19,7 @@ use crate::faces::{self, FaceModels};
 use crate::import::Progress;
 use crate::meta::Kind;
 use crate::store::{BlobStore, Codec, Damage};
+use crate::sync::MutexExt;
 use crate::thumbs;
 use crate::tr;
 use anyhow::{anyhow, Context, Result};
@@ -235,23 +236,17 @@ fn drop_unreadable_thumb_derivatives(root: &Path) {
     }
     let mut failed = 0usize;
     for p in doomed {
-        if let Err(e) = std::fs::remove_file(&p) {
-            if e.kind() != std::io::ErrorKind::NotFound {
-                failed += 1;
-            }
+        if crate::fsx::remove_file_if_exists(&p).is_err() {
+            failed += 1;
         }
     }
     if failed > 0 {
         log::warn!("{failed} thumbnails to regenerate not removed");
         ok = false;
     }
-    match std::fs::remove_dir_all(root.join("cache/faces")) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => {
-            log::warn!("face crops not removed: {e}");
-            ok = false;
-        }
+    if let Err(e) = crate::fsx::remove_dir_all_if_exists(&root.join("cache/faces")) {
+        log::warn!("face crops not removed: {e}");
+        ok = false;
     }
     // If something was not removed, retry at the next opening.
     if ok {
@@ -264,18 +259,14 @@ fn drop_unreadable_thumb_derivatives(root: &Path) {
 /// Current generation of the catalog of `root`.
 fn catalog_generation(root: &Path) -> u64 {
     let key = catalog_key(root);
-    let g = CATALOG_GENERATIONS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let g = CATALOG_GENERATIONS.lock_ok();
     g.iter().find(|(k, _)| *k == key).map_or(0, |(_, v)| *v)
 }
 
 /// The catalog of `root` has been replaced.
 fn bump_catalog_generation(root: &Path) {
     let key = catalog_key(root);
-    let mut g = CATALOG_GENERATIONS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut g = CATALOG_GENERATIONS.lock_ok();
     match g.iter_mut().find(|(k, _)| *k == key) {
         Some((_, v)) => *v += 1,
         None => g.push((key, 1)),
@@ -311,10 +302,8 @@ impl Library {
         // Files prepared for sharing (copies of the user's photos): removed
         // at the next opening of the library; every share also removes those
         // older than one hour (see the app's `share.rs`).
-        match std::fs::remove_dir_all(root.join("cache").join("share")) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => log::warn!("share folder not emptied: {e}"),
+        if let Err(e) = crate::fsx::remove_dir_all_if_exists(&root.join("cache").join("share")) {
+            log::warn!("share folder not emptied: {e}");
         }
         // Generation read right away, before opening the catalog: a restore
         // that replaces it from here on advances it, and this instance will
@@ -450,7 +439,7 @@ impl Library {
     /// Copy of the catalog into the backup folder, one at a time (see
     /// `backup_gate`), on its own connection: the UI does not wait.
     pub fn backup_catalog(&self, label: &str) -> Result<PathBuf> {
-        let _gate = self.backup_gate.lock().unwrap_or_else(|e| e.into_inner());
+        let _gate = self.backup_gate.lock_ok();
         let path = self.db_path();
         Db::open_reader(&path)?.backup(&path, label)
     }
@@ -462,7 +451,7 @@ impl Library {
     /// with the other backups (see `backup_gate`).
     pub fn snapshot_catalog(&self, dest: &Path) -> Result<()> {
         anyhow::ensure!(!dest.exists(), "{} already exists", dest.display());
-        let _gate = self.backup_gate.lock().unwrap_or_else(|e| e.into_inner());
+        let _gate = self.backup_gate.lock_ok();
         let src = Db::open_reader(&self.db_path())?;
         if let Err(e) = src.vacuum_into(dest) {
             let _ = std::fs::remove_file(dest);
@@ -735,17 +724,19 @@ impl Library {
         if db.blob_referenced(hash)? {
             return Ok(BlobDelete::Referenced);
         }
-        Ok(match std::fs::remove_file(self.store.path_for(hash)) {
-            Ok(()) => BlobDelete::Deleted,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => BlobDelete::Missing,
-            Err(e) => {
-                log::warn!("original {hash} not deleted, will retry: {e}");
-                if let Err(e) = db.add_pending_delete(hash) {
-                    log::warn!("deletion to retry not recorded: {e:#}");
+        Ok(
+            match crate::fsx::remove_file_if_exists(&self.store.path_for(hash)) {
+                Ok(true) => BlobDelete::Deleted,
+                Ok(false) => BlobDelete::Missing,
+                Err(e) => {
+                    log::warn!("original {hash} not deleted, will retry: {e}");
+                    if let Err(e) = db.add_pending_delete(hash) {
+                        log::warn!("deletion to retry not recorded: {e:#}");
+                    }
+                    BlobDelete::Retry
                 }
-                BlobDelete::Retry
-            }
-        })
+            },
+        )
     }
 
     /// Counter to invalidate cached images in the UI.
@@ -900,16 +891,14 @@ impl Library {
         crate::store::sync_dir(root);
         // Face crops are per face id: those of the backup may point to other
         // faces. They are regenerated.
-        if let Err(e) = std::fs::remove_dir_all(root.join("cache/faces")) {
-            if e.kind() != std::io::ErrorKind::NotFound {
-                log::warn!("face crops not removed after the restore: {e}");
-            }
+        if let Err(e) = crate::fsx::remove_dir_all_if_exists(&root.join("cache/faces")) {
+            log::warn!("face crops not removed after the restore: {e}");
         }
         Ok(())
     }
 
     pub fn db(&self) -> MutexGuard<'_, Db> {
-        self.db.lock().unwrap_or_else(|e| e.into_inner())
+        self.db.lock_ok()
     }
 
     /// A free read-only connection (or the first one, waiting for it).
@@ -921,7 +910,7 @@ impl Library {
                 Err(std::sync::TryLockError::WouldBlock) => {}
             }
         }
-        self.readers[0].lock().unwrap_or_else(|e| e.into_inner())
+        self.readers[0].lock_ok()
     }
 
     /// Cache file for a hash: `<cache>/<first 2>/<hash>.jpg`. An invalid hash
@@ -1410,11 +1399,8 @@ impl Library {
         // Working copies for external editors (by id).
         for id in &purged.ids {
             let dir = self.edits_dir().join(id.to_string());
-            match std::fs::remove_dir_all(&dir) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                    log::warn!("{}: working copy not deleted: {e}", dir.display())
-                }
-                _ => {}
+            if let Err(e) = crate::fsx::remove_dir_all_if_exists(&dir) {
+                log::warn!("{}: working copy not deleted: {e}", dir.display())
             }
         }
         self.forget_faces(&purged.faces);
@@ -1477,7 +1463,7 @@ impl Library {
         if self.is_closed() {
             return Ok((0, 0));
         }
-        let before = older_than_secs.map(|s| chrono::Utc::now().timestamp() - s);
+        let before = older_than_secs.map(|s| crate::now_secs() - s);
         let ids = self.reader().trashed_ids(before)?;
         let (mut n, mut bytes) = (0, 0);
         for chunk in ids.chunks(EMPTY_TRASH_BATCH) {
@@ -1706,10 +1692,7 @@ impl Library {
                 rep.log_error = Some(format!("{e:#}"));
             }
         }
-        match self
-            .db()
-            .record_verify(&flagged, &ok, chrono::Utc::now().timestamp())
-        {
+        match self.db().record_verify(&flagged, &ok, crate::now_secs()) {
             Ok(vanished) if !vanished.is_empty() => {
                 let gone: std::collections::HashSet<String> = vanished.into_iter().collect();
                 rep.corrupt.retain(|h| !gone.contains(h));
@@ -1826,7 +1809,7 @@ impl Library {
         // faces in the meantime: comparing all faces without a person with
         // each other again costs their number squared.
         let cached = {
-            let mut g = self.face_cluster.lock().unwrap_or_else(|e| e.into_inner());
+            let mut g = self.face_cluster.lock_ok();
             // From here deleted faces pile up for this analysis (see
             // `forget_faces`), until the end (even with an error).
             *self.forget_pending() = Some(Vec::new());
@@ -1938,7 +1921,7 @@ impl Library {
         } else if edits_now == edits_at_start && cl.memory_bytes() <= FACE_CACHE_MAX_BYTES {
             // With `face_cluster` held: a face deleted from here on finds the
             // clustering in the cache (see `forget_faces`).
-            let mut g = self.face_cluster.lock().unwrap_or_else(|e| e.into_inner());
+            let mut g = self.face_cluster.lock_ok();
             self.drain_forgotten(&mut cl, known.as_ref());
             *self.forget_pending() = None;
             *g = Some((edits_now, cl));
@@ -1950,10 +1933,7 @@ impl Library {
     /// The face clustering state is kept for the next analysis.
     #[doc(hidden)]
     pub fn face_cluster_cached(&self) -> bool {
-        self.face_cluster
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some()
+        self.face_cluster.lock_ok().is_some()
     }
 
     /// Faces of a photo, with the crop of each.
@@ -1974,7 +1954,7 @@ impl Library {
     /// Clusters into people the faces that do not have one yet (full pass:
     /// centers of all people and all pending faces).
     pub fn cluster_faces(&self) -> Result<()> {
-        *self.face_cluster.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.face_cluster.lock_ok() = None;
         let mut cl = faces::Clusterer::new(
             self.reader().person_sums()?,
             faces::SAME_PERSON,
@@ -1994,7 +1974,7 @@ impl Library {
             return Ok(());
         }
         let groups: Vec<Vec<i64>> = ready.iter().map(|g| g.0.clone()).collect();
-        let now = chrono::Utc::now().timestamp();
+        let now = crate::now_secs();
         let created = self.db().apply_clusters(&assign, &groups, now)?;
         for (p, (_, sum)) in created.into_iter().zip(&ready) {
             cl.add_person(p, sum);
@@ -2039,7 +2019,7 @@ impl Library {
             return;
         }
         self.remove_face_crops(faces);
-        let mut g = self.face_cluster.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = self.face_cluster.lock_ok();
         if let Some((_, cl)) = g.as_mut() {
             cl.forget(faces);
         } else if let Some(pending) = self.forget_pending().as_mut() {
@@ -2050,9 +2030,7 @@ impl Library {
     }
 
     fn forget_pending(&self) -> MutexGuard<'_, Option<Vec<crate::db::RemovedFace>>> {
-        self.face_forget_pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        self.face_forget_pending.lock_ok()
     }
 
     /// Removes from the clustering of a running analysis the faces deleted in
@@ -2366,12 +2344,7 @@ impl Library {
             let tmp = dir.join(format!(".tmp-edit-{}-{nanos}", std::process::id()));
             let res = (|| -> Result<()> {
                 std::fs::copy(self.store.path_for(&a.hash), &tmp)?;
-                let mut hasher = blake3::Hasher::new();
-                hasher.update_reader(std::fs::File::open(&tmp)?)?;
-                anyhow::ensure!(
-                    hasher.finalize().to_hex().as_str() == a.hash,
-                    tr!(WorkingCopyMismatch)
-                );
+                anyhow::ensure!(file_hash(&tmp)? == a.hash, tr!(WorkingCopyMismatch));
                 let f = std::fs::File::options().write(true).open(&tmp)?;
                 // The clone keeps the original's date: the copy is born now.
                 f.set_modified(std::time::SystemTime::now())?;
@@ -2677,7 +2650,7 @@ fn prepare_restored(src: &Path, tmp: &Path, old_gen: i64, library_id: Option<&st
     {
         let db = Db::open(tmp)?;
         db.atomic(|| {
-            db.refresh_trash_dates(chrono::Utc::now().timestamp())?;
+            db.refresh_trash_dates(crate::now_secs())?;
             db.clear_pending_deletes()?;
             if let Some(id) = library_id {
                 db.meta_set("library_id", id)?;
@@ -2694,11 +2667,7 @@ fn prepare_restored(src: &Path, tmp: &Path, old_gen: i64, library_id: Option<&st
         db.checkpoint_truncate()?;
     }
     for ext in ["-wal", "-shm"] {
-        match std::fs::remove_file(side(tmp, ext)) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        }
+        crate::fsx::remove_file_if_exists(&side(tmp, ext))?;
     }
     crate::store::full_sync_path(tmp)?;
     Ok(())
@@ -2707,10 +2676,8 @@ fn prepare_restored(src: &Path, tmp: &Path, old_gen: i64, library_id: Option<&st
 /// Removes the temporary files of a restore next to the catalog.
 fn remove_restore_temps(root: &Path) {
     for t in RESTORE_TEMPS {
-        if let Err(e) = std::fs::remove_file(root.join(t)) {
-            if e.kind() != std::io::ErrorKind::NotFound {
-                log::warn!("restore: {t} not removed: {e}");
-            }
+        if let Err(e) = crate::fsx::remove_file_if_exists(&root.join(t)) {
+            log::warn!("restore: {t} not removed: {e}");
         }
     }
 }
@@ -2731,9 +2698,8 @@ fn install_restored(root: &Path, tmp: &Path, path: &Path) -> Result<()> {
         let mut side = path.as_os_str().to_owned();
         side.push(ext);
         let side = PathBuf::from(side);
-        match std::fs::remove_file(&side) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        match crate::fsx::remove_file_if_exists(&side) {
+            Ok(_) => {}
             Err(e) => {
                 remove_restore_temps(root);
                 return Err(anyhow::Error::from(e)
@@ -2870,10 +2836,8 @@ impl AsideCopy {
 impl Drop for AsideCopy {
     fn drop(&mut self) {
         for (_, p) in &self.files {
-            match std::fs::remove_file(p) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => log::warn!("{}: aside copy not removed: {e}", p.display()),
+            if let Err(e) = crate::fsx::remove_file_if_exists(p) {
+                log::warn!("{}: aside copy not removed: {e}", p.display());
             }
         }
         crate::db::restore_aside_end(&self.dir);
@@ -2939,7 +2903,7 @@ pub(crate) struct ExclusiveLock(Arc<LibraryLock>);
 impl Drop for ExclusiveLock {
     fn drop(&mut self) {
         // Holding the lock list, like whoever checks the flag.
-        let _reg = LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+        let _reg = LOCKS.lock_ok();
         self.0.restoring.store(false, Ordering::SeqCst);
     }
 }
@@ -3100,7 +3064,7 @@ impl LibraryLock {
         // between one attempt and the next.
         let mut recently_ours = false;
         loop {
-            let mut reg = LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+            let mut reg = LOCKS.lock_ok();
             if let Some(l) = reg
                 .iter()
                 .find(|(k, _)| *k == key)
@@ -3205,7 +3169,7 @@ impl LibraryLock {
     /// longer open here). With a real lock it is not needed: it is released
     /// by itself.
     pub(crate) fn clear_if_unlocked(&self) {
-        let mut g = self.unlocked.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = self.unlocked.lock_ok();
         if let Some(f) = g.as_mut() {
             if let Err(e) = f.set_len(0) {
                 log::warn!("library lock file not emptied: {e}");
@@ -3235,7 +3199,7 @@ impl Drop for LibraryLock {
         // folder in this process (which writes the lock file while holding
         // `LOCKS`) cannot slip in between, so emptying does not erase the
         // owner it just wrote.
-        let mut reg = LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut reg = LOCKS.lock_ok();
         // Only dead entries (this one included): a new opening of the same
         // folder, already registered, stays.
         let me: *const LibraryLock = self;

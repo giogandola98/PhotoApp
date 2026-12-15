@@ -4,6 +4,7 @@
 //! interface.
 
 use anyhow::{bail, Context, Result};
+use photocore::sync::MutexExt;
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{BufReader, Read, Write};
@@ -198,10 +199,7 @@ impl FsRemote {
         if !batched {
             photocore::store::sync_dir(dir);
         } else {
-            self.dirty
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(dir.to_path_buf());
+            self.dirty.lock_ok().insert(dir.to_path_buf());
         }
         Ok(res)
     }
@@ -271,12 +269,7 @@ impl Remote for FsRemote {
     }
 
     fn barrier(&self) -> Result<()> {
-        let dirs: Vec<PathBuf> = self
-            .dirty
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .drain()
-            .collect();
+        let dirs: Vec<PathBuf> = self.dirty.lock_ok().drain().collect();
         if dirs.is_empty() {
             return Ok(());
         }
@@ -295,10 +288,7 @@ impl Remote for FsRemote {
             if let Err(e) = tolerate_unsupported(res) {
                 // The folders go back to needing a sync: nothing is recorded
                 // as copied until the barrier succeeds.
-                self.dirty
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .extend(dirs);
+                self.dirty.lock_ok().extend(dirs);
                 return Err(e.into());
             }
         }
@@ -355,16 +345,12 @@ impl Remote for FsRemote {
 
     fn delete(&self, path: &str) -> Result<()> {
         let p = self.path(path)?;
-        match fs::remove_file(&p) {
-            Ok(()) => {
-                if let Some(d) = p.parent() {
-                    photocore::store::sync_dir(d);
-                }
-                Ok(())
+        if photocore::fsx::remove_file_if_exists(&p)? {
+            if let Some(d) = p.parent() {
+                photocore::store::sync_dir(d);
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e.into()),
         }
+        Ok(())
     }
 }
 

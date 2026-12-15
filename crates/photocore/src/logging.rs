@@ -4,6 +4,7 @@
 //! they survive even when the app is not started from a terminal.
 //! No extra dependencies.
 
+use crate::sync::MutexExt;
 use log::{Level, LevelFilter, Log, Metadata, Record};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -180,10 +181,11 @@ impl RotatingFile {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
             _ => Ok(()),
         };
+        let remove_ok = |p: PathBuf| crate::fsx::remove_file_if_exists(&p).map(|_| ());
         let tmp = self.rotating_path();
         // Only one file in total: start over from scratch.
         if self.keep == 1 {
-            return missing_ok(std::fs::remove_file(self.path(0)));
+            return remove_ok(self.path(0));
         }
         let leftover = std::fs::symlink_metadata(&tmp).is_ok();
         if !leftover {
@@ -202,7 +204,7 @@ impl RotatingFile {
             }
             Err(e)
         };
-        if let Err(e) = missing_ok(std::fs::remove_file(self.path(self.keep - 1))) {
+        if let Err(e) = remove_ok(self.path(self.keep - 1)) {
             return undo(e);
         }
         for i in (1..self.keep - 1).rev() {
@@ -275,7 +277,7 @@ impl Log for Logger {
         );
         // `writeln!` and not `eprintln!`: a closed stderr is not a panic.
         let _ = writeln!(std::io::stderr(), "{line}");
-        let mut g = FILE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = FILE.lock_ok();
         if let Some(f) = g.as_mut() {
             let stamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
             let _ = f.write_line(&format!("{stamp} {line}"));
@@ -283,12 +285,7 @@ impl Log for Logger {
     }
 
     fn flush(&self) {
-        if let Some(f) = FILE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_mut()
-            .and_then(|r| r.file.as_mut())
-        {
+        if let Some(f) = FILE.lock_ok().as_mut().and_then(|r| r.file.as_mut()) {
             let _ = f.flush();
         }
     }
@@ -348,7 +345,7 @@ pub fn init() {
 /// Also writes the log to `dir/app.log` (with rotation).
 pub fn log_to_dir(dir: &Path) -> std::io::Result<()> {
     let f = RotatingFile::new(dir, MAX_LOG_BYTES, LOG_FILES)?;
-    *FILE.lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
+    *FILE.lock_ok() = Some(f);
     Ok(())
 }
 

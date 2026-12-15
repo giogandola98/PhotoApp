@@ -1,6 +1,7 @@
 //! SQLite catalog: metadata, albums (references only), source mapping.
 
 use crate::store::{is_valid_hash, Codec, Damage, KnownBlob};
+use crate::sync::MutexExt;
 use crate::tr;
 use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -3002,18 +3003,13 @@ fn restore_key(dir: &Path) -> std::path::PathBuf {
 /// `restore_aside_end` the cleanup doesn't touch them.
 pub(crate) fn restore_aside_begin(dir: &Path) {
     let key = restore_key(dir);
-    RESTORES_IN_PROGRESS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push(key);
+    RESTORES_IN_PROGRESS.lock_ok().push(key);
 }
 
 /// See `restore_aside_begin` (a single entry per call).
 pub(crate) fn restore_aside_end(dir: &Path) {
     let key = restore_key(dir);
-    let mut g = RESTORES_IN_PROGRESS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut g = RESTORES_IN_PROGRESS.lock_ok();
     if let Some(i) = g.iter().position(|k| *k == key) {
         g.remove(i);
     }
@@ -3021,10 +3017,7 @@ pub(crate) fn restore_aside_end(dir: &Path) {
 
 pub(crate) fn restore_in_progress(dir: &Path) -> bool {
     let key = restore_key(dir);
-    RESTORES_IN_PROGRESS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .contains(&key)
+    RESTORES_IN_PROGRESS.lock_ok().contains(&key)
 }
 
 /// Backups being restored in this process (full path): the
@@ -3039,17 +3032,14 @@ pub(crate) struct ProtectedBackup(std::path::PathBuf);
 impl ProtectedBackup {
     pub(crate) fn new(path: &Path) -> Self {
         let key = restore_key(path);
-        PROTECTED_BACKUPS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(key.clone());
+        PROTECTED_BACKUPS.lock_ok().push(key.clone());
         Self(key)
     }
 }
 
 impl Drop for ProtectedBackup {
     fn drop(&mut self) {
-        let mut g = PROTECTED_BACKUPS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = PROTECTED_BACKUPS.lock_ok();
         if let Some(i) = g.iter().position(|k| *k == self.0) {
             g.remove(i);
         }
@@ -3058,10 +3048,7 @@ impl Drop for ProtectedBackup {
 
 fn is_protected_backup(path: &Path) -> bool {
     let key = restore_key(path);
-    PROTECTED_BACKUPS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .contains(&key)
+    PROTECTED_BACKUPS.lock_ok().contains(&key)
 }
 
 /// Deletes automatic backups beyond the most recent ones for each kind, each
@@ -3077,10 +3064,10 @@ pub fn prune_backups(dir: &Path) {
         .collect();
     // The name starts with date and time: in reverse order, most recent first.
     names.sort_by(|a, b| b.cmp(a));
-    let remove = |n: &str| match std::fs::remove_file(dir.join(n)) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => log::warn!("{n}: old backup not deleted: {e}"),
+    let remove = |n: &str| {
+        if let Err(e) = crate::fsx::remove_file_if_exists(&dir.join(n)) {
+            log::warn!("{n}: old backup not deleted: {e}");
+        }
     };
     let mut seen: std::collections::HashMap<&'static str, usize> = std::collections::HashMap::new();
     let restoring = restore_in_progress(dir);

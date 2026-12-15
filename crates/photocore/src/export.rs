@@ -5,6 +5,7 @@
 use crate::db::AssetDetail;
 use crate::edits::{self, Adjustments};
 use crate::library::Library;
+use crate::sync::MutexExt;
 use crate::tr;
 use anyhow::Result;
 use image::DynamicImage;
@@ -194,7 +195,7 @@ pub fn export(
                 write_one(lib, plan, opts)
             }))
             .unwrap_or_else(|_| Err(anyhow::anyhow!(tr!(InternalError))));
-            let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut g = state.lock_ok();
             let (p, report, last) = &mut *g;
             match res {
                 Ok(()) => p.current = plan.a.filename.clone(),
@@ -359,7 +360,7 @@ struct Names {
 /// thousands of files with the same name the choice stays linear.
 fn free_base(dir: &Path, stem: &str, suffixes: &[String], reserved: &Mutex<Names>) -> String {
     let key = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
-    let mut names = reserved.lock().unwrap_or_else(|e| e.into_inner());
+    let mut names = reserved.lock_ok();
     let Names { taken, chosen } = &mut *names;
     let slot = chosen.entry(key(&dir.join(stem))).or_default();
     let mut i = slot.0;

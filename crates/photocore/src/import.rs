@@ -5,6 +5,7 @@ use crate::db::NewAsset;
 use crate::library::{check_blob, short_hash, BlobCheck, BlobDelete, Library};
 use crate::meta::{self, Kind};
 use crate::store::Damage;
+use crate::sync::MutexExt;
 use crate::thumbs;
 use crate::tr;
 use anyhow::{anyhow, Result};
@@ -309,7 +310,7 @@ impl ImportGuard {
             })
             .collect();
         let mut unverified = Vec::new();
-        let now = chrono::Utc::now().timestamp();
+        let now = crate::now_secs();
         // A mark that was not recorded is reported in the progress: the next
         // verification will find it again, but the user must know now.
         let mark = |p: &mut Progress, hash: &str, name: &str, kind: Damage| {
@@ -418,10 +419,8 @@ impl ImportGuard {
         }
         if unverified.is_empty() && durable.is_ok() && !keep_backup {
             if let Backup::Made(b) = &self.backup {
-                match std::fs::remove_file(b) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => log::warn!("{}: pre-import backup not deleted: {e}", b.display()),
+                if let Err(e) = crate::fsx::remove_file_if_exists(b) {
+                    log::warn!("{}: pre-import backup not deleted: {e}", b.display());
                 }
             }
         }
@@ -608,7 +607,7 @@ static FREED: std::sync::Condvar = std::sync::Condvar::new();
 
 impl MemoryBudget {
     fn acquire(bytes: u64) -> Self {
-        let mut used = IN_USE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut used = IN_USE.lock_ok();
         while *used > 0 && *used + bytes > MEMORY_BUDGET {
             used = FREED.wait(used).unwrap_or_else(|e| e.into_inner());
         }
@@ -619,7 +618,7 @@ impl MemoryBudget {
 
 impl Drop for MemoryBudget {
     fn drop(&mut self) {
-        let mut used = IN_USE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut used = IN_USE.lock_ok();
         *used -= self.0;
         FREED.notify_all();
     }
@@ -782,7 +781,7 @@ fn import_items_dated(
     let mut dates: Vec<Option<ShotTime>> = vec![None; items.len()];
     // Added up: orphan recovery comes with the ones already discarded.
     progress.total += items.len();
-    let now = chrono::Utc::now().timestamp();
+    let now = crate::now_secs();
 
     let mut written = std::collections::HashSet::new();
     let mut repaired = std::collections::HashSet::new();
@@ -1633,7 +1632,7 @@ mod tests {
             0
         );
         // Marked damaged by a verification.
-        let now = chrono::Utc::now().timestamp();
+        let now = crate::now_secs();
         lib.db()
             .record_verify(&[(hash.clone(), Damage::Corrupt)], &[], now)
             .unwrap();

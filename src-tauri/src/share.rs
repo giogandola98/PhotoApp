@@ -20,6 +20,7 @@
 
 use crate::{blocking, AppState, R};
 use photocore::export::{ExportOptions, Folders, Format, Version};
+use photocore::sync::MutexExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Mutex;
@@ -52,7 +53,7 @@ fn share_format(a: &photocore::db::AssetDetail) -> Format {
 
 /// Prepares the file to share and returns its path.
 fn prepare(lib: &photocore::Library, id: i64) -> anyhow::Result<PathBuf> {
-    let _guard = PREPARING.lock().unwrap_or_else(|p| p.into_inner());
+    let _guard = PREPARING.lock_ok();
     let a = lib.asset(id)?;
     let format = share_format(&a);
     let root = lib.root.join("cache").join("share");

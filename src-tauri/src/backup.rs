@@ -18,6 +18,7 @@ use photobackup::connect::{self, SecretKind, Secrets};
 use photobackup::engine::Phase;
 use photobackup::secrecy::SecretString;
 use photobackup::{Destination, FsRemote, Layout, Options, Outcome, Remote, RunEnd, State};
+use photocore::sync::MutexExt;
 use photocore::{tr, Library};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -81,7 +82,7 @@ pub struct Scheduler {
 
 impl Scheduler {
     fn lock(&self) -> std::sync::MutexGuard<'_, Sched> {
-        self.inner.lock().unwrap_or_else(|p| p.into_inner())
+        self.inner.lock_ok()
     }
 
     /// Run of all destinations as soon as possible (after an import or the
@@ -499,13 +500,12 @@ fn run_one(
     }
     let _ = app.emit("backup-status", ());
     let cancel = job.cancel_flag();
-    let mut last: Option<Instant> = None;
+    let mut throttle = photocore::sync::Throttle::new(Duration::from_millis(500));
     let res = photobackup::run_with(lib, st, d, layout, remote, opts, &cancel, &mut |p| {
         if let Some(r) = state.backup.lock().running.as_mut() {
             r.progress = p.clone();
         }
-        if last.is_none_or(|t| t.elapsed() >= Duration::from_millis(500)) {
-            last = Some(Instant::now());
+        if throttle.ready() {
             let _ = app.emit(
                 "backup-progress",
                 ProgressEvent {
@@ -1068,7 +1068,7 @@ static PENDING: Mutex<PendingSlot> = Mutex::new(PendingSlot {
 });
 
 fn pending() -> std::sync::MutexGuard<'static, PendingSlot> {
-    PENDING.lock().unwrap_or_else(|p| p.into_inner())
+    PENDING.lock_ok()
 }
 
 /// Destination to restore from and, if it is a configured destination, the
@@ -1175,11 +1175,10 @@ pub async fn backup_restore_run(app: AppHandle, folder: String) -> R<RestoreDone
             picked.join("PhotoApp.photoapp")
         };
         let cancel = _job.cancel_flag();
-        let mut last: Option<Instant> = None;
+        let mut throttle = photocore::sync::Throttle::new(Duration::from_millis(250));
         let res =
             photobackup::restore::restore(remote.as_ref(), &src, &target, &cancel, &mut |p| {
-                if last.is_none_or(|t| t.elapsed() >= Duration::from_millis(250)) {
-                    last = Some(Instant::now());
+                if throttle.ready() {
                     let _ = app.emit("restore-progress", p.clone());
                 }
             });

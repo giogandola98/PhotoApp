@@ -733,7 +733,7 @@ pub fn import_apple_photos_with(
                 }
 
                 // Albums and folders, keeping the hierarchy.
-                let now = chrono::Utc::now().timestamp();
+                let now = crate::now_secs();
                 let mut album_map: HashMap<i64, i64> = HashMap::new();
                 let by_pk: HashMap<i64, &PAlbum> = albums.iter().map(|a| (a.pk, a)).collect();
                 // Folders first (by depth), then albums.

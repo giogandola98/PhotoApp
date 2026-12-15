@@ -140,9 +140,7 @@ pub struct State {
     conn: Connection,
 }
 
-pub fn now() -> i64 {
-    chrono::Utc::now().timestamp()
-}
+pub use photocore::now_secs as now;
 
 /// Path of `state.db` in the library.
 pub fn state_path(library_root: &Path) -> PathBuf {

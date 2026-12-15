@@ -7,6 +7,7 @@
 //! The models are not bundled with the app: they are downloaded when the user
 //! enables the feature (see [`MODELS`]).
 
+use crate::sync::MutexExt;
 use crate::tr;
 use std::path::Path;
 use std::sync::Arc;
@@ -54,7 +55,7 @@ pub fn models_ready(dir: &Path) -> bool {
             return false;
         };
         let stamp = (md.len(), md.modified().ok());
-        let mut cache = CHECKED.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cache = CHECKED.lock_ok();
         let cache = cache.get_or_insert_with(HashMap::new);
         if cache.get(&path) == Some(&stamp) {
             return true;

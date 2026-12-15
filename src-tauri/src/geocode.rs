@@ -5,6 +5,7 @@
 //! identifies the app, no search on every keystroke.
 
 use crate::{e, R};
+use photocore::sync::MutexExt;
 use photocore::tr;
 use serde::Serialize;
 use std::sync::{Mutex, OnceLock};
@@ -51,7 +52,7 @@ pub async fn geocode(query: String) -> R<Vec<Place>> {
     let q: String = q.chars().take(MAX_QUERY).collect();
     // One request at a time, one second apart.
     let wait = {
-        let mut last = LAST.lock().unwrap_or_else(|p| p.into_inner());
+        let mut last = LAST.lock_ok();
         let now = Instant::now();
         let next = last.map_or(now, |t| (t + Duration::from_secs(1)).max(now));
         if next - now > MAX_WAIT {

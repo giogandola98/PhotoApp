@@ -14,6 +14,7 @@ use photocore::applephotos::{self, AppleImportReport};
 use photocore::db::{Album, AssetDetail, Db, Filter, MapPoint, Stats};
 use photocore::i18n::{self, Lang};
 use photocore::import::{self, Progress};
+use photocore::sync::MutexExt;
 use photocore::tr;
 use photocore::Library;
 use serde::{Deserialize, Serialize};
@@ -125,16 +126,13 @@ struct ExportJob<'a>(&'a AppState);
 
 impl Drop for ExportJob<'_> {
     fn drop(&mut self) {
-        *self.0.export_job.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        *self.0.export_job.lock_ok() = None;
     }
 }
 
 impl AppState {
     fn exporting(&self) -> bool {
-        self.export_job
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .is_some()
+        self.export_job.lock_ok().is_some()
     }
 
     /// To open another library or restore a backup: nothing else must work
@@ -164,7 +162,7 @@ impl AppState {
     /// Starts an export with its cancellation (one at a time).
     fn begin_export(&self) -> R<(ExportJob<'_>, Arc<AtomicBool>)> {
         let cancel = {
-            let mut slot = self.export_job.lock().unwrap_or_else(|p| p.into_inner());
+            let mut slot = self.export_job.lock_ok();
             if slot.is_some() {
                 return Err(tr!(ExportRunning).into());
             }
@@ -198,7 +196,7 @@ impl AppState {
     /// "library cannot be opened" screen (see `offline_library`) and the UI
     /// switches to it ("library-offline" event).
     fn offline_after(&self, app: &AppHandle, err: &anyhow::Error) {
-        *self.open_error.lock().unwrap_or_else(|p| p.into_inner()) = Some(open_error_of(err));
+        *self.open_error.lock_ok() = Some(open_error_of(err));
         let _ = app.emit("library-offline", ());
     }
 
@@ -218,7 +216,7 @@ impl AppState {
             load_config(app).library.as_deref(),
             path,
         ) {
-            *self.open_error.lock().unwrap_or_else(|p| p.into_inner()) = err.map(open_error_of);
+            *self.open_error.lock_ok() = err.map(open_error_of);
         }
     }
 
@@ -233,7 +231,7 @@ impl AppState {
         if let Some(old) = old {
             retire(&old, &new_root);
         }
-        *self.open_error.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        *self.open_error.lock_ok() = None;
     }
 
     /// Removes the open library and waits until nobody else uses it
@@ -360,11 +358,7 @@ fn records_open_error(
     !lib_open && configured.is_some_and(|c| c == path)
 }
 
-pub(crate) fn now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64)
-}
+pub(crate) use photocore::now_secs as now;
 
 #[derive(Serialize)]
 struct LibraryInfo {
@@ -422,12 +416,7 @@ fn offline_library(app: AppHandle, state: State<'_, AppState>) -> Option<Offline
         return None;
     }
     let path = load_config(&app).library?;
-    let (error, kind) = state
-        .open_error
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .clone()
-        .unzip();
+    let (error, kind) = state.open_error.lock_ok().clone().unzip();
     Some(OfflineLibrary {
         path: path.display().to_string(),
         error,
@@ -1441,12 +1430,7 @@ async fn export_library(
 
 #[tauri::command]
 fn cancel_export(state: State<'_, AppState>) {
-    if let Some(c) = state
-        .export_job
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .as_ref()
-    {
+    if let Some(c) = state.export_job.lock_ok().as_ref() {
         c.store(true, Ordering::SeqCst);
     }
 }
@@ -1508,7 +1492,7 @@ async fn rebuild_library(
         let last = std::sync::Mutex::new(None::<std::time::Instant>);
         let emit = |phase: photocore::library::RebuildPhase, done: usize, total: usize| {
             // At most one event every 100 ms (plus the last of each phase).
-            let mut l = last.lock().unwrap_or_else(|p| p.into_inner());
+            let mut l = last.lock_ok();
             if done < total && done > 0 && l.is_some_and(|l| l.elapsed().as_millis() < 100) {
                 return;
             }
@@ -1664,8 +1648,7 @@ pub fn run() {
                         // not a generic "unreachable".
                         Err(err) => {
                             log::warn!("{}: library not opened: {err:#}", path.display());
-                            *state.open_error.lock().unwrap_or_else(|p| p.into_inner()) =
-                                Some(open_error_of(&err));
+                            *state.open_error.lock_ok() = Some(open_error_of(&err));
                         }
                     }
                 }

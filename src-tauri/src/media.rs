@@ -8,6 +8,7 @@
 //! - `media://localhost/face/<id>`   square crop of a face
 
 use crate::AppState;
+use photocore::sync::MutexExt;
 use photocore::tr;
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -234,7 +235,7 @@ pub fn submit(job: impl FnOnce() + Send + 'static) {
                 .name(format!("media-{i}"))
                 .spawn(move || loop {
                     let job = {
-                        let mut jobs = l.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut jobs = l.jobs.lock_ok();
                         loop {
                             if let Some(j) = jobs.pop() {
                                 break j;
@@ -251,10 +252,7 @@ pub fn submit(job: impl FnOnce() + Send + 'static) {
         }
         lifo
     });
-    pool.jobs
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push(Box::new(job));
+    pool.jobs.lock_ok().push(Box::new(job));
     pool.ready.notify_one();
 }
 

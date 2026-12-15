@@ -4,6 +4,7 @@
 use crate::{blocking, e, grid_response, now, with_db, with_reader, AppState, R};
 use photocore::db::{FaceInfo, Person};
 use photocore::faces::{self, FaceModels};
+use photocore::sync::MutexExt;
 use photocore::tr;
 use photocore::Library;
 use serde::Serialize;
@@ -191,7 +192,7 @@ pub fn start_scan(app: &AppHandle, lib: Arc<Library>) {
             let dir = app.path().app_data_dir()?.join("models");
             anyhow::ensure!(faces::models_ready(&dir), tr!(FaceModelsMissing));
             let models = {
-                let mut slot = state.faces_models.lock().unwrap_or_else(|p| p.into_inner());
+                let mut slot = state.faces_models.lock_ok();
                 match slot.as_ref() {
                     Some(m) => m.clone(),
                     None => {
@@ -201,12 +202,11 @@ pub fn start_scan(app: &AppHandle, lib: Arc<Library>) {
                     }
                 }
             };
-            // `None`: the first event goes out at once. (Subtracting from
-            // `Instant::now()` can panic on a freshly booted machine.)
-            let mut last: Option<std::time::Instant> = None;
+            // The first event goes out at once.
+            let mut throttle =
+                photocore::sync::Throttle::new(std::time::Duration::from_millis(500));
             lib.scan_faces(&models, &state.faces_cancel, &mut |done, total| {
-                if last.is_none_or(|l| l.elapsed().as_millis() >= 500) {
-                    last = Some(std::time::Instant::now());
+                if throttle.ready() {
                     let _ = app.emit(
                         "faces-progress",
                         FacesProgress {

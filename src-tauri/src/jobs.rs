@@ -12,6 +12,7 @@
 //! - only jobs with `confirm_quit` ask for confirmation on quit: the backup,
 //!   for example, resumes by itself at the next launch.
 
+use photocore::sync::MutexExt;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -76,7 +77,7 @@ impl JobGuard {
 
 impl Drop for JobGuard {
     fn drop(&mut self) {
-        let mut map = self.running.lock().unwrap_or_else(|p| p.into_inner());
+        let mut map = self.running.lock_ok();
         // Only if it is still this job (not one started later).
         if map
             .get(&self.kind)
@@ -89,7 +90,7 @@ impl Drop for JobGuard {
 
 impl JobRegistry {
     fn map(&self) -> std::sync::MutexGuard<'_, HashMap<JobKind, Arc<AtomicBool>>> {
-        self.running.lock().unwrap_or_else(|p| p.into_inner())
+        self.running.lock_ok()
     }
 
     /// Registers a job; `None` if one of the same kind already exists.

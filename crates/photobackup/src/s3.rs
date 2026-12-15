@@ -18,6 +18,7 @@ use age::secrecy::{ExposeSecret, SecretString};
 use anyhow::{bail, Context, Result};
 use base64::Engine as _;
 use md5::{Digest, Md5};
+use photocore::sync::MutexExt;
 use rusty_s3::{actions, Bucket, Credentials, S3Action, UrlStyle};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -613,8 +614,7 @@ impl Remote for S3Remote {
         };
         let sent = hashing.h.finalize().to_hex().to_string();
         self.written
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_ok()
             .insert(path.to_string(), (n, sent.clone(), etag));
         Ok((n, sent))
     }
@@ -622,8 +622,7 @@ impl Remote for S3Remote {
     fn verify(&self, path: &str, size: u64, sent: &str) -> Result<bool> {
         let expected = self
             .written
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_ok()
             .get(path)
             .filter(|(n, h, _)| *n == size && h == sent)
             .map(|(_, _, etag)| etag.clone());
@@ -671,10 +670,7 @@ impl Remote for S3Remote {
         let a = actions::DeleteObject::new(&self.bucket, Some(&self.creds), &key);
         let url = a.sign(SIGN_FOR);
         self.send(&|| self.client.delete(url.clone()), true)?;
-        self.written
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(path);
+        self.written.lock_ok().remove(path);
         Ok(())
     }
 }
