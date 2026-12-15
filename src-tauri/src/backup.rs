@@ -800,7 +800,7 @@ fn portable_file_name(name: &str) -> String {
     let s: String = name
         .chars()
         .map(|c| {
-            if photocore::export::forbidden_name_char(c) {
+            if photocore::fsx::forbidden_name_char(c) {
                 '-'
             } else {
                 c
@@ -1105,7 +1105,7 @@ fn restore_remote(
             None,
         )),
         Some(connect::S3) => {
-            // Taken, not cloned: only the SecretString keeps the key.
+            // Taken, not cloned: no plain copy stays in the request.
             let (_, remote, _) = s3_remote(req.s3.as_ref(), req.s3_secret.take())?;
             Ok((Arc::new(remote), None))
         }

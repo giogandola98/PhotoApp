@@ -17,7 +17,7 @@ export function selectField<T extends string>(options: readonly (readonly [T, st
   return h("select", { class: "dlg-input" }, ...options.map(([v, l]) => h("option", { value: v, selected: v === value }, l)));
 }
 
-/** Dialog password field; `autocomplete` says whether it is new or current. */
+/** Dialog password field; `autocomplete` says whether it is new or current, or `off` (no hint). */
 export function passwordInput(autocomplete: "new-password" | "current-password" | "off"): HTMLInputElement {
   return h("input", { class: "dlg-input", type: "password", autocomplete, spellcheck: false });
 }

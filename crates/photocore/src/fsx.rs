@@ -23,9 +23,28 @@ pub fn remove_dir_all_if_exists(path: &Path) -> io::Result<bool> {
     }
 }
 
+/// Character not allowed in a file name on some system (Windows forbids
+/// `/\:*?"<>|`; `/` separates paths everywhere) or that would hide in it
+/// (control characters).
+pub fn forbidden_name_char(c: char) -> bool {
+    c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forbidden_name_chars() {
+        for c in [
+            '/', '\\', ':', '*', '?', '"', '<', '>', '|', '\0', '\n', '\t', '\u{7f}',
+        ] {
+            assert!(forbidden_name_char(c), "{c:?}");
+        }
+        for c in ['a', 'Z', '0', '.', '-', '_', ' ', 'é', 'ж', '日'] {
+            assert!(!forbidden_name_char(c), "{c:?}");
+        }
+    }
 
     #[test]
     fn missing_is_not_an_error() {

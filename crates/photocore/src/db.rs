@@ -3240,6 +3240,25 @@ fn backup_to_with(
 mod tests {
     use super::*;
 
+    #[test]
+    fn free_stamp_skips_taken_seconds_in_order() {
+        let first = free_stamp(|_| false);
+        let taken = std::cell::RefCell::new(Vec::new());
+        // The first three candidates are taken: the fourth comes back,
+        // later than all of them.
+        let got = free_stamp(|s| {
+            let mut t = taken.borrow_mut();
+            t.push(s.to_string());
+            t.len() <= 3
+        });
+        let t = taken.into_inner();
+        assert_eq!(t.len(), 4);
+        assert!(t.windows(2).all(|w| w[0] < w[1]), "{t:?}");
+        assert_eq!(got, t[3]);
+        assert!(got.as_str() > first.as_str());
+        assert_eq!(got.len(), "YYYYMMDD-HHMMSS".len());
+    }
+
     impl Db {
         fn insert_blob_test(&self, hash: &str, codec: &str, orig: u64, stored: u64) -> Result<()> {
             self.insert_blob(hash, Codec::parse(codec)?, orig, stored, false)

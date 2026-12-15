@@ -257,13 +257,6 @@ pub fn export_library(
 /// of the most common file systems.
 const SAFE_NAME_MAX: usize = 200;
 
-/// Character not allowed in a file name on some system (Windows forbids
-/// `/\:*?"<>|`, every system the path separators) or that would hide in it
-/// (control characters).
-pub fn forbidden_name_char(c: char) -> bool {
-    c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
-}
-
 /// Safe name for a file or folder (no separators or ".."), valid on Windows
 /// too: no trailing spaces and dots, never a reserved name (`CON`, `NUL`,
 /// `COM1`, …, with or without extension: it becomes `_CON`), at most
@@ -271,7 +264,13 @@ pub fn forbidden_name_char(c: char) -> bool {
 fn safe(name: &str) -> String {
     let s: String = name
         .chars()
-        .map(|c| if forbidden_name_char(c) { '_' } else { c })
+        .map(|c| {
+            if crate::fsx::forbidden_name_char(c) {
+                '_'
+            } else {
+                c
+            }
+        })
         .collect();
     let trim = |s: &str| {
         s.trim_matches(|c: char| c.is_whitespace() || c == '.')
