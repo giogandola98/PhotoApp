@@ -302,7 +302,7 @@ export const api = {
   /** Opens a web address in the system browser. */
   openExternal: (url: string) => invoke<void>("open_external", { url }),
   /** Quit requested with a job in progress: ask for confirmation. */
-  onQuitRequested: (cb: () => void): Promise<UnlistenFn> => listen("quit-requested", () => cb()),
+  onQuitRequested: (cb: () => void): Promise<UnlistenFn> => listenVoid("quit-requested", cb),
   quitApp: () => invoke<void>("quit_app"),
   externalEditors: () => invoke<Editor[]>("external_editors"),
   openInEditor: (id: number, editor: string) => invoke<void>("open_in_editor", { id, editor }),
@@ -331,11 +331,11 @@ export const api = {
   backupCancel: () => invoke<void>("backup_cancel"),
   onBackupProgress: (cb: (p: BackupProgress) => void): Promise<UnlistenFn> => listen<BackupProgress>("backup-progress", (e) => cb(e.payload)),
   /** Destination status changed (run started or finished, disk connected…). */
-  onBackupStatus: (cb: () => void): Promise<UnlistenFn> => listen("backup-status", () => cb()),
+  onBackupStatus: (cb: () => void): Promise<UnlistenFn> => listenVoid("backup-status", cb),
   facesStatus: () => invoke<FacesStatus>("faces_status"),
   facesEnable: (enabled: boolean) => invoke<void>("faces_enable", { enabled }),
   /** The library could not be reopened: switch to the "cannot open" screen. */
-  onLibraryOffline: (cb: () => void): Promise<UnlistenFn> => listen("library-offline", () => cb()),
+  onLibraryOffline: (cb: () => void): Promise<UnlistenFn> => listenVoid("library-offline", cb),
   onFacesProgress: (cb: (p: FacesProgress) => void): Promise<UnlistenFn> => listen<FacesProgress>("faces-progress", (e) => cb(e.payload)),
   persons: () => invoke<Person[]>("persons"),
   personGrid: (id: number) => invoke<unknown>("person_grid", { id }).then(GridData.from),
@@ -409,23 +409,23 @@ export function formatBytes(n: number): string {
 export const fmtCoords = (lat: number, lon: number) =>
   `${fmtDec(lat, 5)}${fmtDec(0.5, 1).includes(",") ? "; " : ", "}${fmtDec(lon, 5)}`;
 
-/** taken_at is "naive" local time in seconds: formatted as UTC so it does not shift. */
-function dateOf(ts: number): Date {
-  return new Date(ts * 1000);
+/**
+ * Formatter of an instant in seconds, created on first use (after
+ * initLang(), in the active language). taken_at is "naive" local time:
+ * pass `timeZone: "UTC"` so it does not shift; without it, local time.
+ */
+export function lazyDateFmt(opts: Intl.DateTimeFormatOptions): (ts: number) => string {
+  let f: Intl.DateTimeFormat | undefined;
+  return (ts) => (f ??= new Intl.DateTimeFormat(locale, opts)).format(new Date(ts * 1000));
 }
-// Formatters created on first use, after initLang(), in the active language.
-let monthFmt: Intl.DateTimeFormat | undefined;
-let fullFmt: Intl.DateTimeFormat | undefined;
-let shortFmt: Intl.DateTimeFormat | undefined;
 let decFmt: Intl.NumberFormat | undefined;
 const cap = (s: string) => s.charAt(0).toLocaleUpperCase(locale) + s.slice(1);
-export const fmtMonth = (ts: number) =>
-  cap((monthFmt ??= new Intl.DateTimeFormat(locale, { month: "long", year: "numeric", timeZone: "UTC" })).format(dateOf(ts)));
-export const fmtFull = (ts: number) =>
-  cap((fullFmt ??= new Intl.DateTimeFormat(locale, { weekday: "long", day: "numeric", month: "long", year: "numeric", hour: "2-digit", minute: "2-digit", timeZone: "UTC" })).format(dateOf(ts)));
+const monthFmt = lazyDateFmt({ month: "long", year: "numeric", timeZone: "UTC" });
+const fullFmt = lazyDateFmt({ weekday: "long", day: "numeric", month: "long", year: "numeric", hour: "2-digit", minute: "2-digit", timeZone: "UTC" });
+export const fmtMonth = (ts: number) => cap(monthFmt(ts));
+export const fmtFull = (ts: number) => cap(fullFmt(ts));
 /** Short date and time (e.g. backup list). */
-export const fmtShortDate = (ts: number) =>
-  (shortFmt ??= new Intl.DateTimeFormat(locale, { dateStyle: "short", timeStyle: "short", timeZone: "UTC" })).format(dateOf(ts));
+export const fmtShortDate = lazyDateFmt({ dateStyle: "short", timeStyle: "short", timeZone: "UTC" });
 /** Date for a text field: "YYYY-MM-DD HH:MM". */
 export const fmtInputDate = (ts: number) => new Date(ts * 1000).toISOString().slice(0, 16).replace("T", " ");
 /** Parses "YYYY-MM-DD[ HH:MM[:SS]]" as "naive" local time (seconds); `null` if not a valid date. */
@@ -462,6 +462,11 @@ export function fmtDuration(ms: number): string {
  */
 export function keyCode(e: KeyboardEvent): string {
   return /^[a-z]$/i.test(e.key) ? `Key${e.key.toUpperCase()}` : e.code;
+}
+
+/** Listens to a payload-less event: `cb` gets no arguments. */
+function listenVoid(event: string, cb: () => void): Promise<UnlistenFn> {
+  return listen(event, () => cb());
 }
 
 /** Small helper to create DOM elements. */

@@ -188,7 +188,13 @@ fn md5_b64(data: &[u8]) -> (String, [u8; 16]) {
 }
 
 fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
+    use std::fmt::Write;
+    let mut s = String::with_capacity(b.len() * 2);
+    for x in b {
+        // Writing to a String cannot fail.
+        let _ = write!(s, "{x:02x}");
+    }
+    s
 }
 
 /// Reads up to `buf.len()` bytes (fewer only at the end of `src`).
@@ -206,12 +212,23 @@ fn read_full(src: &mut dyn Read, buf: &mut Vec<u8>, max: usize) -> Result<()> {
     Ok(())
 }
 
+/// Installs the process-wide rustls crypto provider (`ring`, the one the
+/// updater plugin uses too) for every TLS client: S3, updates, face model
+/// downloads. Idempotent: once a provider is installed, later calls change
+/// nothing.
+pub fn install_crypto() {
+    // `ring::default_provider` is deprecated since rustls 0.23.48 (no
+    // post-quantum key exchange); it stays the provider built in (the `ring`
+    // feature) until the switch to another one.
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
 impl S3Remote {
     pub fn new(cfg: &S3Config, secret: &SecretString) -> Result<Self> {
-        // The rustls crypto provider: the same as the app's (which installs
-        // it at startup), here also for the tests and the command-line tool.
-        #[allow(deprecated)]
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        // The app installs it at startup; here also for the tests and the
+        // command-line tool.
+        install_crypto();
         let endpoint: url::Url = cfg.endpoint.trim().parse().context("invalid S3 address")?;
         match endpoint.scheme() {
             "https" => {}

@@ -6,6 +6,7 @@ import { dialog } from "./dialog";
 import { errorText } from "./errors";
 import { t, type Key } from "./i18n";
 import { askDate } from "./dates";
+import { noop } from "./util";
 import { GlRenderer, DEFAULT_ADJ, FULL_CROP, SLIDERS, AUTO_KEYS, parseAdj, isIdentity, cloneAdj, type Adjustments } from "./editor";
 
 /** What changed in an item while it was open (to update the grid). */
@@ -107,7 +108,7 @@ export class Viewer {
     window.addEventListener("keydown", (e) => this.onKey(e), true);
     window.addEventListener("resize", () => this.placeCropBox());
     this.setupZoom();
-    api.externalEditors().then((e) => (this.editors = e)).catch(() => {});
+    api.externalEditors().then((e) => (this.editors = e)).catch(noop);
   }
 
   get isOpen() { return !this.el.classList.contains("hidden"); }
@@ -443,7 +444,7 @@ export class Viewer {
           else if (f.person_id !== null && !f.name) await api.namePerson(f.person_id, n);
           else await api.setFacePerson(f.id, null, n);
           this.mark(id, "other");
-        } catch (e) { void dialog.alert(t("common.opFailed"), errorText(e)); }
+        } catch (e) { void dialog.fail(t("common.opFailed"), e); }
         this.renderFaces(id, box);
       });
       return chip;
@@ -463,7 +464,7 @@ export class Viewer {
         const ti = title.value.trim() || null, c = caption.value.trim() || null;
         if (ti === (a.title ?? null) && c === (a.caption ?? null)) return;
         try { await api.setText(a.id, ti, c); a.title = ti; a.caption = c; this.mark(a.id, "other"); }
-        catch (e) { void dialog.alert(t("info.saveFailed"), errorText(e)); }
+        catch (e) { void dialog.fail(t("info.saveFailed"), e); }
       };
       title.addEventListener("change", saveText);
       caption.addEventListener("change", saveText);
@@ -510,7 +511,7 @@ export class Viewer {
         // Version edited in Apple Photos: can switch back to the original (and vice versa).
         const showingEdit = a.edited_hash !== null;
         geo.append(h("button", { class: "btn", onclick: async () => {
-          try { await api.setUseOriginal(a.id, showingEdit); } catch (e) { void dialog.alert(t("common.opFailed"), errorText(e)); return; }
+          try { await api.setUseOriginal(a.id, showingEdit); } catch (e) { void dialog.fail(t("common.opFailed"), e); return; }
           this.mark(a.id, "edit");
           this.invalidate(a.id);
           this.load();
@@ -593,7 +594,7 @@ export class Viewer {
     if (this.editors.length) {
       const ext = h("div", { class: "side-actions" });
       for (const ed of this.editors) {
-        ext.append(h("button", { class: "btn", onclick: () => api.openInEditor(a.id, ed.id).catch((e) => dialog.alert(t("edit.openFailed", { name: ed.name }), errorText(e))) }, t("edit.openIn", { name: ed.name })));
+        ext.append(h("button", { class: "btn", onclick: () => api.openInEditor(a.id, ed.id).catch((e) => dialog.fail(t("edit.openFailed", { name: ed.name }), e)) }, t("edit.openIn", { name: ed.name })));
       }
       panel.append(h("h4", {}, t("edit.external")), ext);
     } else if (a.kind === "raw") {
@@ -837,7 +838,7 @@ export class Viewer {
       this.announce("");
       if (this.cur !== a) return;
       this.renderAutoSide();
-      await dialog.alert(t("edit.autoFailed"), errorText(e));
+      await dialog.fail(t("edit.autoFailed"), e);
       this.side.querySelector<HTMLElement>(".auto-btn")?.focus();
       return;
     }
@@ -885,7 +886,7 @@ export class Viewer {
     try {
       await api.setAdjustments(a.id, json);
     } catch (e) {
-      await dialog.alert(t("edit.saveFailed"), errorText(e));
+      await dialog.fail(t("edit.saveFailed"), e);
       return false;
     }
     a.adjustments = json;
@@ -899,7 +900,7 @@ export class Viewer {
     const r = await pickLocation(a.lat, a.lon);
     if (r === null) return;
     const [lat, lon] = r === "remove" ? [null, null] : r;
-    try { await api.setLocation([a.id], lat, lon); } catch (e) { void dialog.alert(t("info.locationFailed"), errorText(e)); return; }
+    try { await api.setLocation([a.id], lat, lon); } catch (e) { void dialog.fail(t("info.locationFailed"), e); return; }
     a.lat = lat; a.lon = lon;
     this.mark(a.id, "other");
     this.renderSide();
@@ -909,7 +910,7 @@ export class Viewer {
     const a = this.cur!;
     const ts = await askDate(a.taken_at);
     if (ts === null) return;
-    try { await api.setTakenAt([a.id], ts); } catch (e) { void dialog.alert(t("date.saveFailed"), errorText(e)); return; }
+    try { await api.setTakenAt([a.id], ts); } catch (e) { void dialog.fail(t("date.saveFailed"), e); return; }
     a.taken_at = ts;
     this.mark(a.id, "date");
     if (this.cur !== a) return;
@@ -938,7 +939,7 @@ export class Viewer {
     } catch (e) {
       a.favorite = !a.favorite;
       paint();
-      void dialog.alert(t("v.favFailed"), errorText(e));
+      void dialog.fail(t("v.favFailed"), e);
     }
   }
 
@@ -957,7 +958,7 @@ export class Viewer {
       const r = this.shareBtn.getBoundingClientRect();
       await api.shareAsset(a.id, { x: r.left, y: r.top, w: r.width, h: r.height });
     } catch (e) {
-      void dialog.alert(t("common.opFailed"), errorText(e));
+      void dialog.fail(t("common.opFailed"), e);
     } finally {
       this.sharing = false;
       this.shareBtn.removeAttribute("aria-busy");
@@ -969,7 +970,7 @@ export class Viewer {
     const a = this.cur;
     if (!a || this.inTrash || this.trashing) return;
     this.trashing = true;
-    try { await api.trash([a.id]); } catch (e) { void dialog.alert(t("v.deleteFailed"), errorText(e)); return; } finally { this.trashing = false; }
+    try { await api.trash([a.id]); } catch (e) { void dialog.fail(t("v.deleteFailed"), e); return; } finally { this.trashing = false; }
     this.mark(a.id, "trash");
     this.invalidate(a.id);
     // Meanwhile the user may have moved on: remove by id.

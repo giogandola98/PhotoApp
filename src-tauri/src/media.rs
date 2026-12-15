@@ -8,7 +8,7 @@
 //! - `media://localhost/face/<id>`   square crop of a face
 
 use crate::AppState;
-use photocore::sync::MutexExt;
+use photocore::sync::{guarded, CondvarExt, MutexExt};
 use photocore::tr;
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -75,12 +75,11 @@ fn allowed_origin(req: &Request<Vec<u8>>) -> Option<header::HeaderValue> {
 
 pub fn handle(app: &AppHandle, req: &Request<Vec<u8>>) -> Response<Vec<u8>> {
     // A panic in a request (odd file, decoder) must not close the app.
-    let mut r =
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle_inner(app, req))) {
-            Ok(Ok(r)) => r,
-            Ok(Err(err)) => status(StatusCode::INTERNAL_SERVER_ERROR, &format!("{err:#}")),
-            Err(_) => status(StatusCode::INTERNAL_SERVER_ERROR, tr!(InternalError)),
-        };
+    // A panic becomes the translated "internal error", shown as-is.
+    let mut r = match guarded(|| handle_inner(app, req)) {
+        Ok(r) => r,
+        Err(err) => status(StatusCode::INTERNAL_SERVER_ERROR, &format!("{err:#}")),
+    };
     // The response varies with the origin: the webview cache must not reuse
     // the one without permission for a request that asks for it.
     r.headers_mut()
@@ -240,7 +239,7 @@ pub fn submit(job: impl FnOnce() + Send + 'static) {
                             if let Some(j) = jobs.pop() {
                                 break j;
                             }
-                            jobs = l.ready.wait(jobs).unwrap_or_else(|e| e.into_inner());
+                            jobs = l.ready.wait_ok(jobs);
                         }
                     };
                     // A panic must not kill the thread (handle already has its

@@ -5,7 +5,7 @@
 use crate::db::AssetDetail;
 use crate::edits::{self, Adjustments};
 use crate::library::Library;
-use crate::sync::MutexExt;
+use crate::sync::{guarded, MutexExt};
 use crate::tr;
 use anyhow::Result;
 use image::DynamicImage;
@@ -158,10 +158,7 @@ pub fn export(
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            plan_one(lib, id, dest, opts, &reserved)
-        }))
-        .unwrap_or_else(|_| Err(anyhow::anyhow!(tr!(InternalError))));
+        let r = guarded(|| plan_one(lib, id, dest, opts, &reserved));
         match r {
             Ok(plan) => plans.push(plan),
             Err(err) => {
@@ -192,10 +189,7 @@ pub fn export(
             if cancel.load(Ordering::Relaxed) {
                 return;
             }
-            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                write_one(lib, plan, opts)
-            }))
-            .unwrap_or_else(|_| Err(anyhow::anyhow!(tr!(InternalError))));
+            let res = guarded(|| write_one(lib, plan, opts));
             let mut g = state.lock_ok();
             let (p, report, last) = &mut *g;
             match res {
@@ -263,6 +257,13 @@ pub fn export_library(
 /// of the most common file systems.
 const SAFE_NAME_MAX: usize = 200;
 
+/// Character not allowed in a file name on some system (Windows forbids
+/// `/\:*?"<>|`, every system the path separators) or that would hide in it
+/// (control characters).
+pub fn forbidden_name_char(c: char) -> bool {
+    c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+}
+
 /// Safe name for a file or folder (no separators or ".."), valid on Windows
 /// too: no trailing spaces and dots, never a reserved name (`CON`, `NUL`,
 /// `COM1`, …, with or without extension: it becomes `_CON`), at most
@@ -270,13 +271,7 @@ const SAFE_NAME_MAX: usize = 200;
 fn safe(name: &str) -> String {
     let s: String = name
         .chars()
-        .map(|c| {
-            if c.is_control() || r#"/\:*?"<>|"#.contains(c) {
-                '_'
-            } else {
-                c
-            }
-        })
+        .map(|c| if forbidden_name_char(c) { '_' } else { c })
         .collect();
     let trim = |s: &str| {
         s.trim_matches(|c: char| c.is_whitespace() || c == '.')

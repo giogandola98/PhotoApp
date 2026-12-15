@@ -89,10 +89,7 @@ fn prepare(lib: &photocore::Library, id: i64) -> anyhow::Result<PathBuf> {
         }
     }
     // One subfolder per share: the export never overwrites.
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
+    let stamp = photocore::now_millis();
     let dest = root.join(format!("{id}-{stamp}"));
     std::fs::create_dir_all(&dest)?;
     let opts = ExportOptions {

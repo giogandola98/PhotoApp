@@ -71,22 +71,9 @@ pub fn check_rel(path: &str) -> Result<()> {
     Ok(())
 }
 
-/// Copies `src` into `out`, computing the BLAKE3 of what goes through.
-pub(crate) fn pump(src: &mut dyn Read, out: &mut dyn Write) -> Result<(u64, String)> {
-    let mut h = blake3::Hasher::new();
-    let mut buf = vec![0u8; CHUNK];
-    let mut n = 0u64;
-    loop {
-        let k = src.read(&mut buf)?;
-        if k == 0 {
-            break;
-        }
-        h.update(&buf[..k]);
-        out.write_all(&buf[..k])?;
-        n += k as u64;
-    }
-    Ok((n, h.finalize().to_hex().to_string()))
-}
+/// Copies `src` into `out` (1 MiB buffer), computing the BLAKE3 of what goes
+/// through: the same routine the originals store uses.
+pub(crate) use photocore::store::hash_copy as pump;
 
 /// Local folder: external disk, mounted network volume, OneDrive/Dropbox/
 /// iCloud folder. `root` is the backup folder

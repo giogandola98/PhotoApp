@@ -24,9 +24,15 @@ pub fn browser_native(ext: &str) -> bool {
     matches!(ext, "jpg" | "jpeg" | "png" | "webp" | "gif")
 }
 
-pub(crate) fn orientation_from_exif(o: Option<u16>) -> image::metadata::Orientation {
+fn orientation_from_exif(o: Option<u16>) -> image::metadata::Orientation {
     o.and_then(|v| image::metadata::Orientation::from_exif(v as u8))
         .unwrap_or(image::metadata::Orientation::NoTransforms)
+}
+
+/// Rotates/mirrors `img` as the EXIF orientation `o` says (none or an
+/// invalid value: unchanged).
+pub(crate) fn apply_exif_orientation(img: &mut DynamicImage, o: Option<u16>) {
+    img.apply_orientation(orientation_from_exif(o));
 }
 
 fn decode_with_image(path: &Path) -> Result<DynamicImage> {
@@ -89,7 +95,7 @@ fn decode_jpeg_scaled(path: &Path, max: u32, orientation: Option<u16>) -> Result
     // Orientation from the file's own EXIF (as the `image` decoder does): if
     // the caller already read it, the EXIF is not parsed a second time.
     let o = orientation.or_else(|| crate::meta::read(path, Kind::Image).orientation);
-    img.apply_orientation(orientation_from_exif(o));
+    apply_exif_orientation(&mut img, o);
     Ok(img)
 }
 
@@ -212,7 +218,7 @@ fn decode_raw(path: &Path, ext: &str, orientation: Option<u16>, want: u32) -> Re
         match cr3_preview(path, want) {
             Ok(Some(i)) if long(&i) >= enough => {
                 let mut i = i;
-                i.apply_orientation(orientation_from_exif(orientation));
+                apply_exif_orientation(&mut i, orientation);
                 return Ok(i);
             }
             Ok(i) => img = i,
@@ -247,7 +253,7 @@ fn decode_raw(path: &Path, ext: &str, orientation: Option<u16>, want: u32) -> Re
         Some(i) => i,
         None => develop_raw(path)?,
     };
-    img.apply_orientation(orientation_from_exif(orientation));
+    apply_exif_orientation(&mut img, orientation);
     Ok(img)
 }
 

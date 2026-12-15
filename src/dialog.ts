@@ -3,6 +3,7 @@
 // All go through `custom()`: same keys (Esc cancels, Enter confirms,
 // Tab stays inside the dialog) and focus returns where it was on close.
 import { h } from "./api";
+import { errorText } from "./errors";
 import { t } from "./i18n";
 
 interface DialogButton<T> { label: string; value: T; primary?: boolean; danger?: boolean }
@@ -138,6 +139,8 @@ export const dialog = {
     custom<number>({ title, message, buttons: buttons.map((b, i) => ({ ...b, value: i })), cancel: -1 }),
   /** Informational message. */
   alert: (title: string, message?: string) => show({ title, message, cancel: false }).then(() => undefined),
+  /** Reports a failed operation: `title` and the error's text (without its code). */
+  fail: (title: string, e: unknown) => dialog.alert(title, errorText(e)),
   /** Yes/no confirmation. */
   confirm: async (title: string, message?: string, ok?: string, danger = false) =>
     (await show({ title, message, ok, danger })) !== null,

@@ -19,7 +19,7 @@ use crate::faces::{self, FaceModels};
 use crate::import::Progress;
 use crate::meta::Kind;
 use crate::store::{BlobStore, Codec, Damage};
-use crate::sync::MutexExt;
+use crate::sync::{guarded, MutexExt, RwLockExt};
 use crate::thumbs;
 use crate::tr;
 use anyhow::{anyhow, Context, Result};
@@ -468,7 +468,7 @@ impl Library {
     /// To hold while reading originals outside an import (backup copy): no
     /// permanent deletion removes them in the meantime.
     pub fn store_read_guard(&self) -> RwLockReadGuard<'_, ()> {
-        self.store_gate.read().unwrap_or_else(|e| e.into_inner())
+        self.store_gate.read_ok()
     }
 
     /// Automatic backup of the **catalog only** (`library.db`, copied with
@@ -689,7 +689,7 @@ impl Library {
 
     /// To hold for the whole write of an import batch.
     pub(crate) fn import_guard(&self) -> RwLockReadGuard<'_, ()> {
-        self.store_gate.read().unwrap_or_else(|e| e.into_inner())
+        self.store_gate.read_ok()
     }
 
     /// Exclusive access to the originals store: no import batch is halfway
@@ -697,7 +697,7 @@ impl Library {
     /// Needed to delete originals (see
     /// [`delete_blob_if_unreferenced`](Self::delete_blob_if_unreferenced)).
     pub(crate) fn store_exclusive(&self) -> RwLockWriteGuard<'_, ()> {
-        self.store_gate.write().unwrap_or_else(|e| e.into_inner())
+        self.store_gate.write_ok()
     }
 
     /// The only place where a file is deleted from `originals/`. With the
@@ -1293,7 +1293,7 @@ impl Library {
         if kind == Kind::Raw {
             match thumbs::develop_raw(&m.path) {
                 Ok(mut img) => {
-                    img.apply_orientation(thumbs::orientation_from_exif(orientation));
+                    thumbs::apply_exif_orientation(&mut img, orientation);
                     return Ok(img);
                 }
                 // The embedded preview is used instead: smaller, but a photo.
@@ -1732,43 +1732,31 @@ impl Library {
             text.push('\n');
         }
         let db = self.reader();
+        // One line per file: names, hashes and messages without newlines or
+        // characters that disguise the text (see `escape_controls`).
+        let esc = crate::logging::escape_controls;
+        let line = |h: &str, detail: Option<&str>| {
+            let name = db.name_for_hash(h).unwrap_or_else(|_| short_hash(h));
+            match detail {
+                None => format!("{}  ({})\n", esc(&name), esc(h)),
+                Some(d) => format!("{}  ({}): {}\n", esc(&name), esc(h), esc(d)),
+            }
+        };
         if !rep.corrupt.is_empty() {
             text.push_str(&format!("\n{}\n", tr!(VerifyLogCorrupt)));
-            // One line per file: names, hashes and messages without newlines
-            // or characters that disguise the text (see `escape_controls`).
-            let esc = crate::logging::escape_controls;
             for h in &rep.corrupt {
-                let name = db.name_for_hash(h).unwrap_or_else(|_| short_hash(h));
-                text.push_str(&format!("{}  ({})\n", esc(&name), esc(h)));
+                text.push_str(&line(h, None));
             }
         }
         if !rep.unreadable.is_empty() {
             text.push_str(&format!("\n{}\n", tr!(VerifyLogUnreadable)));
-            let esc = crate::logging::escape_controls;
             for (h, e) in &rep.unreadable {
-                let name = db.name_for_hash(h).unwrap_or_else(|_| short_hash(h));
-                text.push_str(&format!(
-                    "{}  ({}): {}\n",
-                    esc(&name),
-                    esc(h),
-                    esc(&e.to_string())
-                ));
+                text.push_str(&line(h, Some(e)));
             }
         }
         drop(db);
         crate::logging::write_private(&path, text.as_bytes())?;
-        let mut logs: Vec<_> = std::fs::read_dir(&dir)?
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| {
-                p.file_name()
-                    .is_some_and(|n| n.to_string_lossy().starts_with("verify-"))
-            })
-            .collect();
-        logs.sort();
-        while logs.len() > 50 {
-            let _ = std::fs::remove_file(logs.remove(0));
-        }
+        crate::logging::prune_prefix(&dir, "verify-", 50)?;
         Ok(path)
     }
 
@@ -1852,10 +1840,7 @@ impl Library {
                         if cancel.load(Ordering::Relaxed) || self.is_closed() {
                             return (id, None);
                         }
-                        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            self.analyze_faces(id, models)
-                        }))
-                        .unwrap_or_else(|_| Err(anyhow!(tr!(InternalError))));
+                        let r = guarded(|| self.analyze_faces(id, models));
                         (id, Some(r))
                     })
                     .collect()
@@ -2248,10 +2233,7 @@ impl Library {
                 if cancel.load(Ordering::Relaxed) {
                     return;
                 }
-                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    self.regenerate_caches(id)
-                }))
-                .unwrap_or_else(|_| Err(anyhow!(tr!(InternalError))));
+                let r = guarded(|| self.regenerate_caches(id));
                 if let Err(err) = r {
                     log::warn!("cache of item {id} not regenerated: {err:#}");
                 }
@@ -2342,9 +2324,7 @@ impl Library {
         let codec = Codec::parse(&a.codec)?;
         if codec == Codec::Raw {
             // `std::fs::copy` clones only to a file that does not exist yet.
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos());
+            let nanos = crate::now_nanos();
             let tmp = dir.join(format!(".tmp-edit-{}-{nanos}", std::process::id()));
             let res = (|| -> Result<()> {
                 std::fs::copy(self.store.path_for(&a.hash), &tmp)?;
@@ -2797,20 +2777,15 @@ impl AsideCopy {
         if !self.files.iter().any(|(ext, _)| ext.is_empty()) {
             anyhow::bail!(tr!(BackupNotCatalog));
         }
-        let mut when = chrono::Local::now();
-        let base = loop {
-            let stamp = when.format("%Y%m%d-%H%M%S");
-            let base = dir.join(format!("library-{stamp}-{DAMAGED_LABEL}.db"));
-            let taken = ["", "-wal", "-shm"].iter().any(|ext| {
+        let name = |stamp: &str| dir.join(format!("library-{stamp}-{DAMAGED_LABEL}.db"));
+        let base = name(&crate::db::free_stamp(|stamp| {
+            let base = name(stamp);
+            ["", "-wal", "-shm"].iter().any(|ext| {
                 let mut n = base.clone().into_os_string();
                 n.push(ext);
                 PathBuf::from(n).exists()
-            });
-            if !taken {
-                break base;
-            }
-            when += chrono::Duration::seconds(1);
-        };
+            })
+        }));
         let files = std::mem::take(&mut self.files);
         let mut done: Vec<PathBuf> = Vec::new();
         // WAL and index first, the catalog last: a listed "damaged"
@@ -2931,11 +2906,7 @@ const LOCK_PID_MAX: usize = 10;
 /// the text ends up in messages and in the log.
 fn printable(s: &str, max: usize) -> String {
     s.chars()
-        .filter(|c| {
-            !c.is_control()
-                && !matches!(c, '\u{2028}' | '\u{2029}' | '\u{85}')
-                && !crate::logging::is_invisible_format(*c)
-        })
+        .filter(|&c| !crate::logging::needs_escape(c))
         .take(max)
         .collect()
 }

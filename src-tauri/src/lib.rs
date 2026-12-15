@@ -14,7 +14,7 @@ use photocore::applephotos::{self, AppleImportReport};
 use photocore::db::{Album, AssetDetail, Db, Filter, MapPoint, Stats};
 use photocore::i18n::{self, Lang};
 use photocore::import::{self, Progress};
-use photocore::sync::MutexExt;
+use photocore::sync::{MutexExt, RwLockExt};
 use photocore::tr;
 use photocore::Library;
 use serde::{Deserialize, Serialize};
@@ -187,7 +187,7 @@ impl AppState {
     }
 
     fn lib_opt(&self) -> Option<Arc<Library>> {
-        self.lib.read().unwrap_or_else(|p| p.into_inner()).clone()
+        self.lib.read_ok().clone()
     }
     pub fn lib(&self) -> R<Arc<Library>> {
         self.lib_opt().ok_or_else(|| tr!(NoLibraryOpen).to_string())
@@ -223,11 +223,7 @@ impl AppState {
     fn set_lib(&self, lib: Library) {
         // The previous library no longer works in the background.
         let new_root = lib.root.clone();
-        let old = self
-            .lib
-            .write()
-            .unwrap_or_else(|p| p.into_inner())
-            .replace(Arc::new(lib));
+        let old = self.lib.write_ok().replace(Arc::new(lib));
         if let Some(old) = old {
             retire(&old, &new_root);
         }
@@ -241,7 +237,7 @@ impl AppState {
     /// Blocking. If someone still holds it, it is put back in place
     /// (reopened) and false is returned.
     fn close_lib(&self, app: &AppHandle, timeout: std::time::Duration) -> bool {
-        let Some(old) = self.lib.write().unwrap_or_else(|p| p.into_inner()).take() else {
+        let Some(old) = self.lib.write_ok().take() else {
             return true;
         };
         old.close();
@@ -1574,10 +1570,8 @@ fn app_lang() -> &'static str {
 pub fn run() {
     photocore::logging::init();
     i18n::set_lang(detect_lang());
-    // TLS for downloads (updates and face models): the same provider the
-    // updater plugin uses.
-    #[allow(deprecated)]
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    // TLS for downloads (updates and face models) and S3 backups.
+    photobackup::s3::install_crypto();
     let builder = tauri::Builder::default();
     // Native menu bar with items in the UI language (Tauri's default one is
     // English only). App items reach the UI as "menu-action" with their id.

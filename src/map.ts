@@ -10,6 +10,7 @@ import { api, media, h, fmtCoords, type GeoPlace, type MapPoint } from "./api";
 import { errorText } from "./errors";
 import { dialog } from "./dialog";
 import { t } from "./i18n";
+import { debounce, noop } from "./util";
 
 const STYLE = "https://tiles.openfreemap.org/styles/liberty";
 const CLUSTER_MAX_ZOOM = 17;   // beyond this, clusters open as a list of photos
@@ -25,7 +26,7 @@ export class PhotoMap {
   private vers = new Map<number, number>();
   private verQueue = new Map<number, HTMLImageElement[]>();
   private verTimer = 0;
-  private syncTimer = 0;
+  private syncTimer = debounce(() => this.syncMarkers(), 60);
   private epoch = media.epoch;
   onOpenIds: (ids: number[], title: string) => void = () => {};
 
@@ -49,7 +50,7 @@ export class PhotoMap {
 
   /** Frees the map (WebGL, tiles in memory); `show()` recreates it. */
   destroy() {
-    clearTimeout(this.syncTimer);
+    this.syncTimer.cancel();
     this.clearMarkers();
     this.map?.remove();
     this.map = undefined;
@@ -111,8 +112,7 @@ export class PhotoMap {
 
   /** Events arrive in bursts: markers update only once. */
   private syncSoon() {
-    clearTimeout(this.syncTimer);
-    this.syncTimer = window.setTimeout(() => this.syncMarkers(), 60);
+    this.syncTimer.call();
   }
 
   private geojson(): FeatureCollection {
@@ -176,7 +176,7 @@ export class PhotoMap {
       src.getClusterLeaves(p.cluster_id, 1, 0).then((leaves) => {
         const id = leaves[0]?.properties?.id;
         if (id) this.setThumb(img, Number(id));
-      }).catch(() => {});
+      }).catch(noop);
       // All photos of the cluster, shown in the grid.
       // The cluster queries can fail (source replaced while the map
       // refreshes): the click then does nothing, without an unhandled rejection.

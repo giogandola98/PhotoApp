@@ -29,7 +29,6 @@ tauri-plugin-single-instance = "2"
 tauri-plugin-updater = "2"
 # Face model downloads (the same libraries the updater already uses).
 reqwest = { version = "0.13", default-features = false, features = ["stream", "rustls-no-provider", "system-proxy"] }
-rustls = { version = "0.23", default-features = false, features = ["ring"] }
 futures-util = "0.3"
 sys-locale = "0.3"
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }

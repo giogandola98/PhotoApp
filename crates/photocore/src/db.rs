@@ -3147,6 +3147,20 @@ enum BackupKind {
     Migration,
 }
 
+/// First local timestamp (`YYYYMMDD-HHMMSS`), from now on, for which
+/// `is_taken` is false: on a clash it moves to the next second, so names built
+/// from it never overwrite each other and stay in time order.
+pub(crate) fn free_stamp(is_taken: impl Fn(&str) -> bool) -> String {
+    let mut when = chrono::Local::now();
+    loop {
+        let stamp = when.format("%Y%m%d-%H%M%S").to_string();
+        if !is_taken(&stamp) {
+            return stamp;
+        }
+        when += chrono::Duration::seconds(1);
+    }
+}
+
 /// Free space required for the backup of a catalog of `size` bytes.
 fn backup_space_needed(size: u64, kind: BackupKind) -> u64 {
     match kind {
@@ -3193,16 +3207,17 @@ fn backup_to_with(
     // Free name: two backups in the same second (e.g. an automatic one and
     // a manual one with the same label) don't overwrite each other; move to the
     // next second, so the names stay in time order.
-    let mut when = chrono::Local::now();
-    let (dest, tmp) = loop {
-        let stamp = when.format("%Y%m%d-%H%M%S");
-        let dest = dir.join(format!("library-{stamp}-{label}.db"));
-        let tmp = dir.join(format!(".library-{stamp}-{label}.tmp"));
-        if !dest.exists() && !tmp.exists() {
-            break (dest, tmp);
-        }
-        when += chrono::Duration::seconds(1);
+    let names = |stamp: &str| {
+        (
+            dir.join(format!("library-{stamp}-{label}.db")),
+            dir.join(format!(".library-{stamp}-{label}.tmp")),
+        )
     };
+    let stamp = free_stamp(|stamp| {
+        let (dest, tmp) = names(stamp);
+        dest.exists() || tmp.exists()
+    });
+    let (dest, tmp) = names(&stamp);
     // A half-written copy (disk full, error) doesn't stay.
     if let Err(e) = conn.execute("VACUUM INTO ?1", [tmp.to_string_lossy()]) {
         let _ = std::fs::remove_file(&tmp);

@@ -4,15 +4,15 @@
 // deletions). Passwords and keys only go to Rust, which keeps them in the
 // system keychain: no command returns them.
 import { open } from "@tauri-apps/plugin-dialog";
-import { api, h, fmtInt, fmtFull, formatBytes, type BackupDest, type BackupProgress, type NewRemote, type RestoreDone, type RestoreFrom, type RestoreProgress, type RestoreSummary, type S3Config } from "./api";
+import { api, h, lazyDateFmt, fmtInt, fmtFull, formatBytes, type BackupDest, type BackupProgress, type NewRemote, type RestoreDone, type RestoreFrom, type RestoreProgress, type RestoreSummary, type S3Config } from "./api";
 import { dialog } from "./dialog";
 import { errorText } from "./errors";
-import { locale, t } from "./i18n";
+import { checkbox, checkLabel, passwordInput, selectField } from "./ui";
+import { noop } from "./util";
+import { t } from "./i18n";
 
-let whenFmt: Intl.DateTimeFormat | undefined;
 /** Local date and time of a UTC instant (seconds). */
-const fmtWhen = (ts: number) =>
-  (whenFmt ??= new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" })).format(new Date(ts * 1000));
+const fmtWhen = lazyDateFmt({ dateStyle: "medium", timeStyle: "short" });
 
 /** Engine errors with their own code (see photobackup::BackupError
  * and RunEnd): translated text. The others are system messages. */
@@ -71,7 +71,7 @@ function destRow(d: BackupDest, refresh: (p: Promise<BackupDest[]>, reload?: boo
   if (d.last_error && d.last_error !== "take_over") lines.push(h("span", { class: "danger-text" }, errorLine(d.last_error)));
   if (d.age !== "ok" && d.enabled) lines.push(h("span", { class: "danger-text" }, t(d.age === "alarm" ? "bk.alarm" : "bk.warn")));
 
-  const cloud = h("input", { type: "checkbox", checked: d.cloud, "data-action": "cloud" });
+  const cloud = checkbox({ checked: d.cloud, "data-action": "cloud" });
   // If the change fails, the reloaded list puts the checkbox back as it was.
   cloud.addEventListener("change", () => refresh(api.backupSetCloud(d.id, cloud.checked), true));
   /** Button with the destination name for screen readers (rows repeat). */
@@ -119,7 +119,7 @@ function destRow(d: BackupDest, refresh: (p: Promise<BackupDest[]>, reload?: boo
     where ? h("div", { class: "muted bk-path" }, where) : "",
     ...lines.map((l) => h("div", { class: "muted" }, l)),
     // Only folders can live in a cloud-synced folder.
-    d.kind === "s3" ? "" : h("label", { class: "check" }, cloud, t("bk.cloud")),
+    d.kind === "s3" ? "" : checkLabel(cloud, t("bk.cloud")),
     h("div", { class: "row bk-actions" }, ...actions),
   );
 }
@@ -132,14 +132,14 @@ function field(label: string, input: HTMLElement): HTMLElement {
 /** Password fields of an encrypted backup (twice, plus the acknowledgement
  * checkbox); `read` returns the password or an error message. */
 function passwordFields(): { nodes: HTMLElement[]; read: () => { password: string } | { error: string } } {
-  const pw = h("input", { class: "dlg-input", type: "password", autocomplete: "new-password", spellcheck: false });
-  const pw2 = h("input", { class: "dlg-input", type: "password", autocomplete: "new-password", spellcheck: false });
-  const ack = h("input", { type: "checkbox" });
+  const pw = passwordInput("new-password");
+  const pw2 = passwordInput("new-password");
+  const ack = checkbox();
   return {
     nodes: [
       field(t("bk.password", { count: MIN_PASSWORD }), pw),
       field(t("bk.password2"), pw2),
-      h("label", { class: "check" }, ack, t("bk.passwordAck")),
+      checkLabel(ack, t("bk.passwordAck")),
     ],
     read: () => {
       // Length in characters as in Rust (not in UTF-16 units).
@@ -194,12 +194,18 @@ function failText(e: unknown): string {
   return Object.prototype.hasOwnProperty.call(ERROR_KEYS, s) ? errorLine(s) : s;
 }
 
+/** Asks for a destination folder; `null` if cancelled or failed (the error
+ * was already shown). */
+async function pickFolder(): Promise<string | null> {
+  let sel: string | string[] | null;
+  try { sel = await open({ directory: true, title: t("bk.pickFolder") }); } catch (e) { await dialog.fail(t("bk.addFailed"), e); return null; }
+  return typeof sel === "string" ? sel : null;
+}
+
 /** Options → Backup → encrypted folder. */
 async function addEncryptedFolder(render: (d: BackupDest[]) => void): Promise<void> {
-  let sel: string | string[] | null;
-  try { sel = await open({ directory: true, title: t("bk.pickFolder") }); } catch (e) { return dialog.alert(t("bk.addFailed"), errorText(e)); }
-  if (typeof sel !== "string") return;
-  const path = sel;
+  const path = await pickFolder();
+  if (path === null) return;
   const pw = passwordFields();
   await formDialog(t("bk.encTitle"), t("bk.encMsg"), pw.nodes, async () => {
     const r = pw.read();
@@ -223,20 +229,21 @@ const S3_PRESETS: Record<string, { endpoint: string; region: string; path: boole
 /** Fields of an S3 destination (with presets for known services). */
 function s3Fields(): { nodes: HTMLElement[]; read: () => { cfg: S3Config; secret: string } | { error: string } } {
   const inp = (attrs: Record<string, unknown> = {}) => h("input", { class: "dlg-input", spellcheck: false, autocomplete: "off", ...attrs });
-  const service = h("select", { class: "dlg-input" },
-    h("option", { value: "aws" }, "Amazon S3"),
-    h("option", { value: "b2" }, "Backblaze B2"),
-    h("option", { value: "r2" }, "Cloudflare R2"),
-    h("option", { value: "wasabi" }, "Wasabi"),
-    h("option", { value: "other" }, t("bk.s3Other")));
+  const service = selectField([
+    ["aws", "Amazon S3"],
+    ["b2", "Backblaze B2"],
+    ["r2", "Cloudflare R2"],
+    ["wasabi", "Wasabi"],
+    ["other", t("bk.s3Other")],
+  ]);
   const endpoint = inp();
   const region = inp();
   const bucket = inp();
   const prefix = inp({ value: "PhotoApp" });
   const key = inp();
-  const secret = inp({ type: "password" });
-  const pathStyle = h("input", { type: "checkbox" });
-  const http = h("input", { type: "checkbox" });
+  const secret = passwordInput("off");
+  const pathStyle = checkbox();
+  const http = checkbox();
   // The endpoint follows the region until the user changes it by hand.
   let endpointTouched = false;
   const fill = () => {
@@ -265,8 +272,8 @@ function s3Fields(): { nodes: HTMLElement[]; read: () => { cfg: S3Config; secret
       field(t("bk.s3Prefix"), prefix),
       field(t("bk.s3Key"), key),
       field(t("bk.s3Secret"), secret),
-      h("label", { class: "check" }, pathStyle, t("bk.s3PathStyle")),
-      h("label", { class: "check" }, http, t("bk.s3Http")),
+      checkLabel(pathStyle, t("bk.s3PathStyle")),
+      checkLabel(http, t("bk.s3Http")),
     ],
     read: () => {
       const cfg: S3Config = {
@@ -287,13 +294,13 @@ function s3Fields(): { nodes: HTMLElement[]; read: () => { cfg: S3Config; secret
 /** Options → Backup → S3. */
 async function addS3(render: (d: BackupDest[]) => void): Promise<void> {
   const s3 = s3Fields();
-  const encrypt = h("input", { type: "checkbox", checked: true });
+  const encrypt = checkbox({ checked: true });
   const pw = passwordFields();
   const pwBox = h("div", { class: "field-group" }, ...pw.nodes);
   encrypt.addEventListener("change", () => { pwBox.hidden = !encrypt.checked; });
   await formDialog(t("bk.s3Title"), t("bk.s3Msg"), [
     ...s3.nodes,
-    h("label", { class: "check" }, encrypt, t("bk.encrypt")),
+    checkLabel(encrypt, t("bk.encrypt")),
     pwBox,
   ], async () => {
     const c = s3.read();
@@ -361,7 +368,7 @@ export async function restoreWizard(dests: BackupDest[] = []): Promise<string | 
   } finally {
     wizardOpen = false;
     // The unlocked key does not stay in memory beyond the wizard.
-    void api.backupRestoreForget().catch(() => {});
+    void api.backupRestoreForget().catch(noop);
   }
 }
 
@@ -387,7 +394,7 @@ async function restoreSteps(dests: BackupDest[]): Promise<string | null> {
 
   // 2. Connection (S3) and password or recovery key.
   const s3 = from.kind === "s3" ? s3Fields() : null;
-  const pw = h("input", { class: "dlg-input", type: "password", autocomplete: "current-password", spellcheck: false });
+  const pw = passwordInput("current-password");
   let keyFile: string | null = null;
   const keyLabel = h("span", { class: "muted" });
   const keyBtn = h("button", { class: "btn", type: "button", onclick: async () => {
@@ -531,7 +538,7 @@ export async function backupDialog(): Promise<void> {
   const refresh = (p: Promise<BackupDest[]>, reload = false) => {
     const n = ++seq;
     p.then((d) => { if (n === seq) render(d); }).catch((e) => {
-      void dialog.alert(t("common.opFailed"), errorText(e));
+      void dialog.fail(t("common.opFailed"), e);
       if (reload) refresh(api.backupDestinations());
     });
   };
@@ -539,13 +546,12 @@ export async function backupDialog(): Promise<void> {
   // The status changes by itself (run started or finished, disk connected).
   const un = api.onBackupStatus(() => refresh(api.backupDestinations()));
   const add = async () => {
-    let sel: string | string[] | null;
-    try { sel = await open({ directory: true, title: t("bk.pickFolder") }); } catch (e) { return dialog.alert(t("bk.addFailed"), errorText(e)); }
-    if (typeof sel !== "string") return;
+    const sel = await pickFolder();
+    if (sel === null) return;
     // The result is always shown: a refresh started meanwhile may have read
     // the list before the addition.
     ++seq;
-    try { render(await api.backupAddFolder(sel)); } catch (e) { void dialog.alert(t("bk.addFailed"), errorText(e)); }
+    try { render(await api.backupAddFolder(sel)); } catch (e) { void dialog.fail(t("bk.addFailed"), e); }
   };
   const addBtn = h("button", { class: "btn", onclick: () => void add() }, t("bk.addFolder"));
   // The result is always shown (see `add`).
@@ -563,6 +569,6 @@ export async function backupDialog(): Promise<void> {
     body: [list, h("div", { class: "row bk-actions" }, addBtn, addEncBtn, addS3Btn, restoreBtn)],
     buttons: [{ label: t("common.close"), value: null, primary: true }],
     cancel: null,
-    onClose: () => { un.then((f) => f()).catch(() => {}); },
+    onClose: () => { un.then((f) => f()).catch(noop); },
   });
 }

@@ -522,25 +522,15 @@ impl BlobStore {
     /// Copies a file to a temporary file in the originals folder, computing
     /// its hash, without loading it into memory.
     fn stream_to_temp(&self, src: &Path) -> Result<(tempfile::NamedTempFile, String, u64)> {
-        let mut hasher = blake3::Hasher::new();
-        let mut reader = BufReader::with_capacity(1 << 20, File::open(src)?);
-        let mut buf = vec![0u8; 1 << 20];
+        let mut reader = BufReader::with_capacity(COPY_CHUNK, File::open(src)?);
         let tmp = tempfile::NamedTempFile::new_in(&self.root)?;
-        let mut total = 0u64;
-        {
-            let mut out = std::io::BufWriter::with_capacity(1 << 20, tmp.as_file());
-            loop {
-                let n = reader.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                hasher.update(&buf[..n]);
-                out.write_all(&buf[..n])?;
-                total += n as u64;
-            }
+        let (total, hash) = {
+            let mut out = std::io::BufWriter::with_capacity(COPY_CHUNK, tmp.as_file());
+            let r = hash_copy(&mut reader, &mut out)?;
             out.flush()?;
-        }
-        Ok((tmp, hasher.finalize().to_hex().to_string(), total))
+            r
+        };
+        Ok((tmp, hash, total))
     }
 
     /// Moves a streamed original into place. False if meanwhile someone else
@@ -553,20 +543,7 @@ impl BlobStore {
     ) -> Result<bool> {
         let dir = dest.parent().context("blob")?;
         fs::create_dir_all(dir)?;
-        sync_file(tmp.as_file())?;
-        if replace {
-            // Wrong content in the right place: replace it.
-            tmp.persist(dest).context("persist blob")?;
-        } else {
-            match persist_new(tmp, dest) {
-                Ok(()) => {}
-                // Another thread wrote the same content meanwhile.
-                Err(_) if dest.exists() => return Ok(false),
-                Err(e) => return Err(e).context("persist blob"),
-            }
-        }
-        sync_dir(dir);
-        Ok(true)
+        persist_synced(tmp, dir, dest, replace, Some("persist blob"))
     }
 
     /// Saves a large file (video) by streaming, without recompression; if
@@ -658,28 +635,20 @@ impl BlobStore {
     /// what was written, to compare with the expected one.
     pub fn copy_to(&self, hash: &str, codec: Codec, out: &mut dyn Write) -> Result<String> {
         let path = self.path_for(hash);
-        let mut hasher = blake3::Hasher::new();
-        let mut pump = |r: &mut dyn Read| -> Result<()> {
-            let mut buf = vec![0u8; 1 << 20];
-            loop {
-                let n = r.read(&mut buf)?;
-                if n == 0 {
-                    return Ok(());
-                }
-                hasher.update(&buf[..n]);
-                out.write_all(&buf[..n])?;
-            }
+        let (_, got) = match codec {
+            Codec::Raw => hash_copy(
+                &mut BufReader::new(File::open(&path).with_context(|| format!("blob {hash}"))?),
+                out,
+            )?,
+            Codec::Zstd => hash_copy(
+                &mut zstd::stream::read::Decoder::new(
+                    File::open(&path).with_context(|| format!("blob {hash}"))?,
+                )?,
+                out,
+            )?,
+            Codec::JxlJpeg => hash_copy(&mut &self.read(hash, codec)?[..], out)?,
         };
-        match codec {
-            Codec::Raw => pump(&mut BufReader::new(
-                File::open(&path).with_context(|| format!("blob {hash}"))?,
-            ))?,
-            Codec::Zstd => pump(&mut zstd::stream::read::Decoder::new(
-                File::open(&path).with_context(|| format!("blob {hash}"))?,
-            )?)?,
-            Codec::JxlJpeg => pump(&mut &self.read(hash, codec)?[..])?,
-        }
-        Ok(hasher.finalize().to_hex().to_string())
+        Ok(got)
     }
 
     /// Checks that the decoded blob still matches its hash.
@@ -695,20 +664,7 @@ impl BlobStore {
         fs::create_dir_all(dir)?;
         let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
         tmp.write_all(payload)?;
-        sync_file(tmp.as_file())?;
-        if replace {
-            tmp.persist(dest)?;
-            sync_dir(dir);
-            return Ok(true);
-        }
-        match persist_new(tmp, dest) {
-            Ok(()) => {
-                sync_dir(dir);
-                Ok(true)
-            }
-            Err(_) if dest.exists() => Ok(false),
-            Err(e) => Err(e.into()),
-        }
+        persist_synced(tmp, dir, dest, replace, None)
     }
 }
 
@@ -811,6 +767,57 @@ pub fn sync_dir(dir: &Path) {
 /// supported" on external disks): there existence is checked, then renamed.
 /// The small window between check and rename is harmless for blobs (same
 /// name = same content) and for export (names already chosen as free).
+/// Buffer size for streamed copies (originals, backup files).
+const COPY_CHUNK: usize = 1 << 20;
+
+/// Copies `src` into `out` through a 1 MiB buffer, returning the bytes
+/// copied and the BLAKE3 (hex) of what went through.
+pub fn hash_copy(src: &mut dyn Read, out: &mut dyn Write) -> Result<(u64, String)> {
+    let mut h = blake3::Hasher::new();
+    let mut buf = vec![0u8; COPY_CHUNK];
+    let mut n = 0u64;
+    loop {
+        let k = src.read(&mut buf)?;
+        if k == 0 {
+            break;
+        }
+        h.update(&buf[..k]);
+        out.write_all(&buf[..k])?;
+        n += k as u64;
+    }
+    Ok((n, h.finalize().to_hex().to_string()))
+}
+
+/// Syncs `tmp` and moves it to `dest` (in `dir`), then syncs the folder.
+/// With `replace` (wrong content in the right place) an existing `dest` is
+/// overwritten; otherwise false if meanwhile someone else wrote `dest`
+/// (another thread with the same content): their file stays. `context`, if
+/// any, is added to a failed move.
+fn persist_synced(
+    tmp: tempfile::NamedTempFile,
+    dir: &Path,
+    dest: &Path,
+    replace: bool,
+    context: Option<&'static str>,
+) -> Result<bool> {
+    let wrap = |e: anyhow::Error| match context {
+        Some(c) => e.context(c),
+        None => e,
+    };
+    sync_file(tmp.as_file())?;
+    if replace {
+        tmp.persist(dest).map_err(|e| wrap(e.into()))?;
+    } else {
+        match persist_new(tmp, dest) {
+            Ok(()) => {}
+            Err(_) if dest.exists() => return Ok(false),
+            Err(e) => return Err(wrap(e.into())),
+        }
+    }
+    sync_dir(dir);
+    Ok(true)
+}
+
 pub(crate) fn persist_new(tmp: tempfile::NamedTempFile, dest: &Path) -> std::io::Result<()> {
     match tmp.persist_noclobber(dest) {
         Ok(_) => Ok(()),

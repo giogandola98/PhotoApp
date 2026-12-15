@@ -5,10 +5,10 @@ use crate::db::NewAsset;
 use crate::library::{check_blob, short_hash, BlobCheck, BlobDelete, Library};
 use crate::meta::{self, Kind};
 use crate::store::Damage;
-use crate::sync::MutexExt;
+use crate::sync::{guarded, guarded_or_default, CondvarExt, MutexExt};
 use crate::thumbs;
 use crate::tr;
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use chrono::TimeZone;
 use rayon::prelude::*;
 use serde::Serialize;
@@ -566,18 +566,7 @@ fn write_log_inner(lib: &Library, p: &Progress, source: &str) -> std::io::Result
     }
     crate::logging::write_private(&path, text.as_bytes())?;
     // Keep the last 50 logs.
-    let mut logs: Vec<_> = std::fs::read_dir(&dir)?
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            p.file_name()
-                .is_some_and(|n| n.to_string_lossy().starts_with("import-"))
-        })
-        .collect();
-    logs.sort();
-    while logs.len() > 50 {
-        let _ = std::fs::remove_file(logs.remove(0));
-    }
+    crate::logging::prune_prefix(&dir, "import-", 50)?;
     Ok(path.display().to_string())
 }
 
@@ -609,7 +598,7 @@ impl MemoryBudget {
     fn acquire(bytes: u64) -> Self {
         let mut used = IN_USE.lock_ok();
         while *used > 0 && *used + bytes > MEMORY_BUDGET {
-            used = FREED.wait(used).unwrap_or_else(|e| e.into_inner());
+            used = FREED.wait_ok(used);
         }
         *used += bytes;
         Self(bytes)
@@ -661,8 +650,7 @@ fn process(lib: &Library, item: &ImportItem) -> Result<Processed> {
 
     // An odd file must not make the import fail through a panic in the
     // metadata reader or the thumbnail decoder.
-    let m = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| meta::read(path, kind)))
-        .unwrap_or_default();
+    let m = guarded_or_default(|| meta::read(path, kind));
     let mtime = std::fs::metadata(path)
         .and_then(|md| md.modified())
         .ok()
@@ -687,10 +675,8 @@ fn process(lib: &Library, item: &ImportItem) -> Result<Processed> {
     let small = lib.small_thumb_path(&blob.hash);
     if !thumbs::usable(&thumb) || !thumbs::usable(&small) {
         let orientation = Some(m.orientation.unwrap_or(1));
-        let rendered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            thumbs::render(path, kind, &ext, orientation, thumbs::THUMB_SIZE)
-        }))
-        .unwrap_or_else(|_| Err(anyhow!(tr!(InternalError))));
+        let rendered =
+            guarded(|| thumbs::render(path, kind, &ext, orientation, thumbs::THUMB_SIZE));
         match rendered {
             Ok(img) => {
                 let _ = thumbs::save_thumb_pair(&img, &thumb, &small);
@@ -849,8 +835,7 @@ fn import_items_dated(
                 (matches!(st, Slot::New) && !cancel.load(Ordering::Relaxed)).then(|| {
                     // A panic on a file (decoder, external library) is an
                     // error of that file, not of the import.
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| process(lib, it)))
-                        .unwrap_or_else(|_| Err(anyhow!(tr!(InternalError))))
+                    guarded(|| process(lib, it))
                 })
             })
             .collect();
@@ -1182,15 +1167,10 @@ impl LiveHints {
     /// import, if any; otherwise they are read again from the file.
     fn read(path: &Path, kind: Kind, time: Option<ShotTime>) -> Self {
         let (taken_at, tz_offset) = time.unwrap_or_else(|| {
-            let m =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| meta::read(path, kind)))
-                    .unwrap_or_default();
+            let m = guarded_or_default(|| meta::read(path, kind));
             (m.taken_at, m.tz_offset)
         });
-        let content_id = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            meta::content_identifier(path, kind)
-        }))
-        .unwrap_or_default();
+        let content_id = guarded_or_default(|| meta::content_identifier(path, kind));
         Self {
             content_id,
             taken_at,
@@ -1236,11 +1216,7 @@ fn folder_source_id(p: &Path) -> (String, Option<u64>) {
     let path = p.to_string_lossy();
     match std::fs::metadata(p) {
         Ok(md) => {
-            let mtime = md
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map_or(0, |d| d.as_nanos());
+            let mtime = crate::mtime_nanos(&md);
             (format!("{path}|{}|{mtime}", md.len()), Some(md.len()))
         }
         Err(_) => (path.into_owned(), None),

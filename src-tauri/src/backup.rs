@@ -777,13 +777,29 @@ pub struct NewRemote {
     password: Option<String>,
 }
 
+/// S3 destination given in a request: its settings (required), the client
+/// and the secret key (empty if not given).
+fn s3_remote<'a>(
+    cfg: Option<&'a photobackup::s3::S3Config>,
+    secret: Option<&str>,
+) -> anyhow::Result<(
+    &'a photobackup::s3::S3Config,
+    photobackup::s3::S3Remote,
+    SecretString,
+)> {
+    let cfg = cfg.ok_or_else(|| anyhow::anyhow!(tr!(BackupS3Missing)))?;
+    let secret = SecretString::from(secret.unwrap_or_default().to_string());
+    let remote = photobackup::s3::S3Remote::new(cfg, &secret)?;
+    Ok((cfg, remote, secret))
+}
+
 /// File name accepted everywhere (Windows, GTK): an S3 destination name
 /// contains `/`, a Windows disk name `E:\`.
 fn portable_file_name(name: &str) -> String {
     let s: String = name
         .chars()
         .map(|c| {
-            if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() {
+            if photocore::export::forbidden_name_char(c) {
                 '-'
             } else {
                 c
@@ -912,11 +928,7 @@ fn add_remote(
             )
         }
         connect::S3 => {
-            let cfg = req
-                .s3
-                .ok_or_else(|| anyhow::anyhow!(tr!(BackupS3Missing)))?;
-            let secret = SecretString::from(req.s3_secret.unwrap_or_default());
-            let remote = photobackup::s3::S3Remote::new(&cfg, &secret)?;
+            let (cfg, remote, secret) = s3_remote(req.s3.as_ref(), req.s3_secret.as_deref())?;
             let same = |d: &Destination| {
                 connect::s3_config(d).is_ok_and(|c| {
                     (
@@ -1092,15 +1104,8 @@ fn restore_remote(
             None,
         )),
         Some(connect::S3) => {
-            let cfg = req
-                .s3
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!(tr!(BackupS3Missing)))?;
-            let secret = SecretString::from(req.s3_secret.clone().unwrap_or_default());
-            Ok((
-                Arc::new(photobackup::s3::S3Remote::new(cfg, &secret)?),
-                None,
-            ))
+            let (_, remote, _) = s3_remote(req.s3.as_ref(), req.s3_secret.as_deref())?;
+            Ok((Arc::new(remote), None))
         }
         k => anyhow::bail!("unknown destination kind: {k:?}"),
     }

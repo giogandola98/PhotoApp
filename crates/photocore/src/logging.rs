@@ -107,6 +107,28 @@ pub fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
     f.flush()
 }
 
+/// Keeps only the newest `keep` files of `dir` whose name starts with
+/// `prefix` (names embed a sortable timestamp, so "newest" is the name
+/// order). A file that cannot be removed is logged and left in place.
+pub fn prune_prefix(dir: &Path, prefix: &str, keep: usize) -> std::io::Result<()> {
+    let mut logs: Vec<_> = std::fs::read_dir(dir)?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with(prefix))
+        })
+        .collect();
+    logs.sort();
+    let excess = logs.len().saturating_sub(keep);
+    for old in &logs[..excess] {
+        if let Err(e) = crate::fsx::remove_file_if_exists(old) {
+            log::warn!("old log {} not removed: {e}", old.display());
+        }
+    }
+    Ok(())
+}
+
 impl RotatingFile {
     pub fn new(dir: &Path, max: u64, keep: usize) -> std::io::Result<Self> {
         create_private_dir(dir)?;
@@ -305,8 +327,9 @@ pub(crate) fn is_invisible_format(c: char) -> bool {
     matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200b}'..='\u{200f}' | '\u{feff}')
 }
 
-/// Character not to be written as-is to the log.
-fn needs_escape(c: char) -> bool {
+/// Character not to be written as-is to the log (nor shown in a name taken
+/// from a file: see `library::printable`).
+pub(crate) fn needs_escape(c: char) -> bool {
     c.is_control() || is_line_separator(c) || is_invisible_format(c)
 }
 
@@ -352,6 +375,22 @@ pub fn log_to_dir(dir: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prune_prefix_keeps_the_newest_of_that_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..5 {
+            std::fs::write(dir.path().join(format!("import-{i}.txt")), b"x").unwrap();
+        }
+        std::fs::write(dir.path().join("verify-0.txt"), b"x").unwrap();
+        prune_prefix(dir.path(), "import-", 2).unwrap();
+        let mut left: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["import-3.txt", "import-4.txt", "verify-0.txt"]);
+    }
 
     #[test]
     fn log_file_rotates_and_keeps_three() {

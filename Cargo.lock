@@ -4104,7 +4104,6 @@ dependencies = [
  "photobackup",
  "photocore",
  "reqwest",
- "rustls",
  "serde",
  "serde_json",
  "sys-locale",

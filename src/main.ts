@@ -15,6 +15,8 @@ import { beginDrag, dropTarget } from "./dnd";
 import { getPref, setPref } from "./prefs";
 import { errorCode, errorText, stripCode } from "./errors";
 import { sameView, navKey, type View } from "./view";
+import { checkbox, checkLabel, selectField } from "./ui";
+import { debounce, noop } from "./util";
 import { backupDialog, progressLine, restoreWizard, setRestoreOpener, staleLine } from "./backup";
 // The map (MapLibre, ~1 MB) is loaded only when needed.
 import type { PhotoMap } from "./map";
@@ -25,7 +27,6 @@ applyTheme(loadTheme());
 const importRefreshMs = (items: number) => Math.min(30000, 4000 + items * 0.05);
 /** How long the map can stay out of view before it is freed (WebGL and tiles in memory). */
 const MAP_IDLE_MS = 60_000;
-const noop = () => {};
 
 const FILTERS: { filter: FilterName; label: Key; icon: IconName }[] = [
   { filter: "all", label: "nav.library", icon: "library" },
@@ -64,7 +65,10 @@ class App {
   readonly content = h("main", { class: "content" });
   private grid = new Grid();
   private mapP?: Promise<PhotoMap>;
-  private mapIdleTimer = 0;
+  /** Frees the map once it has stayed out of view for a while. */
+  private mapIdleTimer = debounce(() => {
+    if (this.view.kind !== "map") void this.mapP?.then((m) => m.destroy());
+  }, MAP_IDLE_MS);
   private viewer = new Viewer();
   view: View = { kind: "filter", filter: "all" };
   private albums: Album[] = [];
@@ -108,7 +112,7 @@ class App {
       "find-orphans": () => this.findOrphans(),
       "check-updates": () => this.checkUpdates(true),
       "backup-settings": () => backupDialog(),
-      "backup-now": () => api.backupRunNow(null).catch((e) => dialog.alert(t("common.opFailed"), errorText(e))),
+      "backup-now": () => api.backupRunNow(null).catch((e) => dialog.fail(t("common.opFailed"), e)),
       "backup-restore": async () => {
         const dests = await api.backupDestinations().catch(() => []);
         const path = await restoreWizard(dests);
@@ -160,7 +164,7 @@ class App {
       quitAsking = true;
       try {
         if (await dialog.confirm(t("quit.title"), t("quit.msg"), t("quit.ok"), true)) {
-          api.quitApp().catch((e) => dialog.alert(t("common.opFailed"), errorText(e)));
+          api.quitApp().catch((e) => dialog.fail(t("common.opFailed"), e));
         }
       } finally {
         quitAsking = false;
@@ -202,7 +206,7 @@ class App {
       await Promise.all([this.loadAlbums(false), this.go(this.view)]);
       this.checkWarnings();
     } catch (e) {
-      void dialog.alert(t("common.loadFailed"), errorText(e));
+      void dialog.fail(t("common.loadFailed"), e);
     }
   }
 
@@ -217,7 +221,7 @@ class App {
     try {
       up = await api.checkUpdate();
     } catch (e) {
-      if (manual) void dialog.alert(t("update.checkFailed"), errorText(e));
+      if (manual) void dialog.fail(t("update.checkFailed"), e);
       return;
     }
     if (!up) {
@@ -240,7 +244,7 @@ class App {
     try {
       await api.installUpdate(up.version);
     } catch (e) {
-      void dialog.alert(t("update.failed"), errorText(e));
+      void dialog.fail(t("update.failed"), e);
     } finally {
       un();
       panel.el.remove();
@@ -282,7 +286,7 @@ class App {
         // needed, the restore (the kind comes from the backend state).
         const now = await api.offlineLibrary().catch(() => null);
         if (now?.error) { this.offline({ ...now, error: errorText(e) }); return; }
-        if (error) void dialog.alert(t("offline.openFailedTitle"), errorText(e));
+        if (error) void dialog.fail(t("offline.openFailedTitle"), e);
         else void dialog.alert(t("offline.retryFailed"), t("offline.retryFailedMsg", { path }));
         return;
       }
@@ -312,7 +316,7 @@ class App {
       await this.loadAlbums();
       await this.go({ kind: "filter", filter: "all" });
     } catch (e) {
-      void dialog.alert(t("common.loadFailed"), errorText(e));
+      void dialog.fail(t("common.loadFailed"), e);
     }
     this.checkWarnings();
   }
@@ -325,7 +329,7 @@ class App {
   /** Restore of a catalog backup of a library that does not open. */
   private async restoreOffline(path: string) {
     let list: BackupInfo[];
-    try { list = await api.libraryBackups(path); } catch (e) { void dialog.alert(t("backup.restoreFailed"), errorText(e)); return; }
+    try { list = await api.libraryBackups(path); } catch (e) { void dialog.fail(t("backup.restoreFailed"), e); return; }
     if (!list.length) { void dialog.alert(t("backup.title"), t("offline.noBackups")); return; }
     const name = await dialog.custom<string | null>((close) => ({
       title: t("backup.title"),
@@ -339,7 +343,7 @@ class App {
     if (!(await dialog.confirm(t("backup.restoreQ"), t("backup.restoreMsg", { label: backupLabel(name) }), t("backup.restore"), true))) return;
     try {
       this.info = await api.restoreLibraryBackup(path, name);
-    } catch (e) { void dialog.alert(t("backup.restoreFailed"), errorText(e)); return; }
+    } catch (e) { void dialog.fail(t("backup.restoreFailed"), e); return; }
     await this.showLibrary();
     void dialog.alert(t("backup.restored"), t("backup.restoredMsg"));
   }
@@ -354,7 +358,7 @@ class App {
       await this.loadAlbums();
       await this.go({ kind: "filter", filter: "all" });
     } catch (e) {
-      void dialog.alert(t("welcome.openFailed"), errorText(e));
+      void dialog.fail(t("welcome.openFailed"), e);
       return;
     }
     this.checkWarnings();
@@ -376,7 +380,7 @@ class App {
         await this.loadAlbums();
         await this.go({ kind: "filter", filter: "all" });
       } catch (e) {
-        void dialog.alert(t("welcome.openFailed"), errorText(e));
+        void dialog.fail(t("welcome.openFailed"), e);
         return;
       }
       this.checkWarnings();
@@ -463,12 +467,9 @@ class App {
     try { this.setInfo(await api.libraryInfo()); } catch { /* the previous ones stay */ }
   }
 
-  private statsTimer = 0;
+  private statsTimer = debounce(() => void this.reloadInfo(), 700);
   /** Sidebar stats: a single read after a burst of actions. */
-  private statsSoon() {
-    clearTimeout(this.statsTimer);
-    this.statsTimer = window.setTimeout(() => void this.reloadInfo(), 700);
-  }
+  private statsSoon() { this.statsTimer.call(); }
 
   async go(v: View) {
     if (!sameView(v, this.view) || v.kind === "ids") this.grid.clearSelection();
@@ -491,7 +492,7 @@ class App {
         return;
       }
     } catch (e) {
-      if (this.view === v) void dialog.alert(t("common.loadFailed"), errorText(e));
+      if (this.view === v) void dialog.fail(t("common.loadFailed"), e);
       return;
     }
     if (this.grid.el.parentElement !== this.content || this.content.childElementCount > 1) this.content.replaceChildren(this.grid.el);
@@ -502,11 +503,8 @@ class App {
 
   /** Map out of view: freed after a minute; going back to it cancels that. */
   private mapIdle(away: boolean) {
-    clearTimeout(this.mapIdleTimer);
-    if (!away || !this.mapP) return;
-    this.mapIdleTimer = window.setTimeout(() => {
-      if (this.view.kind !== "map") void this.mapP?.then((m) => m.destroy());
-    }, MAP_IDLE_MS);
+    if (!away || !this.mapP) { this.mapIdleTimer.cancel(); return; }
+    this.mapIdleTimer.call();
   }
 
   private refreshSeq = 0;
@@ -518,7 +516,7 @@ class App {
       if (view.kind === "map") { await (await this.getMap()).show(); return; }
       if (view.kind === "people") { await this.people.show(); return; }
     } catch (e) {
-      if (this.view === view) void dialog.alert(t("common.loadFailed"), errorText(e));
+      if (this.view === view) void dialog.fail(t("common.loadFailed"), e);
       return;
     }
     // Only the most recent response counts: quick clicks or refreshes during
@@ -533,7 +531,7 @@ class App {
       else if (view.kind === "person") items = await api.personGrid(view.id);
       else items = await api.grid(view.filter);
     } catch (e) {
-      if (seq === this.refreshSeq && view === this.view) void dialog.alert(t("common.loadFailed"), errorText(e));
+      if (seq === this.refreshSeq && view === this.view) void dialog.fail(t("common.loadFailed"), e);
       return;
     } finally {
       if (this.refreshing === seq) this.refreshing = 0;
@@ -715,7 +713,7 @@ class App {
   async act(fn: () => Promise<unknown>, opts: ActOpts = {}) {
     const view = this.view;
     let ok = true;
-    try { await fn(); } catch (e) { ok = false; void dialog.alert(t("common.opFailed"), errorText(e)); }
+    try { await fn(); } catch (e) { ok = false; void dialog.fail(t("common.opFailed"), e); }
     const stale = this.refreshing !== 0;
     if (stale) this.refreshSeq++; // its response must not be shown
     if (opts.info) await this.reloadInfo();
@@ -802,7 +800,7 @@ class App {
   private tbActions = h("div", { class: "tb-actions" });
   private tbKey = "";
   private searchInput = h("input", { type: "search", class: "search-input", placeholder: t("search.placeholder"), spellcheck: false });
-  private searchTimer = 0;
+  private searchTimer = debounce(() => this.search(this.searchInput.value), 220);
   /** View the search started from: clearing the field returns to it. */
   private beforeSearch: View | null = null;
   private zoomInput = h("input", { type: "range", min: String(MIN_THUMB), max: String(MAX_THUMB), class: "zoom", title: t("tb.zoom") });
@@ -810,13 +808,10 @@ class App {
   /** Toolbar listeners: only once (the toolbar is rebuilt after a library switch). */
   private bindToolbar() {
     this.zoomInput.addEventListener("input", () => this.grid.setSize(parseFloat(this.zoomInput.value)));
-    this.searchInput.addEventListener("input", () => {
-      clearTimeout(this.searchTimer);
-      this.searchTimer = window.setTimeout(() => this.search(this.searchInput.value), 220);
-    });
+    this.searchInput.addEventListener("input", () => this.searchTimer.call());
     this.searchInput.addEventListener("keydown", (e) => {
       if (e.key === "Escape") { this.searchInput.value = ""; this.search(""); this.grid.el.focus(); }
-      else if (e.key === "Enter") { clearTimeout(this.searchTimer); this.search(this.searchInput.value); }
+      else if (e.key === "Enter") { this.searchTimer.cancel(); this.search(this.searchInput.value); }
     });
     // Cmd/Ctrl+F goes to search.
     document.addEventListener("keydown", (e) => {
@@ -910,7 +905,7 @@ class App {
     if (!ids.length) return;
     if (ids.length === 1) {
       let current: number;
-      try { current = (await api.asset(ids[0])).taken_at; } catch (e) { return dialog.alert(t("common.opFailed"), errorText(e)); }
+      try { current = (await api.asset(ids[0])).taken_at; } catch (e) { return dialog.fail(t("common.opFailed"), e); }
       const ts = await askDate(current);
       // The date changes the order: reload the view.
       if (ts !== null) await this.act(() => api.setTakenAt(ids, ts));
@@ -940,7 +935,7 @@ class App {
       const { pickLocation } = await import("./map");
       // With several items "Remove" is always there: one beyond the first 20 may have a location.
       r = await pickLocation(start?.[0] ?? null, start?.[1] ?? null, ids.length > 1 || start != null);
-    } catch (e) { return dialog.alert(t("common.opFailed"), errorText(e)); }
+    } catch (e) { return dialog.fail(t("common.opFailed"), e); }
     if (r === null) return;
     const [lat, lon] = r === "remove" ? [null, null] : r;
     if (ids.length > 1) {
@@ -997,7 +992,7 @@ class App {
       cancel: null,
     }));
     if (action === "now") {
-      try { await api.backupNow(); } catch (e) { await dialog.alert(t("backup.failed"), errorText(e)); }
+      try { await api.backupNow(); } catch (e) { await dialog.fail(t("backup.failed"), e); }
       return this.backupsDialog();
     }
     if (!action) return;
@@ -1006,7 +1001,7 @@ class App {
     if (!this.jobs.canStart("any")) return;
     try {
       this.info = await api.restoreBackup(name);
-    } catch (e) { void dialog.alert(t("backup.restoreFailed"), errorText(e)); return; }
+    } catch (e) { void dialog.fail(t("backup.restoreFailed"), e); return; }
     await this.showLibrary();
     void dialog.alert(t("backup.restored"), t("backup.restoredMsg"));
   }
@@ -1018,11 +1013,11 @@ class App {
    */
   private async verifyLibrary() {
     if (!this.jobs.canStart("rebuild")) return;
-    const regen = h("input", { type: "checkbox", checked: false });
+    const regen = checkbox();
     const ok = await dialog.custom<boolean>({
       title: t("rebuild.q"),
       message: t("rebuild.msg"),
-      body: [h("label", { class: "check" }, regen, t("rebuild.regenerate"))],
+      body: [checkLabel(regen, t("rebuild.regenerate"))],
       buttons: [{ label: t("common.cancel"), value: false }, { label: t("rebuild.ok"), value: true, primary: true }],
       cancel: false,
       enter: () => true,
@@ -1068,7 +1063,7 @@ class App {
       try {
         const [orphans, orphanBytes] = await api.orphans();
         if (orphans) await this.handleOrphans(orphans, orphanBytes);
-      } catch (e) { void dialog.alert(t("verify.failed"), errorText(e)); }
+      } catch (e) { void dialog.fail(t("verify.failed"), e); }
     }
   }
 
@@ -1077,7 +1072,7 @@ class App {
     // During an import the just-copied files are not in the catalog yet.
     if (!this.jobs.canStart("any")) return;
     let found: [number, number];
-    try { found = await api.orphans(); } catch (e) { return dialog.alert(t("orphans.searchFailed"), errorText(e)); }
+    try { found = await api.orphans(); } catch (e) { return dialog.fail(t("orphans.searchFailed"), e); }
     if (found[0]) await this.handleOrphans(found[0], found[1]);
     else await dialog.alert(t("orphans.none"), t("orphans.noneMsg"));
   }
@@ -1101,7 +1096,7 @@ class App {
         const [k, b] = await api.deleteOrphans();
         void dialog.alert(t("orphans.cleaned"), t("orphans.cleanedMsg", { count: k, size: formatBytes(b) }));
         await this.act(async () => {}, { info: true });
-      } catch (e) { void dialog.alert(t("orphans.cleanFailed"), errorText(e)); }
+      } catch (e) { void dialog.fail(t("orphans.cleanFailed"), e); }
     }
   }
 
@@ -1203,7 +1198,7 @@ class App {
       await this.loadAlbums();
       return id;
     } catch (e) {
-      void dialog.alert(t("album.createFailed"), errorText(e));
+      void dialog.fail(t("album.createFailed"), e);
       return null;
     }
   }
@@ -1229,14 +1224,14 @@ class App {
     if (!ids.length) return;
     const o = { ...this.exportOpts };
     const sel = <T extends string>(value: T, options: [T, string][], on: (v: T) => void) => {
-      const s = h("select", { class: "dlg-input" }, ...options.map(([v, l]) => h("option", { value: v, selected: v === value }, l)));
+      const s = selectField(options, value);
       s.addEventListener("change", () => { on(s.value as T); update(); });
       return s;
     };
     const check = (label: string, value: boolean, on: (v: boolean) => void) => {
-      const c = h("input", { type: "checkbox", checked: value });
+      const c = checkbox({ checked: value });
       c.addEventListener("change", () => { on(c.checked); update(); });
-      return h("label", { class: "check" }, c, label);
+      return checkLabel(c, label);
     };
     const quality = h("input", { type: "range", min: "50", max: "100", value: String(o.quality) });
     const qVal = h("span", { class: "muted" }, String(o.quality));
@@ -1284,11 +1279,11 @@ class App {
     if (!info) return;
     this.setInfo(info);
     const s = info.stats;
-    const edited = h("input", { type: "checkbox", checked: true });
+    const edited = checkbox({ checked: true });
     const ok = await dialog.custom<boolean>({
       title: t("exportLib.q"),
       message: t("exportLib.msg", { count: s.assets, size: formatBytes(s.orig_bytes), dir }),
-      body: [h("label", { class: "check" }, edited, t("exportLib.edited"))],
+      body: [checkLabel(edited, t("exportLib.edited"))],
       buttons: [{ label: t("common.cancel"), value: false }, { label: t("exportLib.ok"), value: true, primary: true }],
       cancel: false,
       enter: () => true,
@@ -1486,7 +1481,7 @@ async function alertWithLog(title: string, message: string, logFile: string | nu
     { label: t("common.ok"), value: "ok" as const, primary: true },
   ];
   const v = await dialog.custom<"extra" | "log" | "ok">({ title, message: `${message}${where}`, buttons, cancel: "ok", cls: "wide" });
-  if (v === "log" && logFile) api.reveal(logFile).catch((e) => dialog.alert(t("importErr.revealFailed"), errorText(e)));
+  if (v === "log" && logFile) api.reveal(logFile).catch((e) => dialog.fail(t("importErr.revealFailed"), e));
   return v;
 }
 

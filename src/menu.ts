@@ -5,7 +5,6 @@
 // is "nested" if it opens right away, during the item's action.
 import { h } from "./api";
 import { dialog } from "./dialog";
-import { errorText } from "./errors";
 import { t } from "./i18n";
 
 /** An item's action; if async, its error is shown to the user. */
@@ -118,7 +117,7 @@ export function menu(e: MouseEvent, entries: MenuEntry[]) {
       fromItem = true;
       try {
         const r = en[1]();
-        if (r instanceof Promise) r.catch((err: unknown) => void dialog.alert(t("common.opFailed"), errorText(err)));
+        if (r instanceof Promise) r.catch((err: unknown) => void dialog.fail(t("common.opFailed"), err));
       } finally {
         fromItem = false;
         if (!document.querySelector(".menu")) opener = null;

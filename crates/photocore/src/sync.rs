@@ -1,6 +1,7 @@
 //! Small synchronization helpers shared by the workspace crates.
 
-use std::sync::{Mutex, MutexGuard};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::{Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
 /// Poison-tolerant locking: a panic in another thread must not make the
@@ -13,6 +14,47 @@ impl<T> MutexExt<T> for Mutex<T> {
     fn lock_ok(&self) -> MutexGuard<'_, T> {
         self.lock().unwrap_or_else(|e| e.into_inner())
     }
+}
+
+/// Poison-tolerant `RwLock`, same policy as [`MutexExt`].
+pub trait RwLockExt<T> {
+    fn read_ok(&self) -> RwLockReadGuard<'_, T>;
+    fn write_ok(&self) -> RwLockWriteGuard<'_, T>;
+}
+
+impl<T> RwLockExt<T> for RwLock<T> {
+    fn read_ok(&self) -> RwLockReadGuard<'_, T> {
+        self.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn write_ok(&self) -> RwLockWriteGuard<'_, T> {
+        self.write().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Poison-tolerant `Condvar` wait, same policy as [`MutexExt`].
+pub trait CondvarExt {
+    fn wait_ok<'a, T>(&self, guard: MutexGuard<'a, T>) -> MutexGuard<'a, T>;
+}
+
+impl CondvarExt for Condvar {
+    fn wait_ok<'a, T>(&self, guard: MutexGuard<'a, T>) -> MutexGuard<'a, T> {
+        self.wait(guard).unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Runs `f`, turning a panic into the generic "internal error" (translated):
+/// a panic on one item (odd file, decoder, external library) becomes an
+/// error of that item instead of taking down the whole operation.
+pub fn guarded<T>(f: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
+    catch_unwind(AssertUnwindSafe(f))
+        .unwrap_or_else(|_| Err(anyhow::anyhow!(crate::tr!(InternalError))))
+}
+
+/// Runs `f`, falling back to `T::default()` on a panic: for best-effort
+/// readers (metadata) whose absence is not an error.
+pub fn guarded_or_default<T: Default>(f: impl FnOnce() -> T) -> T {
+    catch_unwind(AssertUnwindSafe(f)).unwrap_or_default()
 }
 
 /// Rate limiter for progress callbacks: the first call is always ready,
@@ -65,5 +107,30 @@ mod tests {
         .join();
         assert!(m.is_poisoned());
         assert_eq!(*m.lock_ok(), 1);
+    }
+
+    #[test]
+    fn rwlock_ok_recovers_a_poisoned_lock() {
+        let l = std::sync::Arc::new(RwLock::new(1));
+        let l2 = l.clone();
+        let _ = std::thread::spawn(move || {
+            let _g = l2.write().unwrap();
+            panic!("poison");
+        })
+        .join();
+        assert!(l.is_poisoned());
+        assert_eq!(*l.read_ok(), 1);
+        *l.write_ok() = 2;
+        assert_eq!(*l.read_ok(), 2);
+    }
+
+    #[test]
+    fn guarded_turns_a_panic_into_an_error() {
+        assert_eq!(guarded(|| Ok(3)).unwrap(), 3);
+        assert!(guarded::<()>(|| Err(anyhow::anyhow!("x"))).is_err());
+        let err = guarded::<()>(|| panic!("boom")).unwrap_err();
+        assert_eq!(err.to_string(), crate::tr!(InternalError));
+        assert_eq!(guarded_or_default(|| 5), 5);
+        assert_eq!(guarded_or_default::<i32>(|| panic!("boom")), 0);
     }
 }

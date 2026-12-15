@@ -642,12 +642,7 @@ fn edit_files(lib: &Library) -> Edits {
             out.partial = true;
             continue;
         };
-        let mtime = md
-            .modified()
-            .ok()
-            .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
+        let mtime = photocore::mtime_nanos(&md);
         out.files.push((name, e, format!("{}:{mtime}", md.len())));
     }
     out

@@ -2,6 +2,7 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { h } from "./api";
 import { t, type Key } from "./i18n";
+import { noop } from "./util";
 
 export type Theme = "dark" | "light" | "system";
 const KEY = "photoapp.theme";
@@ -20,7 +21,7 @@ export function applyTheme(th: Theme) {
   // Temporary background set by the script in index.html: from here on CSS decides.
   document.documentElement.style.background = "";
   // The native title bar follows the theme too.
-  getCurrentWindow().setTheme(th === "system" ? null : th).catch(() => {});
+  getCurrentWindow().setTheme(th === "system" ? null : th).catch(noop);
 }
 
 media.addEventListener("change", () => {
