@@ -203,7 +203,9 @@ fn drop_unreadable_thumb_derivatives(root: &Path) {
     // Read errors: a missing folder is fine, the rest is not (retried at the
     // next opening instead of writing the marker).
     let mut read = |p: &Path| match std::fs::read_dir(p) {
-        Ok(it) => it.filter_map(|e| e.map_err(|_| ok = false).ok()).collect::<Vec<_>>(),
+        Ok(it) => it
+            .filter_map(|e| e.map_err(|_| ok = false).ok())
+            .collect::<Vec<_>>(),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(e) => {
             log::warn!("thumbnail cache not read ({}): {e}", p.display());
@@ -365,7 +367,9 @@ impl Library {
             session: {
                 // Random for every opening (see `catalog_mark`).
                 use std::hash::{BuildHasher, Hasher};
-                std::collections::hash_map::RandomState::new().build_hasher().finish()
+                std::collections::hash_map::RandomState::new()
+                    .build_hasher()
+                    .finish()
             },
         })
     }
@@ -590,9 +594,7 @@ impl Library {
         for hash in pending {
             let gone = match self.delete_blob_if_unreferenced(&gate, &hash) {
                 Err(e) => {
-                    log::warn!(
-                        "original {hash}: catalog not readable, deletion postponed: {e:#}"
-                    );
+                    log::warn!("original {hash}: catalog not readable, deletion postponed: {e:#}");
                     continue;
                 }
                 Ok(BlobDelete::Deleted) => {
@@ -652,9 +654,7 @@ impl Library {
         let db = self.db();
         if db.total_changes() > self.changes_mark.load(Ordering::SeqCst) {
             if let Err(e) = db.meta_set(META_CHANGED, "1") {
-                log::warn!(
-                    "catalog-changed mark not written, the session stays open: {e:#}"
-                );
+                log::warn!("catalog-changed mark not written, the session stays open: {e:#}");
                 return;
             }
         }
@@ -839,9 +839,9 @@ impl Library {
         // Current catalog unreadable (often the reason for the restore): the
         // identifier from the most recent backup that has it.
         let old_id = old_id.or_else(|| {
-            backups_in(root).iter().find_map(|(n, _)| {
-                Db::open_reader(&dir.join(n)).ok()?.library_id().ok()
-            })
+            backups_in(root)
+                .iter()
+                .find_map(|(n, _)| Db::open_reader(&dir.join(n)).ok()?.library_id().ok())
         });
         if old_id.is_none() {
             log::warn!(
@@ -1185,7 +1185,10 @@ impl Library {
         let mut seen = std::collections::HashSet::new();
         let ids: Vec<i64> = ids.iter().copied().filter(|id| seen.insert(*id)).collect();
         let total = ids.len();
-        let mut rep = AutoReport { total, ..Default::default() };
+        let mut rep = AutoReport {
+            total,
+            ..Default::default()
+        };
         for (i, &id) in ids.iter().enumerate() {
             // Also when the library is closed (exit): no writes after that.
             if cancel.load(Ordering::SeqCst) || self.is_closed() {
@@ -1200,7 +1203,10 @@ impl Library {
                     rep.failed += 1;
                     log::warn!("auto enhancement of {id}: {e:#}");
                     if rep.errors.len() < 100 {
-                        let name = self.asset(id).map(|a| a.filename).unwrap_or_else(|_| id.to_string());
+                        let name = self
+                            .asset(id)
+                            .map(|a| a.filename)
+                            .unwrap_or_else(|_| id.to_string());
                         // Only the main message: the chain may contain internal paths.
                         rep.errors.push(format!("{name}: {e}"));
                     }
@@ -1227,7 +1233,12 @@ impl Library {
             if Self::display(&a).2 == Kind::Video {
                 return Ok(false);
             }
-            let Some(crate::db::AdjState { json: saved, ver, trashed }) = self.reader().adjustments_state(id)? else {
+            let Some(crate::db::AdjState {
+                json: saved,
+                ver,
+                trashed,
+            }) = self.reader().adjustments_state(id)?
+            else {
                 anyhow::bail!(tr!(AssetNotFound));
             };
             if trashed {
@@ -1235,7 +1246,9 @@ impl Library {
             }
             let geometry = match saved.as_deref() {
                 None => None,
-                Some(j) => Some(Adjustments::parse(j).ok_or_else(|| anyhow!(tr!(AdjustmentsUnreadable)))?),
+                Some(j) => {
+                    Some(Adjustments::parse(j).ok_or_else(|| anyhow!(tr!(AdjustmentsUnreadable)))?)
+                }
             };
             let found = self.auto_for(&a, geometry.as_ref())?;
             let json = found
@@ -1272,14 +1285,30 @@ impl Library {
     /// developed from the original file).
     pub(crate) fn full_image(&self, a: &AssetDetail) -> Result<image::DynamicImage> {
         let (hash, ext, kind, orientation) = Self::display(a);
-        let m = self.materialize(&hash, &ext)?;
+        self.decode_full(&hash, &ext, kind, orientation)
+    }
+
+    /// Like [`Self::full_image`], but always the original: the Apple Photos
+    /// render, if any, is ignored.
+    pub(crate) fn original_image(&self, a: &AssetDetail) -> Result<image::DynamicImage> {
+        self.decode_full(&a.hash, &a.ext, Kind::parse(&a.kind), a.orientation)
+    }
+
+    fn decode_full(
+        &self,
+        hash: &str,
+        ext: &str,
+        kind: Kind,
+        orientation: Option<u16>,
+    ) -> Result<image::DynamicImage> {
+        let m = self.materialize(hash, ext)?;
         if kind == Kind::Raw {
             if let Ok(mut img) = thumbs::develop_raw(&m.path) {
                 img.apply_orientation(thumbs::orientation_from_exif(orientation));
                 return Ok(img);
             }
         }
-        thumbs::render(&m.path, kind, &ext, orientation, u32::MAX)
+        thumbs::render(&m.path, kind, ext, orientation, u32::MAX)
     }
 
     /// Large preview for the viewer. `None` if the webview can show the
@@ -2314,10 +2343,7 @@ impl Library {
                 .open(&dest)
                 .and_then(|f| f.set_modified(std::time::SystemTime::now()));
             if let Err(e) = renewed {
-                log::warn!(
-                    "{}: working copy date not renewed: {e}",
-                    dest.display()
-                );
+                log::warn!("{}: working copy date not renewed: {e}", dest.display());
             }
         } else {
             self.write_edit_copy(&a, &dest)?;
@@ -3521,11 +3547,14 @@ mod tests {
     fn library_with_a_photo() -> (tempfile::TempDir, tempfile::TempDir, Library, i64) {
         let src = tempfile::tempdir().unwrap();
         let dir = tempfile::tempdir().unwrap();
-        image::RgbImage::from_fn(64, 48, |x, y| image::Rgb([(x * 2) as u8, (y * 3) as u8, 40]))
-            .save(src.path().join("a.jpg"))
-            .unwrap();
+        image::RgbImage::from_fn(64, 48, |x, y| {
+            image::Rgb([(x * 2) as u8, (y * 3) as u8, 40])
+        })
+        .save(src.path().join("a.jpg"))
+        .unwrap();
         let lib = Library::open(dir.path().join("T.photoapp")).unwrap();
-        crate::import::import_folder(&lib, src.path(), &AtomicBool::new(false), &mut |_| {}).unwrap();
+        crate::import::import_folder(&lib, src.path(), &AtomicBool::new(false), &mut |_| {})
+            .unwrap();
         let id = lib.reader().grid(crate::db::Filter::All).unwrap()[0].0;
         (src, dir, lib, id)
     }
@@ -3540,7 +3569,8 @@ mod tests {
             .auto_one_with(id, &mut |attempt| {
                 calls.push(attempt);
                 if attempt == 0 {
-                    lib.set_adjustments(id, Some(r#"{"crop":[0,0,0.5,0.5]}"#)).unwrap();
+                    lib.set_adjustments(id, Some(r#"{"crop":[0,0,0.5,0.5]}"#))
+                        .unwrap();
                 }
             })
             .unwrap();
@@ -3554,10 +3584,16 @@ mod tests {
         // Changed at every attempt: after three it fails and the last
         // adjustments saved by the editor stay.
         let err = lib
-            .auto_one_with(id, &mut |_| lib.set_adjustments(id, Some(r#"{"saturation":7}"#)).unwrap())
+            .auto_one_with(id, &mut |_| {
+                lib.set_adjustments(id, Some(r#"{"saturation":7}"#))
+                    .unwrap()
+            })
             .unwrap_err();
         assert_eq!(err.to_string(), tr!(AdjustmentsBusy).to_string());
-        assert_eq!(lib.asset(id).unwrap().adjustments.as_deref(), Some(r#"{"saturation":7}"#));
+        assert_eq!(
+            lib.asset(id).unwrap().adjustments.as_deref(),
+            Some(r#"{"saturation":7}"#)
+        );
 
         // Moved to the Trash meantime: not written, skipped.
         let skipped = lib
@@ -3568,7 +3604,10 @@ mod tests {
             })
             .unwrap();
         assert!(!skipped);
-        assert_eq!(lib.asset(id).unwrap().adjustments.as_deref(), Some(r#"{"saturation":7}"#));
+        assert_eq!(
+            lib.asset(id).unwrap().adjustments.as_deref(),
+            Some(r#"{"saturation":7}"#)
+        );
     }
 
     #[test]
@@ -3842,19 +3881,23 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("L.photoapp");
         let lib = Library::open(&root).unwrap();
-        let path = lib
-            .backup_catalog("manuale")
-            .unwrap();
+        let path = lib.backup_catalog("manuale").unwrap();
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
         drop(lib);
-        let id = Db::open_reader(&root.join("library.db")).unwrap().library_id().unwrap();
+        let id = Db::open_reader(&root.join("library.db"))
+            .unwrap()
+            .library_id()
+            .unwrap();
         // Backup from before 0.1.6: without identifier.
         rusqlite::Connection::open(&path)
             .unwrap()
             .execute("DELETE FROM meta WHERE key='library_id'", [])
             .unwrap();
         Library::restore_backup(&root, &name).unwrap();
-        let after = Db::open_reader(&root.join("library.db")).unwrap().library_id().unwrap();
+        let after = Db::open_reader(&root.join("library.db"))
+            .unwrap()
+            .library_id()
+            .unwrap();
         assert_eq!(after, id);
         // Backup with a different identifier (e.g. from when the library was
         // a backup copy): the current one wins.
@@ -3867,7 +3910,10 @@ mod tests {
             .execute("UPDATE meta SET value='altro' WHERE key='library_id'", [])
             .unwrap();
         Library::restore_backup(&root, &name).unwrap();
-        let after = Db::open_reader(&root.join("library.db")).unwrap().library_id().unwrap();
+        let after = Db::open_reader(&root.join("library.db"))
+            .unwrap()
+            .library_id()
+            .unwrap();
         assert_eq!(after, id);
     }
 
@@ -4059,10 +4105,7 @@ mod tests {
             .unwrap()
             .elapsed()
             .unwrap_or_default();
-        assert!(
-            age.as_secs() < 600,
-            "current date, not the catalog's"
-        );
+        assert!(age.as_secs() < 600, "current date, not the catalog's");
         // Even when aged, it stays while the restore is running.
         std::fs::File::options()
             .write(true)

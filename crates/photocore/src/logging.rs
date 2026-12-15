@@ -233,10 +233,7 @@ impl RotatingFile {
                     self.retry_rotate_at = Some(std::time::Instant::now() + ROTATE_BACKOFF);
                     if !self.rotate_warned {
                         self.rotate_warned = true;
-                        let _ = writeln!(
-                            std::io::stderr(),
-                            "log rotation failed: {e}"
-                        );
+                        let _ = writeln!(std::io::stderr(), "log rotation failed: {e}");
                     }
                 }
             }

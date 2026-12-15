@@ -12,10 +12,10 @@
 //! After an error, retries use waits that double (up to one hour).
 
 use crate::jobs::JobKind;
-use crate::{blocking, AppState, R};
-use photobackup::engine::Phase;
 use crate::keychain::Keychain;
+use crate::{blocking, AppState, R};
 use photobackup::connect::{self, SecretKind, Secrets};
+use photobackup::engine::Phase;
 use photobackup::secrecy::SecretString;
 use photobackup::{Destination, FsRemote, Layout, Options, Outcome, Remote, RunEnd, State};
 use photocore::{tr, Library};
@@ -197,7 +197,8 @@ pub fn start(app: &AppHandle) {
                 }
                 // An unexpected error in a run does not stop backups
                 // forever: it is logged and retried at the next check.
-                retry = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tick(&app))) {
+                retry = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tick(&app)))
+                {
                     Ok(r) => r,
                     Err(p) => {
                         let msg = p
@@ -326,9 +327,13 @@ fn tick(app: &AppHandle) -> bool {
         }
         let (known, last_try) = {
             let s = state.backup.lock();
-            (s.reachable.get(&d.id).copied(), s.last_try.get(&d.id).copied())
+            (
+                s.reachable.get(&d.id).copied(),
+                s.last_try.get(&d.id).copied(),
+            )
         };
-        let due_now = asked.is_some() || soon || last_try.is_none_or(|t| t.elapsed() >= interval(d));
+        let due_now =
+            asked.is_some() || soon || last_try.is_none_or(|t| t.elapsed() >= interval(d));
         // Network: check only before a run (each check is a request to the
         // service); a disk also to notice when it comes back.
         if is_network(d) && !due_now {
@@ -340,7 +345,11 @@ fn tick(app: &AppHandle) -> bool {
         // permission each time).
         let failed_open = |e: anyhow::Error| {
             log::warn!("{}: {e:#}", d.name);
-            state.backup.lock().last_try.insert(d.id.clone(), Instant::now());
+            state
+                .backup
+                .lock()
+                .last_try
+                .insert(d.id.clone(), Instant::now());
             if let Some(st) = st.as_ref() {
                 let msg = photobackup::error_code(&e);
                 let rec = st
@@ -364,7 +373,11 @@ fn tick(app: &AppHandle) -> bool {
             }
         };
         let reachable = probe(app, d, &remote);
-        let was = state.backup.lock().reachable.insert(d.id.clone(), reachable);
+        let was = state
+            .backup
+            .lock()
+            .reachable
+            .insert(d.id.clone(), reachable);
         changed |= was != Some(reachable);
         if !reachable {
             // The UI shows "unreachable": the user's request does not stay
@@ -384,7 +397,15 @@ fn tick(app: &AppHandle) -> bool {
             }
         };
         let Some(st) = st.as_ref() else { continue };
-        match run_one(app, &lib, st, d, &layout, remote.as_ref(), asked.unwrap_or_default()) {
+        match run_one(
+            app,
+            &lib,
+            st,
+            d,
+            &layout,
+            remote.as_ref(),
+            asked.unwrap_or_default(),
+        ) {
             Started::Yes => changed = true,
             Started::Gone => {}
             Started::Busy => {
@@ -598,7 +619,11 @@ pub async fn backup_add_folder(app: AppHandle, path: String) -> R<Vec<DestView>>
             let parent = dir.parent().map(PathBuf::from).unwrap_or_default();
             let st = State::open(&lib.root)?;
             let cfg = photobackup::location::folder_config(&dir)?;
-            if !st.destinations()?.iter().any(|d| d.folder() == Some(dir.clone())) {
+            if !st
+                .destinations()?
+                .iter()
+                .any(|d| d.folder() == Some(dir.clone()))
+            {
                 let name = parent
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
@@ -711,7 +736,8 @@ pub async fn backup_run_now(
         match id {
             Some(id) => state.backup.force(&id, opts),
             None => {
-                let dests: Vec<Destination> = if photobackup::state::state_path(&lib.root).exists() {
+                let dests: Vec<Destination> = if photobackup::state::state_path(&lib.root).exists()
+                {
                     State::open(&lib.root)?
                         .destinations()?
                         .into_iter()
@@ -756,9 +782,17 @@ pub struct NewRemote {
 fn portable_file_name(name: &str) -> String {
     let s: String = name
         .chars()
-        .map(|c| if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() { '-' } else { c })
+        .map(|c| {
+            if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() {
+                '-'
+            } else {
+                c
+            }
+        })
         .collect();
-    let s = s.trim_matches(|c: char| c == '.' || c == ' ' || c == '-').to_string();
+    let s = s
+        .trim_matches(|c: char| c == '.' || c == ' ' || c == '-')
+        .to_string();
     if s.is_empty() {
         "backup".into()
     } else {
@@ -768,7 +802,11 @@ fn portable_file_name(name: &str) -> String {
 
 /// Asks where to save the recovery key and writes it (Rust side only: the
 /// UI never sees it). Without it, the destination is not created.
-fn save_recovery_key(app: &AppHandle, id: &photobackup::age::x25519::Identity, name: &str) -> anyhow::Result<()> {
+fn save_recovery_key(
+    app: &AppHandle,
+    id: &photobackup::age::x25519::Identity,
+    name: &str,
+) -> anyhow::Result<()> {
     use photobackup::secrecy::ExposeSecret;
     use std::io::Write;
     use tauri_plugin_dialog::DialogExt;
@@ -828,55 +866,100 @@ pub async fn backup_add_remote(app: AppHandle, req: NewRemote) -> R<Vec<DestView
     res
 }
 
-fn add_remote(app: &AppHandle, lib: &Arc<Library>, req: NewRemote) -> anyhow::Result<Vec<DestView>> {
+fn add_remote(
+    app: &AppHandle,
+    lib: &Arc<Library>,
+    req: NewRemote,
+) -> anyhow::Result<Vec<DestView>> {
     let library_id = lib.reader().library_id()?;
     let st = State::open(&lib.root)?;
-    let password = req.password.filter(|p| !p.is_empty()).map(SecretString::from);
-    let (kind, name, mut config, remote, cloud, s3_secret): (&str, String, serde_json::Value, Arc<dyn Remote>, bool, Option<SecretString>) =
-        match req.kind.as_str() {
-            connect::FOLDER_ENCRYPTED => {
-                let parent = PathBuf::from(req.path.unwrap_or_default());
-                let dir = photobackup::location::repository_dir(&parent, &lib.root, &library_id)?;
-                let parent = dir.parent().map(PathBuf::from).unwrap_or_default();
-                if st.destinations()?.iter().any(|d| d.folder() == Some(dir.clone())) {
-                    return views(app, lib);
-                }
-                let name = parent
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| parent.display().to_string());
-                let cfg = photobackup::location::folder_config(&dir)?;
-                let cloud = photobackup::cloud::looks_cloud_synced(&parent);
-                (connect::FOLDER_ENCRYPTED, name, cfg, Arc::new(FsRemote::new(dir)), cloud, None)
+    let password = req
+        .password
+        .filter(|p| !p.is_empty())
+        .map(SecretString::from);
+    let (kind, name, mut config, remote, cloud, s3_secret): (
+        &str,
+        String,
+        serde_json::Value,
+        Arc<dyn Remote>,
+        bool,
+        Option<SecretString>,
+    ) = match req.kind.as_str() {
+        connect::FOLDER_ENCRYPTED => {
+            let parent = PathBuf::from(req.path.unwrap_or_default());
+            let dir = photobackup::location::repository_dir(&parent, &lib.root, &library_id)?;
+            let parent = dir.parent().map(PathBuf::from).unwrap_or_default();
+            if st
+                .destinations()?
+                .iter()
+                .any(|d| d.folder() == Some(dir.clone()))
+            {
+                return views(app, lib);
             }
-            connect::S3 => {
-                let cfg = req.s3.ok_or_else(|| anyhow::anyhow!(tr!(BackupS3Missing)))?;
-                let secret = SecretString::from(req.s3_secret.unwrap_or_default());
-                let remote = photobackup::s3::S3Remote::new(&cfg, &secret)?;
-                let same = |d: &Destination| {
-                    connect::s3_config(d).is_ok_and(|c| {
-                        (c.endpoint.trim(), c.bucket.trim(), c.prefix.trim_matches('/'))
-                            == (cfg.endpoint.trim(), cfg.bucket.trim(), cfg.prefix.trim_matches('/'))
-                    })
-                };
-                if st.destinations()?.iter().any(same) {
-                    return views(app, lib);
-                }
-                let prefix = cfg.prefix.trim_matches('/');
-                let name = if prefix.is_empty() {
-                    cfg.bucket.trim().to_string()
-                } else {
-                    format!("{}/{prefix}", cfg.bucket.trim())
-                };
-                (connect::S3, name, serde_json::json!({ "s3": cfg }), Arc::new(remote), false, Some(secret))
+            let name = parent
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| parent.display().to_string());
+            let cfg = photobackup::location::folder_config(&dir)?;
+            let cloud = photobackup::cloud::looks_cloud_synced(&parent);
+            (
+                connect::FOLDER_ENCRYPTED,
+                name,
+                cfg,
+                Arc::new(FsRemote::new(dir)),
+                cloud,
+                None,
+            )
+        }
+        connect::S3 => {
+            let cfg = req
+                .s3
+                .ok_or_else(|| anyhow::anyhow!(tr!(BackupS3Missing)))?;
+            let secret = SecretString::from(req.s3_secret.unwrap_or_default());
+            let remote = photobackup::s3::S3Remote::new(&cfg, &secret)?;
+            let same = |d: &Destination| {
+                connect::s3_config(d).is_ok_and(|c| {
+                    (
+                        c.endpoint.trim(),
+                        c.bucket.trim(),
+                        c.prefix.trim_matches('/'),
+                    ) == (
+                        cfg.endpoint.trim(),
+                        cfg.bucket.trim(),
+                        cfg.prefix.trim_matches('/'),
+                    )
+                })
+            };
+            if st.destinations()?.iter().any(same) {
+                return views(app, lib);
             }
-            k => anyhow::bail!("unknown destination kind: {k}"),
-        };
+            let prefix = cfg.prefix.trim_matches('/');
+            let name = if prefix.is_empty() {
+                cfg.bucket.trim().to_string()
+            } else {
+                format!("{}/{prefix}", cfg.bucket.trim())
+            };
+            (
+                connect::S3,
+                name,
+                serde_json::json!({ "s3": cfg }),
+                Arc::new(remote),
+                false,
+                Some(secret),
+            )
+        }
+        k => anyhow::bail!("unknown destination kind: {k}"),
+    };
     // The encrypted folder always is.
     let encrypt = req.encrypt || kind == connect::FOLDER_ENCRYPTED;
     let setup = connect::prepare(remote.as_ref(), &library_id, encrypt, password.as_ref())?;
     // Encryption requested: never a destination without a key.
-    if encrypt && matches!(setup, connect::Setup::New(None) | connect::Setup::Existing(None)) {
+    if encrypt
+        && matches!(
+            setup,
+            connect::Setup::New(None) | connect::Setup::Existing(None)
+        )
+    {
         return Err(photobackup::BackupError::NotEncrypted.into());
     }
     let (keys, new_repo) = match setup {
@@ -990,7 +1073,10 @@ fn pending() -> std::sync::MutexGuard<'static, PendingSlot> {
 
 /// Destination to restore from and, if it is a configured destination, the
 /// public key pinned locally (the backup must declare that one).
-fn restore_remote(app: &AppHandle, req: &RestoreFrom) -> anyhow::Result<(Arc<dyn Remote>, Option<String>)> {
+fn restore_remote(
+    app: &AppHandle,
+    req: &RestoreFrom,
+) -> anyhow::Result<(Arc<dyn Remote>, Option<String>)> {
     if let Some(id) = &req.dest {
         let lib = app.state::<AppState>().lib().map_err(anyhow::Error::msg)?;
         let d = State::open(&lib.root)?
@@ -1000,13 +1086,21 @@ fn restore_remote(app: &AppHandle, req: &RestoreFrom) -> anyhow::Result<(Arc<dyn
     }
     match req.kind.as_deref() {
         Some(connect::FOLDER_ENCRYPTED) => Ok((
-            Arc::new(FsRemote::new(PathBuf::from(req.path.clone().unwrap_or_default()))),
+            Arc::new(FsRemote::new(PathBuf::from(
+                req.path.clone().unwrap_or_default(),
+            ))),
             None,
         )),
         Some(connect::S3) => {
-            let cfg = req.s3.as_ref().ok_or_else(|| anyhow::anyhow!(tr!(BackupS3Missing)))?;
+            let cfg = req
+                .s3
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!(tr!(BackupS3Missing)))?;
             let secret = SecretString::from(req.s3_secret.clone().unwrap_or_default());
-            Ok((Arc::new(photobackup::s3::S3Remote::new(cfg, &secret)?), None))
+            Ok((
+                Arc::new(photobackup::s3::S3Remote::new(cfg, &secret)?),
+                None,
+            ))
         }
         k => anyhow::bail!("unknown destination kind: {k:?}"),
     }
@@ -1022,7 +1116,10 @@ pub async fn backup_restore_open(
     use photobackup::restore::Credential;
     blocking(move || {
         let (remote, pinned) = restore_remote(&app, &req)?;
-        let cred = match (req.recovery_file.filter(|p| !p.is_empty()), req.password.filter(|p| !p.is_empty())) {
+        let cred = match (
+            req.recovery_file.filter(|p| !p.is_empty()),
+            req.password.filter(|p| !p.is_empty()),
+        ) {
             (Some(path), _) => {
                 // The file saved at setup is small: a huge file is not a
                 // recovery key.
@@ -1079,13 +1176,16 @@ pub async fn backup_restore_run(app: AppHandle, folder: String) -> R<RestoreDone
         };
         let cancel = _job.cancel_flag();
         let mut last: Option<Instant> = None;
-        let res = photobackup::restore::restore(remote.as_ref(), &src, &target, &cancel, &mut |p| {
-            if last.is_none_or(|t| t.elapsed() >= Duration::from_millis(250)) {
-                last = Some(Instant::now());
-                let _ = app.emit("restore-progress", p.clone());
-            }
-        });
-        let finished = res.as_ref().is_ok_and(|r| !r.cancelled && r.failed.is_empty());
+        let res =
+            photobackup::restore::restore(remote.as_ref(), &src, &target, &cancel, &mut |p| {
+                if last.is_none_or(|t| t.elapsed() >= Duration::from_millis(250)) {
+                    last = Some(Instant::now());
+                    let _ = app.emit("restore-progress", p.clone());
+                }
+            });
+        let finished = res
+            .as_ref()
+            .is_ok_and(|r| !r.cancelled && r.failed.is_empty());
         // Retry or resume is possible without re-entering the password, if
         // the procedure is still open.
         if !finished {
@@ -1159,7 +1259,10 @@ mod tests {
         let now = 100 * day;
         assert_eq!(age_level(&dest(0, Some(now - day), 0), now), Age::Ok);
         assert_eq!(age_level(&dest(0, Some(now - 8 * day), 0), now), Age::Warn);
-        assert_eq!(age_level(&dest(0, Some(now - 31 * day), 0), now), Age::Alarm);
+        assert_eq!(
+            age_level(&dest(0, Some(now - 31 * day), 0), now),
+            Age::Alarm
+        );
         // Never succeeded: warning after one day, alarm after 30.
         assert_eq!(age_level(&dest(0, None, now - 3600), now), Age::Ok);
         assert_eq!(age_level(&dest(0, None, now - 2 * day), now), Age::Warn);

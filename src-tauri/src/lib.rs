@@ -978,7 +978,10 @@ async fn auto_adjust(
     // of the photo that stays visible is measured.
     let geometry = match geometry.as_deref() {
         None => None,
-        Some(j) => Some(photocore::edits::Adjustments::parse(j).ok_or_else(|| tr!(AdjustmentsUnreadable).to_string())?),
+        Some(j) => Some(
+            photocore::edits::Adjustments::parse(j)
+                .ok_or_else(|| tr!(AdjustmentsUnreadable).to_string())?,
+        ),
     };
     blocking(move || lib.auto_adjust(id, geometry.as_ref())).await
 }
@@ -999,7 +1002,9 @@ async fn auto_adjust_many(
         let cancel = job.cancel_flag();
         let mut last: Option<std::time::Instant> = None;
         lib.auto_adjust_many(&ids, &cancel, &mut |done, total| {
-            if done == total || last.is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(200)) {
+            if done == total
+                || last.is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(200))
+            {
                 last = Some(std::time::Instant::now());
                 let _ = app.emit("auto-progress", (done, total));
             }

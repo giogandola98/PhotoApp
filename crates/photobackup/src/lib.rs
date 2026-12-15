@@ -12,10 +12,10 @@ pub mod restore;
 pub mod s3;
 pub mod state;
 
-pub use engine::{error_code, run, run_with, BackupError, Options, Outcome, Progress, Report};
-pub use layout::Layout;
 /// Secret and key types, for callers.
 pub use age;
 pub use age::secrecy;
+pub use engine::{error_code, run, run_with, BackupError, Options, Outcome, Progress, Report};
+pub use layout::Layout;
 pub use remote::{FsRemote, Remote};
 pub use state::{Destination, RunEnd, State};

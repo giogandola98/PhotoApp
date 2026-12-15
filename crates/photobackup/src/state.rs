@@ -419,7 +419,15 @@ impl State {
             )?;
             let t = now();
             for d in items {
-                st.execute(params![dest, d.name, d.size as i64, d.hash, d.stamp, t, d.plain])?;
+                st.execute(params![
+                    dest,
+                    d.name,
+                    d.size as i64,
+                    d.hash,
+                    d.stamp,
+                    t,
+                    d.plain
+                ])?;
             }
         }
         tx.commit()?;
@@ -531,7 +539,14 @@ impl State {
         };
         self.conn.execute(
             "UPDATE runs SET ended_at=?2, uploaded=?3, bytes=?4, deleted=?5, error=?6 WHERE id=?1",
-            params![run, t, uploaded as i64, bytes as i64, deleted as i64, run_error],
+            params![
+                run,
+                t,
+                uploaded as i64,
+                bytes as i64,
+                deleted as i64,
+                run_error
+            ],
         )?;
         if let Some(r) = remaining {
             self.conn.execute(
@@ -605,8 +620,12 @@ mod tests {
         let s = State::open(dir.path()).unwrap();
         let o = &s.objects("d").unwrap()["originals/ab/x"];
         assert_eq!((o.size, o.plain.as_deref()), (3, None));
-        s.mark_done("d", "blobs/cd/y", 4, "h2", None, Some("hash")).unwrap();
-        assert_eq!(s.objects("d").unwrap()["blobs/cd/y"].plain.as_deref(), Some("hash"));
+        s.mark_done("d", "blobs/cd/y", 4, "h2", None, Some("hash"))
+            .unwrap();
+        assert_eq!(
+            s.objects("d").unwrap()["blobs/cd/y"].plain.as_deref(),
+            Some("hash")
+        );
         drop(s);
         // Reopening does not migrate again.
         let s = State::open(dir.path()).unwrap();
@@ -628,7 +647,8 @@ mod tests {
             )
             .unwrap();
         assert_eq!(d.folder().unwrap(), PathBuf::from("/Volumes/X/L.photoapp"));
-        s.mark_done(&d.id, "originals/ab/x", 3, "h", None, Some("x")).unwrap();
+        s.mark_done(&d.id, "originals/ab/x", 3, "h", None, Some("x"))
+            .unwrap();
         s.set_missing(&d.id, &["originals/ab/x".into()], Some(5))
             .unwrap();
         assert_eq!(
@@ -636,7 +656,8 @@ mod tests {
             Some(5)
         );
         // Copied again: the missing mark goes away.
-        s.mark_done(&d.id, "originals/ab/x", 3, "h", None, Some("x")).unwrap();
+        s.mark_done(&d.id, "originals/ab/x", 3, "h", None, Some("x"))
+            .unwrap();
         assert_eq!(
             s.objects(&d.id).unwrap()["originals/ab/x"].missing_since,
             None
@@ -655,8 +676,16 @@ mod tests {
         let ok = d3.last_ok;
         std::thread::sleep(std::time::Duration::from_millis(1100));
         let run = s.run_started(&d.id).unwrap();
-        s.run_ended(run, &d.id, 0, 0, 0, Some(2), RunEnd::Incomplete("incomplete"))
-            .unwrap();
+        s.run_ended(
+            run,
+            &d.id,
+            0,
+            0,
+            0,
+            Some(2),
+            RunEnd::Incomplete("incomplete"),
+        )
+        .unwrap();
         let d4 = s.destination(&d.id).unwrap().unwrap();
         assert_eq!((d4.last_ok, d4.failures, d4.remaining), (ok, 0, Some(2)));
         // Take-over and cancellation are not errors; `None` leaves `remaining`

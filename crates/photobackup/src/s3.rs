@@ -46,7 +46,9 @@ const ANSWER_MAX: u64 = 16 << 20;
 /// Text body of a response, at most `cap` bytes.
 fn text_capped(r: reqwest::blocking::Response, cap: u64) -> Result<String> {
     let mut buf = Vec::new();
-    r.take(cap + 1).read_to_end(&mut buf).map_err(|e| anyhow::anyhow!("S3: {e}"))?;
+    r.take(cap + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| anyhow::anyhow!("S3: {e}"))?;
     if buf.len() as u64 > cap {
         bail!("S3: response too large");
     }
@@ -146,7 +148,11 @@ pub fn scrub(s: &str) -> String {
     s.split_whitespace()
         .map(|w| {
             let lw = w.to_ascii_lowercase();
-            if lw.contains("x-amz-") || lw.contains("signature") || lw.contains("credential") || w.contains('?') {
+            if lw.contains("x-amz-")
+                || lw.contains("signature")
+                || lw.contains("credential")
+                || w.contains('?')
+            {
                 "[…]"
             } else {
                 w
@@ -166,7 +172,12 @@ fn xml_value(body: &str, tag: &str) -> Option<String> {
 /// S3 error code from the XML body (`<Code>NoSuchBucket</Code>`).
 fn error_code(body: &str) -> String {
     xml_value(body, "Code")
-        .map(|c| c.chars().filter(|c| c.is_ascii_alphanumeric()).take(64).collect())
+        .map(|c| {
+            c.chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .take(64)
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -208,7 +219,10 @@ impl S3Remote {
             }
             _ => bail!(photocore::tr!(BackupS3NeedsHttps)),
         }
-        if !endpoint.username().is_empty() || endpoint.password().is_some() || endpoint.query().is_some() {
+        if !endpoint.username().is_empty()
+            || endpoint.password().is_some()
+            || endpoint.query().is_some()
+        {
             bail!("the S3 address must not contain credentials or parameters");
         }
         let style = if cfg.path_style {
@@ -216,8 +230,13 @@ impl S3Remote {
         } else {
             UrlStyle::VirtualHost
         };
-        let bucket = Bucket::new(endpoint, style, cfg.bucket.trim().to_string(), cfg.region.trim().to_string())
-            .map_err(|e| anyhow::anyhow!("invalid S3 bucket: {e}"))?;
+        let bucket = Bucket::new(
+            endpoint,
+            style,
+            cfg.bucket.trim().to_string(),
+            cfg.region.trim().to_string(),
+        )
+        .map_err(|e| anyhow::anyhow!("invalid S3 bucket: {e}"))?;
         let prefix = cfg.prefix.trim().trim_matches('/');
         let root = if prefix.is_empty() {
             String::new()
@@ -317,7 +336,12 @@ impl S3Remote {
 
     /// Multipart upload. Returns the expected ETag (MD5 of the parts' MD5s,
     /// `-<number of parts>`).
-    fn put_multipart(&self, key: &str, first: Vec<u8>, src: &mut dyn Read) -> Result<(u64, String)> {
+    fn put_multipart(
+        &self,
+        key: &str,
+        first: Vec<u8>,
+        src: &mut dyn Read,
+    ) -> Result<(u64, String)> {
         let create = actions::CreateMultipartUpload::new(&self.bucket, Some(&self.creds), key);
         let url = create.sign(SIGN_FOR);
         let r = self
@@ -331,7 +355,8 @@ impl S3Remote {
             .context("S3: invalid response when starting the upload")?;
         let res = self.upload_parts(key, &id, first, src);
         if res.is_err() {
-            let abort = actions::AbortMultipartUpload::new(&self.bucket, Some(&self.creds), key, &id);
+            let abort =
+                actions::AbortMultipartUpload::new(&self.bucket, Some(&self.creds), key, &id);
             let url = abort.sign(SIGN_FOR);
             if let Err(e) = self.send(&|| self.client.delete(url.clone()), true) {
                 log::warn!("S3: multipart upload not aborted: {e:#}");
@@ -340,7 +365,13 @@ impl S3Remote {
         res
     }
 
-    fn upload_parts(&self, key: &str, id: &str, first: Vec<u8>, src: &mut dyn Read) -> Result<(u64, String)> {
+    fn upload_parts(
+        &self,
+        key: &str,
+        id: &str,
+        first: Vec<u8>,
+        src: &mut dyn Read,
+    ) -> Result<(u64, String)> {
         let mut etags: Vec<String> = Vec::new();
         let mut digests: Vec<u8> = Vec::new();
         let mut total = 0u64;
@@ -349,7 +380,10 @@ impl S3Remote {
             if buf.is_empty() {
                 break;
             }
-            let number = u16::try_from(etags.len() + 1).ok().filter(|&n| n <= 10_000).context("file too large for S3")?;
+            let number = u16::try_from(etags.len() + 1)
+                .ok()
+                .filter(|&n| n <= 10_000)
+                .context("file too large for S3")?;
             let (md5, raw) = md5_b64(&buf);
             let mut a = actions::UploadPart::new(&self.bucket, Some(&self.creds), key, number, id);
             a.headers_mut().insert("content-md5", md5.clone());
@@ -437,7 +471,12 @@ impl S3Remote {
     }
 
     /// Names and sizes under `prefix` (with `delimiter`, only that level).
-    fn list_keys(&self, prefix: &str, delimiter: bool, max: Option<usize>) -> Result<Vec<(String, u64)>> {
+    fn list_keys(
+        &self,
+        prefix: &str,
+        delimiter: bool,
+        max: Option<usize>,
+    ) -> Result<Vec<(String, u64)>> {
         let mut out = Vec::new();
         let mut token: Option<String> = None;
         for _ in 0..MAX_LIST_PAGES {
@@ -490,7 +529,10 @@ impl S3Remote {
 /// From the responses to `?versioning` and `?object-lock`: `None` if the
 /// service does not say (permission denied, feature not supported).
 fn protected_from(versioning: Option<&str>, lock: Option<&str>) -> Option<bool> {
-    let enabled = |t: Option<&str>, tag| t.and_then(|t| xml_value(t, tag)).is_some_and(|v| v == "Enabled");
+    let enabled = |t: Option<&str>, tag| {
+        t.and_then(|t| xml_value(t, tag))
+            .is_some_and(|v| v == "Enabled")
+    };
     if enabled(versioning, "Status") || enabled(lock, "ObjectLockEnabled") {
         return Some(true);
     }
@@ -533,10 +575,17 @@ impl Remote for S3Remote {
         a.with_delimiter("/");
         a.with_max_keys(1);
         let url = a.sign(SIGN_FOR);
-        let res = self.send_tries(&|| self.client.get(url.clone()).timeout(PROBE_TIMEOUT), false, 1);
+        let res = self.send_tries(
+            &|| self.client.get(url.clone()).timeout(PROBE_TIMEOUT),
+            false,
+            1,
+        );
         match res {
             Ok(_) => Ok(()),
-            Err(e) if e.downcast_ref::<S3Error>().is_some_and(|s| s.status.is_none()) => {
+            Err(e)
+                if e.downcast_ref::<S3Error>()
+                    .is_some_and(|s| s.status.is_none()) =>
+            {
                 log::info!("S3 not reachable: {e}");
                 Err(crate::engine::BackupError::Unreachable.into())
             }
@@ -655,7 +704,10 @@ pub(crate) fn test_remote(prefix: &str) -> Option<S3Remote> {
         endpoint,
         region: "us-east-1".into(),
         bucket: "photoapp-test".into(),
-        prefix: format!("{prefix}-{}", chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)),
+        prefix: format!(
+            "{prefix}-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ),
         path_style: true,
         access_key: std::env::var("PHOTOBACKUP_S3_KEY").ok()?,
     };
@@ -681,9 +733,14 @@ mod tests {
         assert!(r.is_empty().unwrap());
         assert_eq!(r.stat("a/b").unwrap(), None);
         let (n, h) = r.put("a/b", &mut &b"ciao"[..]).unwrap();
-        assert_eq!((n, h.as_str()), (4, blake3::hash(b"ciao").to_hex().as_str()));
+        assert_eq!(
+            (n, h.as_str()),
+            (4, blake3::hash(b"ciao").to_hex().as_str())
+        );
         assert!(r.verify("a/b", 4, &h).unwrap());
-        assert!(!r.verify("a/b", 4, blake3::hash(b"altro").to_hex().as_ref()).unwrap());
+        assert!(!r
+            .verify("a/b", 4, blake3::hash(b"altro").to_hex().as_ref())
+            .unwrap());
         assert_eq!(r.stat("a/b").unwrap(), Some(4));
         assert!(!r.is_empty().unwrap());
         // Large: multipart, verified with the parts' ETag.
@@ -702,7 +759,11 @@ mod tests {
         names.sort();
         assert_eq!(
             names,
-            vec![("b".into(), 4), ("grande".into(), big.len() as u64), ("una".into(), PART as u64)]
+            vec![
+                ("b".into(), 4),
+                ("grande".into(), big.len() as u64),
+                ("una".into(), PART as u64)
+            ]
         );
         assert!(r.list("vuota").unwrap().is_empty());
         for n in ["a/b", "a/grande", "a/una", "a/non-c-e"] {
@@ -748,7 +809,10 @@ mod tests {
         };
         let bad = S3Remote::new(&cfg, &SecretString::from("sbagliato".to_string())).unwrap();
         let e = bad.probe().unwrap_err();
-        assert!(e.downcast_ref::<crate::engine::BackupError>().is_none(), "{e:#}");
+        assert!(
+            e.downcast_ref::<crate::engine::BackupError>().is_none(),
+            "{e:#}"
+        );
         assert!(!format!("{e:#}").contains("sbagliato"));
     }
 
@@ -756,9 +820,16 @@ mod tests {
     fn errors_never_carry_signatures_or_credentials() {
         let s = scrub("error sending request for url (https://b.s3.amazonaws.com/k?X-Amz-Signature=abc&X-Amz-Credential=AKIA)");
         assert!(!s.contains("Signature") && !s.contains("AKIA"), "{s}");
-        assert_eq!(error_code("<Error><Code>AccessDenied</Code><Message>x</Message></Error>"), "AccessDenied");
+        assert_eq!(
+            error_code("<Error><Code>AccessDenied</Code><Message>x</Message></Error>"),
+            "AccessDenied"
+        );
         assert_eq!(error_code("niente"), "");
-        let e = S3Error { status: Some(403), code: "AccessDenied".into(), transient: false };
+        let e = S3Error {
+            status: Some(403),
+            code: "AccessDenied".into(),
+            transient: false,
+        };
         assert_eq!(e.to_string(), "S3 403 AccessDenied");
     }
 
@@ -782,7 +853,8 @@ mod tests {
         assert_eq!(protected_from(Some(on), None), Some(true));
         assert_eq!(protected_from(Some(off), Some(lock)), Some(true));
         assert_eq!(protected_from(Some(off), Some("")), Some(false));
-        let suspended = "<VersioningConfiguration><Status>Suspended</Status></VersioningConfiguration>";
+        let suspended =
+            "<VersioningConfiguration><Status>Suspended</Status></VersioningConfiguration>";
         assert_eq!(protected_from(Some(suspended), Some("")), Some(false));
         // Object Lock not read: unknown.
         assert_eq!(protected_from(Some(suspended), None), None);

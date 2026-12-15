@@ -338,9 +338,7 @@ impl ImportGuard {
             }
             let why = match heal(lib, w) {
                 Heal::Done => {
-                    log::warn!(
-                        "{name}: original damaged on read-back, rewritten from the source"
-                    );
+                    log::warn!("{name}: original damaged on read-back, rewritten from the source");
                     continue;
                 }
                 Heal::Kept(why) => {
@@ -423,10 +421,7 @@ impl ImportGuard {
                 match std::fs::remove_file(b) {
                     Ok(()) => {}
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => log::warn!(
-                        "{}: pre-import backup not deleted: {e}",
-                        b.display()
-                    ),
+                    Err(e) => log::warn!("{}: pre-import backup not deleted: {e}", b.display()),
                 }
             }
         }
@@ -507,10 +502,7 @@ fn heal(lib: &Library, w: &Written) -> Heal {
         Ok(Some(b)) => b,
         Ok(None) => return Heal::Failed(tr!(SourceChanged).into()),
         Err(e) => {
-            log::warn!(
-                "original {}: rewrite from the source failed: {e:#}",
-                w.hash
-            );
+            log::warn!("original {}: rewrite from the source failed: {e:#}", w.hash);
             return Heal::Failed(format!("{e:#}"));
         }
     };

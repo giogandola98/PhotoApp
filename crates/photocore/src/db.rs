@@ -1972,7 +1972,13 @@ impl Db {
             .query_row(
                 "SELECT adjustments, adj_ver, trashed_at IS NOT NULL FROM assets WHERE id=?1",
                 [id],
-                |r| Ok(AdjState { json: r.get(0)?, ver: r.get(1)?, trashed: r.get(2)? }),
+                |r| {
+                    Ok(AdjState {
+                        json: r.get(0)?,
+                        ver: r.get(1)?,
+                        trashed: r.get(2)?,
+                    })
+                },
             )
             .optional()?)
     }
@@ -2902,7 +2908,11 @@ pub fn check_integrity(path: &Path, quick: bool) -> Result<()> {
     let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     // `quick_check` skips the comparison between tables and indexes: much
     // faster on large catalogs, enough for a freshly made copy.
-    let pragma = if quick { "PRAGMA quick_check(1)" } else { "PRAGMA integrity_check(1)" };
+    let pragma = if quick {
+        "PRAGMA quick_check(1)"
+    } else {
+        "PRAGMA integrity_check(1)"
+    };
     let res: String = conn.query_row(pragma, [], |r| r.get(0))?;
     anyhow::ensure!(res == "ok", "{}: {res}", tr!(CatalogDamaged));
     Ok(())
@@ -3415,11 +3425,17 @@ mod tests {
             .is_err());
         assert!(db
             .conn
-            .execute("INSERT INTO keywords(name, name_key, created_at) VALUES ('a|b', 'a|b', 0)", [])
+            .execute(
+                "INSERT INTO keywords(name, name_key, created_at) VALUES ('a|b', 'a|b', 0)",
+                []
+            )
             .is_err());
         assert!(db
             .conn
-            .execute("INSERT INTO keywords(name, name_key, created_at) VALUES ('MARE', 'mare', 0)", [])
+            .execute(
+                "INSERT INTO keywords(name, name_key, created_at) VALUES ('MARE', 'mare', 0)",
+                []
+            )
             .is_err());
         assert!(db
             .conn
@@ -3428,7 +3444,11 @@ mod tests {
         // At most 8 levels: a chain 100..107, then a branch of 3
         // levels (200..202) that can only be moved where it fits.
         for i in 0..8 {
-            let parent = if i == 0 { "NULL".to_string() } else { (99 + i).to_string() };
+            let parent = if i == 0 {
+                "NULL".to_string()
+            } else {
+                (99 + i).to_string()
+            };
             db.conn
                 .execute(
                     &format!("INSERT INTO keywords(id, parent_id, name, name_key, created_at) VALUES ({}, {parent}, 'l{i}', 'l{i}', 0)", 100 + i),
@@ -4305,7 +4325,10 @@ mod tests {
         );
         assert!(db.damaged_hashes().unwrap().is_empty());
         // The pre-existing photo stays, visible again, with its Live.
-        let v = db.asset(old_photo).unwrap().expect("already imported: stays");
+        let v = db
+            .asset(old_photo)
+            .unwrap()
+            .expect("already imported: stays");
         assert_eq!(v.live_video_id, Some(old_clip));
         let visible: i64 = db
             .conn
@@ -4821,7 +4844,10 @@ mod tests {
         db.record_verify(&[(h('f'), Damage::Corrupt)], &[], 0)
             .unwrap();
         db.forget_failed_import(&h('f'), start).unwrap();
-        assert!(db.asset(new_photo).unwrap().is_none(), "the new one is removed");
+        assert!(
+            db.asset(new_photo).unwrap().is_none(),
+            "the new one is removed"
+        );
         let v = db.asset(old_photo).unwrap().expect("the old one stays");
         assert_eq!(v.edited_hash.as_deref(), Some(h('f').as_str()));
         assert!(

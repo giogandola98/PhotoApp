@@ -16,7 +16,7 @@ full review (see `CLAUDE.md`) before the tag.
 | 0.1.11 | Backup to SFTP | 3b |
 | 0.1.12 | Immich: one-off import, continuous sync, Immich as a backup destination (section 13) | 3c |
 | 0.1.13 | Editing several photos together with undo; star ratings and keywords (XMP) | 4, 5 |
-| 0.1.14 | Smart albums; shared analysis pipeline, duplicates and similar photos | 6, 7 |
+| 0.1.14 | Smart albums; shared analysis pipeline, duplicates and similar photos; RAW+JPEG pairs shown as one photo (section 5.1) | 6, 7 |
 | 0.1.15 | Content search (local CLIP) | 8 |
 | 0.1.16 | Direct import from iPhone and cameras | 9 |
 | 0.1.17 | Memories and trips; accessibility (section 11) | 10 |
@@ -417,6 +417,23 @@ Estimate: 5 days.
   - "accept suggestions" only for the safest category.
 
 Estimate: 5 days, plus 2 for the shared pipeline.
+
+### 5.1 RAW+JPEG pairs (decided by the user on 2026-12-15)
+- **Detection**: same source folder, same file name without extension
+  (`IMG_1234.CR2` + `IMG_1234.JPG`), same EXIF capture time to the second and
+  same camera (make, model, serial when present). Apple Photos pairs (`_4`
+  RAW next to the JPEG original) count too. Run at import and once on
+  existing libraries.
+- **Shown as one photo**: the grid shows the RAW; the JPEG is linked to it
+  (catalog column `pair_of`), never deleted.
+- **In the viewer**: a button switches the preview between RAW and JPEG.
+- **At import**: option "Don't import the JPEG of RAW+JPEG pairs". Off by
+  default (the JPEG is the camera's rendering, someone may want it); when
+  on, the import log lists the skipped JPEGs.
+- **Export, backup, trash, albums**: the pair moves together; export follows
+  the chosen version (RAW original, JPEG, or both).
+- Excluded from duplicate detection (above).
+- Estimate: 2 days.
 
 ## 6. Feature 5 — Smart albums
 - **Schema**: `albums.rules` as JSON `{match: all|any, rules: [...]}`, with one level of nested groups.

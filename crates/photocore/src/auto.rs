@@ -46,7 +46,17 @@ fn round2<S: serde::Serializer>(v: &f32, s: S) -> Result<S::Ok, S::Error> {
 impl Auto {
     fn adjustments(&self) -> Adjustments {
         // Destructured: a new field in `Auto` cannot be forgotten here.
-        let Auto { exposure, contrast, highlights, shadows, whites, blacks, temp, tint, vibrance } = *self;
+        let Auto {
+            exposure,
+            contrast,
+            highlights,
+            shadows,
+            whites,
+            blacks,
+            temp,
+            tint,
+            vibrance,
+        } = *self;
         Adjustments {
             exposure,
             contrast,
@@ -125,7 +135,11 @@ impl Stats {
     /// Fraction of the samples above (`above`) or below the threshold `l`.
     fn frac(&self, l: f32, above: bool) -> f32 {
         let b = ((l * BINS as f32) as usize).min(BINS);
-        let c: u32 = if above { self.hist[b..].iter().sum() } else { self.hist[..b].iter().sum() };
+        let c: u32 = if above {
+            self.hist[b..].iter().sum()
+        } else {
+            self.hist[..b].iter().sum()
+        };
         c as f32 / self.n.max(1) as f32
     }
     fn std(&self) -> f32 {
@@ -171,7 +185,11 @@ impl Sampler {
             chroma += f.iter().cloned().fold(0.0, f32::max) - f.iter().cloned().fold(1.0, f32::min);
         }
         let n = self.px.len() as u32;
-        Stats { hist, n, chroma: chroma / n.max(1) as f32 }
+        Stats {
+            hist,
+            n,
+            chroma: chroma / n.max(1) as f32,
+        }
     }
 
     /// Conservative white balance. The average cast of the mid-to-light tones
@@ -191,7 +209,11 @@ impl Sampler {
         const FULL: f64 = 0.08;
         let spread = |c: [f64; 3]| {
             let (hi, lo) = (c[0].max(c[1]).max(c[2]), c[0].min(c[1]).min(c[2]));
-            if hi > 0.0 { (hi - lo) / hi } else { 1.0 }
+            if hi > 0.0 {
+                (hi - lo) / hi
+            } else {
+                1.0
+            }
         };
         let mean = |neutral_only: bool| {
             let (mut sum, mut n) = ([0.0f64; 3], 0usize);
@@ -282,7 +304,9 @@ pub fn auto(img: &RgbImage) -> Option<Auto> {
         solve(-2.5, 2.5, |ev| s.measure(&with_ev(ev)).pct(0.5) >= target)
     };
     if ev > 0.0 {
-        let ev_clip = solve(0.0, 2.5, |ev| s.measure(&with_ev(ev)).frac(0.97, true) > clipped0);
+        let ev_clip = solve(0.0, 2.5, |ev| {
+            s.measure(&with_ev(ev)).frac(0.97, true) > clipped0
+        });
         ev = ev.min(ev_clip);
     }
     // Low-key or high-key scenes: only part of the correction, within two stops.
@@ -349,14 +373,18 @@ mod tests {
             // Slightly brighter rows: a little texture, same color.
             let l = l * (0.95 + 0.05 * ((y / 20) % 2) as f32);
             let base = [l, l, l];
-            Rgb(std::array::from_fn(|i| ((base[i] * gain * cast[i]).clamp(0.0, 1.0) * 255.0) as u8))
+            Rgb(std::array::from_fn(|i| {
+                ((base[i] * gain * cast[i]).clamp(0.0, 1.0) * 255.0) as u8
+            }))
         })
     }
 
     fn median_luma(img: &RgbImage) -> f32 {
         let mut l: Vec<f32> = img
             .pixels()
-            .map(|p| (0.2126 * p.0[0] as f32 + 0.7152 * p.0[1] as f32 + 0.0722 * p.0[2] as f32) / 255.0)
+            .map(|p| {
+                (0.2126 * p.0[0] as f32 + 0.7152 * p.0[1] as f32 + 0.0722 * p.0[2] as f32) / 255.0
+            })
             .collect();
         l.sort_by(f32::total_cmp);
         l[l.len() / 2]
@@ -396,10 +424,18 @@ mod tests {
         let strong = run(&scene(0.9, [0.8, 0.95, 1.15]));
         assert_eq!(strong.temp, 0.0, "{strong:?}");
         // Uniform cream wall: not pushed towards blue.
-        let cream = run(&RgbImage::from_fn(100, 100, |x, _| Rgb([225, 215, 200 + (x % 3) as u8])));
-        assert!(cream.temp.abs() <= 3.0 && cream.tint.abs() <= 3.0, "{cream:?}");
+        let cream = run(&RgbImage::from_fn(100, 100, |x, _| {
+            Rgb([225, 215, 200 + (x % 3) as u8])
+        }));
+        assert!(
+            cream.temp.abs() <= 3.0 && cream.tint.abs() <= 3.0,
+            "{cream:?}"
+        );
         let neutral = run(&scene(0.9, [1.0, 1.0, 1.0]));
-        assert!(neutral.temp.abs() <= 1.0 && neutral.tint.abs() <= 1.0, "{neutral:?}");
+        assert!(
+            neutral.temp.abs() <= 1.0 && neutral.tint.abs() <= 1.0,
+            "{neutral:?}"
+        );
     }
 
     #[test]
@@ -438,7 +474,17 @@ mod tests {
             RgbImage::from_pixel(10, 10, Rgb([0, 0, 255])),
         ] {
             let a = run(&img);
-            for v in [a.exposure, a.contrast, a.highlights, a.shadows, a.whites, a.blacks, a.temp, a.tint, a.vibrance] {
+            for v in [
+                a.exposure,
+                a.contrast,
+                a.highlights,
+                a.shadows,
+                a.whites,
+                a.blacks,
+                a.temp,
+                a.tint,
+                a.vibrance,
+            ] {
                 assert!(v.is_finite() && v.abs() <= 100.0, "{a:?}");
             }
             assert!(a.exposure.abs() <= 2.0);
@@ -455,9 +501,15 @@ mod tests {
 
     #[test]
     fn merging_keeps_geometry_and_other_settings() {
-        let a = Auto { exposure: 0.5, temp: 10.0, ..Default::default() };
+        let a = Auto {
+            exposure: 0.5,
+            temp: 10.0,
+            ..Default::default()
+        };
         let json = a
-            .merge_into(Some(r#"{"rot":90,"crop":[0,0,0.5,1],"saturation":20,"exposure":-1}"#))
+            .merge_into(Some(
+                r#"{"rot":90,"crop":[0,0,0.5,1],"saturation":20,"exposure":-1}"#,
+            ))
             .unwrap();
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(v["rot"], 90);
@@ -465,7 +517,12 @@ mod tests {
         assert_eq!(v["crop"][2], 0.5);
         assert_eq!(v["exposure"], 0.5);
         // Two decimals, not the widened f32 value.
-        let j = Auto { exposure: 0.85, ..Default::default() }.merge_into(None).unwrap();
+        let j = Auto {
+            exposure: 0.85,
+            ..Default::default()
+        }
+        .merge_into(None)
+        .unwrap();
         assert!(j.contains("\"exposure\":0.85"), "{j}");
         assert_eq!(v["temp"], 10.0);
         // No adjustments: only light and color.

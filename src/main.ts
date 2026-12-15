@@ -1211,8 +1211,15 @@ class App {
   // ---------- Export ----------
 
   private exportOpts: ExportOptions = (() => {
-    const def: ExportOptions = { format: "original", apply_edits: false, quality: 92, max_side: null, folders: "flat", xmp: false, set_mtime: true, live_video: true, edited_copy: false };
-    try { return { ...def, ...JSON.parse(getPref("exportOptions") ?? "{}") }; } catch { return def; }
+    const def: ExportOptions = { format: "original", version: "original", quality: 92, max_side: null, folders: "flat", xmp: false, set_mtime: true, live_video: true };
+    try {
+      const { apply_edits, edited_copy, ...saved } = JSON.parse(getPref("exportOptions") ?? "{}") as Partial<ExportOptions> & { apply_edits?: boolean; edited_copy?: boolean };
+      const o = { ...def, ...saved };
+      // Options saved before 0.1.10: JPEG/PNG always carried the edits,
+      // "original" only with "apply edits".
+      if (!saved.version) o.version = edited_copy ? "both" : apply_edits || o.format !== "original" ? "edited" : "original";
+      return o;
+    } catch { return def; }
   })();
 
   /** Dialog with the export options, then folder choice and progress. */
@@ -1232,12 +1239,12 @@ class App {
     const quality = h("input", { type: "range", min: "50", max: "100", value: String(o.quality) });
     const qVal = h("span", { class: "muted" }, String(o.quality));
     quality.addEventListener("input", () => { o.quality = +quality.value; qVal.textContent = quality.value; });
-    const editsRow = check(t("export.applyEdits"), o.apply_edits, (v) => (o.apply_edits = v));
+    const versionRow = h("label", { class: "field" }, t("export.version"),
+      sel(o.version, [["original", t("export.versionOrig")], ["edited", t("export.versionEdited")], ["both", t("export.versionBoth")]], (v) => (o.version = v)));
     const qualityRow = h("label", { class: "field" }, t("export.quality"), h("div", { class: "row" }, quality, qVal));
     const sizeRow = h("label", { class: "field" }, t("export.size"),
       sel(String(o.max_side ?? 0), [["0", t("export.sizeOrig")], ...["4096", "2048", "1080"].map((px): [string, string] => [px, t("export.sizeLong", { px })])], (v) => (o.max_side = +v || null)));
     const update = () => {
-      editsRow.hidden = o.format !== "original";
       qualityRow.hidden = o.format !== "jpeg";
       sizeRow.hidden = o.format === "original";
     };
@@ -1246,7 +1253,7 @@ class App {
       title: t("export.title", { count: ids.length }),
       body: [
         h("label", { class: "field" }, t("export.format"), sel(o.format, [["original", t("export.formatOrig")], ["jpeg", "JPEG"], ["png", "PNG"]], (v) => (o.format = v))),
-        editsRow, qualityRow, sizeRow,
+        versionRow, qualityRow, sizeRow,
         h("label", { class: "field" }, t("export.folders"), sel(o.folders, [["flat", t("export.foldersNone")], ["date", t("export.foldersDate")], ["album", t("export.foldersAlbum")]], (v) => (o.folders = v))),
         check(t("export.xmp"), o.xmp, (v) => (o.xmp = v)),
         check(t("export.mtime"), o.set_mtime, (v) => (o.set_mtime = v)),

@@ -127,10 +127,11 @@ export interface AppleReport { progress: Progress; missing_originals: number; al
   /** Photos library files that belong to no item (not imported). */
   unmatched: string[] }
 export interface ExportOptions {
-  format: "original" | "jpeg" | "png"; apply_edits: boolean; quality: number; max_side: number | null;
+  format: "original" | "jpeg" | "png";
+  /** Original, edited version where there is one, or both ("<name> (edited).<ext>" next to the original). */
+  version: "original" | "edited" | "both";
+  quality: number; max_side: number | null;
   folders: "flat" | "date" | "album"; xmp: boolean; set_mtime: boolean; live_video: boolean;
-  /** Next to the original, the edited version too ("<name> (edited).<ext>"). */
-  edited_copy: boolean;
 }
 export interface OfflineLibrary { path: string; error: string | null;
   /** Known reason: catalog locked by another app or created by a newer version (restoring does not help). */

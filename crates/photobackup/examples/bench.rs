@@ -44,7 +44,10 @@ fn main() -> anyhow::Result<()> {
     let lib = Library::open(work.join("Bench.photoapp"))?;
     let t = Instant::now();
     add_blobs(&lib, 0, n, size)?;
-    println!("synthetic library: {n} originals of {size} bytes in {:.1?}", t.elapsed());
+    println!(
+        "synthetic library: {n} originals of {size} bytes in {:.1?}",
+        t.elapsed()
+    );
     let state = State::open(&lib.root)?;
     let cfg = serde_json::json!({ "path": disk.join("Bench.photoapp") });
     let dest = state.add_destination("folder", "Disco", &cfg, false)?;
@@ -53,12 +56,20 @@ fn main() -> anyhow::Result<()> {
     let go = |label: &str| -> anyhow::Result<()> {
         let t = Instant::now();
         let mut phases: Vec<(String, Instant)> = vec![];
-        let out = photobackup::run(&lib, &state, &dest, &remote, Options::default(), &cancel, &mut |p| {
-            let ph = format!("{:?}", p.phase);
-            if phases.last().map(|(x, _)| x != &ph).unwrap_or(true) {
-                phases.push((ph, Instant::now()));
-            }
-        })?;
+        let out = photobackup::run(
+            &lib,
+            &state,
+            &dest,
+            &remote,
+            Options::default(),
+            &cancel,
+            &mut |p| {
+                let ph = format!("{:?}", p.phase);
+                if phases.last().map(|(x, _)| x != &ph).unwrap_or(true) {
+                    phases.push((ph, Instant::now()));
+                }
+            },
+        )?;
         let total = t.elapsed();
         let mut line = String::new();
         for (i, (ph, at)) in phases.iter().enumerate() {
@@ -66,7 +77,9 @@ fn main() -> anyhow::Result<()> {
             line.push_str(&format!("{ph} {:.2?}  ", end - *at));
         }
         let rep = match out {
-            photobackup::Outcome::Complete(r) => format!("uploaded {} adopted {}", r.uploaded, r.adopted),
+            photobackup::Outcome::Complete(r) => {
+                format!("uploaded {} adopted {}", r.uploaded, r.adopted)
+            }
             o => format!("{o:?}"),
         };
         println!("{label}: {total:.2?}  ({rep})  {line}");

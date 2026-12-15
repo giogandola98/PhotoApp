@@ -35,12 +35,28 @@ pub enum Folders {
     Album,
 }
 
+/// Which version of each item to export.
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Version {
+    /// The original, without any edit (in the chosen format).
+    #[default]
+    Original,
+    /// The edited version where there is one (the app's adjustments applied,
+    /// or the render made in Apple Photos), the original elsewhere.
+    Edited,
+    /// The original and, next to it, the edited version where there is one,
+    /// as "<name> (edited).<ext>" in the app's language.
+    Both,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct ExportOptions {
     pub format: Format,
-    /// With `Original`: edited photos come out as JPEG with the edits.
-    pub apply_edits: bool,
+    /// Original, edited version or both. With `Format::Original` an edited
+    /// photo whose edits are the app's adjustments comes out as JPEG.
+    pub version: Version,
     /// JPEG quality (1-100).
     pub quality: u8,
     /// Maximum long side in pixels (only for converted photos).
@@ -52,24 +68,19 @@ pub struct ExportOptions {
     pub set_mtime: bool,
     /// Also export the Live Photo video.
     pub live_video: bool,
-    /// Next to the original also the edited version (the one made in Apple
-    /// Photos or the app's adjustments applied), as
-    /// "<name> (edited).<ext>" in the app's language.
-    pub edited_copy: bool,
 }
 
 impl Default for ExportOptions {
     fn default() -> Self {
         Self {
             format: Format::Original,
-            apply_edits: false,
+            version: Version::Original,
             quality: 92,
             max_side: None,
             folders: Folders::Flat,
             xmp: false,
             set_mtime: true,
             live_video: true,
-            edited_copy: false,
         }
     }
 }
@@ -207,12 +218,11 @@ pub fn export(
 pub fn library_options() -> ExportOptions {
     ExportOptions {
         format: Format::Original,
-        apply_edits: false,
+        version: Version::Both,
         folders: Folders::Date,
         xmp: true,
         set_mtime: true,
         live_video: true,
-        edited_copy: true,
         ..Default::default()
     }
 }
@@ -234,7 +244,11 @@ pub fn export_library(
         &ids,
         dest,
         &ExportOptions {
-            edited_copy,
+            version: if edited_copy {
+                Version::Both
+            } else {
+                Version::Original
+            },
             ..library_options()
         },
         cancel,
@@ -428,8 +442,19 @@ fn edited_suffix(ext: &str) -> String {
 enum EditedOut {
     /// Ready-made render (Apple Photos): the file as is.
     Blob { hash: String, ext: String },
-    /// App adjustments to apply: JPEG.
+    /// Decoded and written in the output format, with the app's adjustments.
     Render,
+}
+
+/// The main file of an item.
+enum MainOut {
+    /// The original, bit-for-bit identical.
+    Original,
+    /// The render made in Apple Photos, as is.
+    EditedBlob { hash: String },
+    /// Decoded and written in the output format; `edited`: the edited
+    /// version (Apple Photos render and app adjustments), else the original.
+    Render { edited: bool },
 }
 
 /// What to write for an item, with the names already chosen.
@@ -438,11 +463,27 @@ struct Plan {
     dir: PathBuf,
     base: String,
     out_ext: String,
-    convert: bool,
+    main: MainOut,
     adj: Option<Adjustments>,
     /// Live video with its extension (already cleaned).
     live: Option<(AssetDetail, String)>,
     edited: Option<EditedOut>,
+}
+
+/// Format of the decoded files: the chosen one, JPEG when "original" is
+/// asked but there are edits to render.
+fn render_format(o: &ExportOptions) -> Format {
+    match o.format {
+        Format::Original => Format::Jpeg,
+        f => f,
+    }
+}
+
+fn format_ext(f: Format) -> &'static str {
+    match f {
+        Format::Png => "png",
+        _ => "jpg",
+    }
 }
 
 /// First phase (sequential): folder and free names of an item.
@@ -463,12 +504,26 @@ fn plan_one(
     let (stem, orig_ext) = export_stem_and_ext(name, &a.ext);
     let adj = a.adjustments.as_deref().and_then(Adjustments::parse);
     let video = a.kind == "video";
-    // Convert only if requested (format) or if there are edits to apply.
-    let convert = !video && (o.format != Format::Original || (o.apply_edits && adj.is_some()));
-    let out_ext = match (convert, o.format) {
-        (false, _) => orig_ext.clone(),
-        (true, Format::Png) => "png".into(),
-        (true, _) => "jpg".into(),
+    let apple = match (&a.edited_hash, &a.edited_ext) {
+        (Some(h), Some(e)) => Some((h.clone(), safe_ext(e, "jpg"))),
+        _ => None,
+    };
+    // Edits that can be applied: videos only have the Apple Photos render.
+    let has_edits = (adj.is_some() && !video) || apple.is_some();
+    let render_ext = format_ext(render_format(o));
+    let (main, out_ext) = if o.version == Version::Edited && has_edits {
+        match &apple {
+            // An Apple Photos render is copied as is when no decoding is
+            // needed: original format and no app adjustment on top.
+            Some((h, e)) if video || (o.format == Format::Original && adj.is_none()) => {
+                (MainOut::EditedBlob { hash: h.clone() }, e.clone())
+            }
+            _ => (MainOut::Render { edited: true }, render_ext.into()),
+        }
+    } else if video || o.format == Format::Original {
+        (MainOut::Original, orig_ext.clone())
+    } else {
+        (MainOut::Render { edited: false }, render_ext.into())
     };
     let live = match (o.live_video, a.live_video_id) {
         (true, Some(v)) => {
@@ -478,19 +533,17 @@ fn plan_one(
         }
         _ => None,
     };
-    // The separate edited version is needed only if the main file is the
-    // original (when converting with the edits they are already in it).
-    let edited = if !o.edited_copy || convert {
+    let edited = if o.version != Version::Both || !has_edits {
         None
-    } else if adj.is_some() && !video {
-        Some(EditedOut::Render)
     } else {
-        match (&a.edited_hash, &a.edited_ext) {
-            (Some(h), Some(e)) => Some(EditedOut::Blob {
-                hash: h.clone(),
-                ext: safe_ext(e, "jpg"),
-            }),
-            _ => None,
+        match &apple {
+            Some((h, e)) if video || (o.format == Format::Original && adj.is_none()) => {
+                Some(EditedOut::Blob {
+                    hash: h.clone(),
+                    ext: e.clone(),
+                })
+            }
+            _ => Some(EditedOut::Render),
         }
     };
     let mut suffixes = vec![format!(".{out_ext}")];
@@ -498,7 +551,7 @@ fn plan_one(
         suffixes.push(format!(".{ext}"));
     }
     match &edited {
-        Some(EditedOut::Render) => suffixes.push(edited_suffix("jpg")),
+        Some(EditedOut::Render) => suffixes.push(edited_suffix(render_ext)),
         Some(EditedOut::Blob { ext, .. }) => suffixes.push(edited_suffix(ext)),
         None => {}
     }
@@ -508,11 +561,39 @@ fn plan_one(
         dir,
         base,
         out_ext,
-        convert,
+        main,
         adj,
         live,
         edited,
     })
+}
+
+/// Decodes an item: the edited version (Apple Photos render, then the app's
+/// adjustments) or the untouched original; resized only for a converted
+/// export.
+fn render(
+    lib: &Library,
+    a: &AssetDetail,
+    adj: Option<&Adjustments>,
+    edited: bool,
+    o: &ExportOptions,
+) -> Result<DynamicImage> {
+    let mut img = if edited {
+        lib.full_image(a)?
+    } else {
+        lib.original_image(a)?
+    };
+    if let Some(adj) = adj.filter(|_| edited) {
+        img = DynamicImage::ImageRgb8(edits::apply(&img, adj));
+    }
+    if o.format != Format::Original {
+        if let Some(max) = o.max_side.filter(|&m| m > 0) {
+            if img.width().max(img.height()) > max {
+                img = img.resize(max, max, image::imageops::FilterType::Lanczos3);
+            }
+        }
+    }
+    Ok(img)
 }
 
 /// Second phase (parallel): writes the files of an item.
@@ -522,30 +603,22 @@ fn write_one(lib: &Library, plan: &Plan, o: &ExportOptions) -> Result<()> {
         dir,
         base,
         out_ext,
-        convert,
+        main,
         adj,
         live,
         edited,
     } = plan;
     std::fs::create_dir_all(dir)?;
     let target = dir.join(format!("{base}.{out_ext}"));
+    let fmt = render_format(o);
 
-    if *convert {
-        let mut img = lib.full_image(a)?;
-        if let Some(adj) = adj
-            .as_ref()
-            .filter(|_| o.apply_edits || o.format != Format::Original)
-        {
-            img = DynamicImage::ImageRgb8(edits::apply(&img, adj));
+    match main {
+        MainOut::Original => lib.export_blob(a, &target)?,
+        MainOut::EditedBlob { hash } => lib.export_hash(hash, &a.filename, &target)?,
+        MainOut::Render { edited } => {
+            let img = render(lib, a, adj.as_ref(), *edited, o)?;
+            write_image(&img, &target, fmt, o.quality)?;
         }
-        if let Some(max) = o.max_side.filter(|&m| m > 0) {
-            if img.width().max(img.height()) > max {
-                img = img.resize(max, max, image::imageops::FilterType::Lanczos3);
-            }
-        }
-        write_image(&img, &target, o.format, o.quality)?;
-    } else {
-        lib.export_blob(a, &target)?;
     }
     let mut written = vec![target.clone()];
     if let Some((v, ext)) = live {
@@ -555,12 +628,9 @@ fn write_one(lib: &Library, plan: &Plan, o: &ExportOptions) -> Result<()> {
     }
     match edited {
         Some(EditedOut::Render) => {
-            let t = dir.join(format!("{base}{}", edited_suffix("jpg")));
-            let mut img = lib.full_image(a)?;
-            if let Some(adj) = adj {
-                img = DynamicImage::ImageRgb8(edits::apply(&img, adj));
-            }
-            write_image(&img, &t, Format::Jpeg, o.quality)?;
+            let t = dir.join(format!("{base}{}", edited_suffix(format_ext(fmt))));
+            let img = render(lib, a, adj.as_ref(), true, o)?;
+            write_image(&img, &t, fmt, o.quality)?;
             written.push(t);
         }
         Some(EditedOut::Blob { hash, ext }) => {

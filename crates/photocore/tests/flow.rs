@@ -54,10 +54,7 @@ fn import_edit_export() {
 
     let lib = Library::open(libdir.path().join("T.photoapp")).unwrap();
     let p = import::import_folder(&lib, src.path(), &AtomicBool::new(false), &mut |_| {}).unwrap();
-    assert_eq!(
-        p.imported, 1,
-        "the duplicate must not be imported twice"
-    );
+    assert_eq!(p.imported, 1, "the duplicate must not be imported twice");
 
     let id = lib.db().grid(photocore::db::Filter::All).unwrap()[0].0;
     // Album without duplicating storage.
@@ -83,7 +80,7 @@ fn import_edit_export() {
 
     let out = tempfile::tempdir().unwrap();
     let opts = photocore::export::ExportOptions {
-        apply_edits: true,
+        version: photocore::export::Version::Edited,
         ..Default::default()
     };
     photocore::export::export(
@@ -353,7 +350,7 @@ fn orphans_can_be_recovered_or_deleted() {
 
 #[test]
 fn export_with_options() {
-    use photocore::export::{export, ExportOptions, Folders, Format};
+    use photocore::export::{export, ExportOptions, Folders, Format, Version};
     let src = tempfile::tempdir().unwrap();
     let libdir = tempfile::tempdir().unwrap();
     let out = tempfile::tempdir().unwrap();
@@ -408,6 +405,7 @@ fn export_with_options() {
     // Downscaled JPEG with the edits (half crop), by date.
     let o = ExportOptions {
         format: Format::Jpeg,
+        version: Version::Edited,
         max_side: Some(200),
         folders: Folders::Date,
         ..Default::default()
@@ -427,6 +425,42 @@ fn export_with_options() {
         (200, 200),
         "400x400 crop downscaled to 200"
     );
+
+    // Converted original without the edits, and next to it the edited
+    // version in the same format.
+    let both = out.path().join("both");
+    let o = ExportOptions {
+        format: Format::Png,
+        version: Version::Both,
+        ..Default::default()
+    };
+    let p = export(&lib, &[id], &both, &o, &AtomicBool::new(false), &mut |_| {}).unwrap();
+    assert!(p.errors.is_empty(), "{:?}", p.errors);
+    let orig = image::open(both.join("mare.png")).unwrap();
+    assert_eq!(
+        (orig.width(), orig.height()),
+        (800, 400),
+        "original: no crop"
+    );
+    let names: Vec<String> = std::fs::read_dir(&both)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names.len(), 2, "{names:?}");
+    let edited = names.iter().find(|n| *n != "mare.png").unwrap();
+    assert!(edited.ends_with(").png"), "{edited}");
+    let e = image::open(both.join(edited)).unwrap();
+    assert_eq!((e.width(), e.height()), (400, 400), "edited: half crop");
+
+    // Original format, edited version: the app's edits come out as JPEG.
+    let ed = out.path().join("edited");
+    let o = ExportOptions {
+        version: Version::Edited,
+        ..Default::default()
+    };
+    export(&lib, &[id], &ed, &o, &AtomicBool::new(false), &mut |_| {}).unwrap();
+    let e = image::open(ed.join("mare.jpg")).unwrap();
+    assert_eq!((e.width(), e.height()), (400, 400));
 
     // Cancelled before starting: no files.
     let cancel = AtomicBool::new(true);
@@ -1031,11 +1065,7 @@ fn export_whole_library() {
         ]
     );
     let edited = image::open(dir.join("nascosta (edited).jpg")).unwrap();
-    assert_eq!(
-        edited.width(),
-        320,
-        "edited version at full resolution"
-    );
+    assert_eq!(edited.width(), 320, "edited version at full resolution");
     // Bit-for-bit identical originals, file date = capture date.
     assert_eq!(
         std::fs::read(dir.join("IMG_1.jpg")).unwrap(),
@@ -1268,10 +1298,7 @@ fn rebuild_regenerates_only_existing_previews() {
     lib.rebuild(&AtomicBool::new(false), true, &|_, _, _| {})
         .unwrap();
     assert!(shown.exists(), "preview already seen: regenerated");
-    assert!(
-        !other.exists(),
-        "no new preview for photos never opened"
-    );
+    assert!(!other.exists(), "no new preview for photos never opened");
     assert!(lib.cache_gen().unwrap() > g);
 }
 
@@ -1421,10 +1448,7 @@ fn temps_and_old_edit_copies_are_swept() {
     );
     age(&sidecar);
     assert_eq!(lib.expire_edit_copies(max).0, 1);
-    assert!(
-        !copy.exists() && sidecar.exists(),
-        "the editor edits stay"
-    );
+    assert!(!copy.exists() && sidecar.exists(), "the editor edits stay");
     // Reopening the photo in the editor brings the copy back.
     assert!(lib.edit_copy(a.id).unwrap().exists());
     // A file saved next to it by the editor (export) always stays; a copy
@@ -1864,9 +1888,7 @@ fn small_imports_skip_the_catalog_copy_after_a_recent_automatic_backup() {
     for n in backups_labelled(&lib, BACKUP_BEFORE_IMPORT) {
         std::fs::remove_file(lib.root.join("backups").join(n)).unwrap();
     }
-    lib.auto_backup_if_due()
-        .unwrap()
-        .expect("automatic backup");
+    lib.auto_backup_if_due().unwrap().expect("automatic backup");
     // Few files and today's automatic backup: no extra copy.
     let g = ImportGuard::begin(&lib, 20).unwrap();
     assert!(backups_labelled(&lib, BACKUP_BEFORE_IMPORT).is_empty());
@@ -1901,10 +1923,7 @@ fn pending_deletes_never_remove_a_blob_the_catalog_knows() {
         .execute_raw("ALTER TABLE blobs RENAME TO blobs_altrove")
         .unwrap();
     assert_eq!(lib.retry_pending_deletes(), 0);
-    assert!(
-        blob.exists(),
-        "a catalog error is not an 'unknown blob'"
-    );
+    assert!(blob.exists(), "a catalog error is not an 'unknown blob'");
     lib.db()
         .execute_raw("ALTER TABLE blobs_altrove RENAME TO blobs")
         .unwrap();
@@ -2225,10 +2244,7 @@ fn small_import_skip_needs_an_unchanged_catalog_and_a_past_backup() {
     use photocore::import::{ImportGuard, BACKUP_BEFORE_IMPORT};
     let src = tempfile::tempdir().unwrap();
     let (_d, lib) = open_with(src.path(), &["a.jpg"]);
-    let made = lib
-        .auto_backup_if_due()
-        .unwrap()
-        .expect("automatic backup");
+    let made = lib.auto_backup_if_due().unwrap().expect("automatic backup");
     assert!(lib.recent_auto_backup());
     // The catalog changed after the backup: the copy is made.
     lib.db()
@@ -2606,7 +2622,10 @@ fn failed_import_never_removes_content_an_older_item_uses() {
         ..Default::default()
     };
     guard.finish(&lib, &mut p, &mut |_| {});
-    assert!(lib.asset(a.id).is_ok(), "the item that already existed stays");
+    assert!(
+        lib.asset(a.id).is_ok(),
+        "the item that already existed stays"
+    );
     assert!(blob.exists(), "its original stays");
     assert!(lib.reader().pending_deletes().unwrap().is_empty());
     assert_eq!(
@@ -2643,10 +2662,7 @@ fn a_rolled_back_chunk_leaves_no_bookkeeping() {
     let mut p = Progress::default();
     let r = import::import_items(&lib, &items, &AtomicBool::new(false), &mut p, &mut |_| {});
     assert!(r.is_err());
-    assert!(
-        p.written.is_empty(),
-        "no rows: nothing to check again"
-    );
+    assert!(p.written.is_empty(), "no rows: nothing to check again");
     assert_eq!((p.done, p.imported, p.repaired, p.bytes_in), (0, 0, 0, 0));
     lib.db().execute_raw("DROP TRIGGER no_second").unwrap();
     assert!(lib
@@ -2758,19 +2774,32 @@ fn auto_enhance_many_items() {
         .copied()
         .find(|&id| lib.asset(id).unwrap().kind != "video")
         .unwrap();
-    lib.set_adjustments(photo, Some(r#"{"rot":90,"crop":[0.1,0,0.8,1],"saturation":15}"#))
-        .unwrap();
+    lib.set_adjustments(
+        photo,
+        Some(r#"{"rot":90,"crop":[0.1,0,0.8,1],"saturation":15}"#),
+    )
+    .unwrap();
 
     // Stop before starting: nothing changes.
-    let before: Vec<Option<String>> = ids.iter().map(|&id| lib.asset(id).unwrap().adjustments).collect();
+    let before: Vec<Option<String>> = ids
+        .iter()
+        .map(|&id| lib.asset(id).unwrap().adjustments)
+        .collect();
     let stopped = lib
         .auto_adjust_many(&ids, &AtomicBool::new(true), &mut |_, _| {})
         .unwrap();
     assert!(stopped.cancelled && stopped.done == 0);
-    let now: Vec<Option<String>> = ids.iter().map(|&id| lib.asset(id).unwrap().adjustments).collect();
+    let now: Vec<Option<String>> = ids
+        .iter()
+        .map(|&id| lib.asset(id).unwrap().adjustments)
+        .collect();
     assert_eq!(before, now);
     // A video is not enhanced.
-    let video = ids.iter().copied().find(|&id| lib.asset(id).unwrap().kind == "video").unwrap();
+    let video = ids
+        .iter()
+        .copied()
+        .find(|&id| lib.asset(id).unwrap().kind == "video")
+        .unwrap();
     assert!(lib.auto_adjust(video, None).is_err());
 
     // Repeated ids count only once.
@@ -2778,7 +2807,9 @@ fn auto_enhance_many_items() {
     twice.extend(&ids);
     let mut seen = Vec::new();
     let rep = lib
-        .auto_adjust_many(&twice, &AtomicBool::new(false), &mut |d, t| seen.push((d, t)))
+        .auto_adjust_many(&twice, &AtomicBool::new(false), &mut |d, t| {
+            seen.push((d, t))
+        })
         .unwrap();
     assert_eq!((rep.done, rep.skipped, rep.failed), (2, 1, 0), "{rep:?}");
     assert_eq!(seen.last(), Some(&(3, 3)));
@@ -2789,7 +2820,11 @@ fn auto_enhance_many_items() {
             continue;
         }
         let adj = photocore::edits::Adjustments::parse(a.adjustments.as_deref().unwrap()).unwrap();
-        assert!(adj.exposure > 0.3, "dark photo brightened: {:?}", a.adjustments);
+        assert!(
+            adj.exposure > 0.3,
+            "dark photo brightened: {:?}",
+            a.adjustments
+        );
         if id == photo {
             assert_eq!(adj.rot, 90);
             assert_eq!(adj.crop, Some([0.1, 0.0, 0.8, 1.0]));
@@ -2804,15 +2839,26 @@ fn auto_enhance_many_items() {
     // Item in the trash: skipped.
     lib.db().trash(&[photo], Some(1)).unwrap();
     let saved = lib.asset(photo).unwrap().adjustments;
-    let rep = lib.auto_adjust_many(&[photo], &AtomicBool::new(false), &mut |_, _| {}).unwrap();
+    let rep = lib
+        .auto_adjust_many(&[photo], &AtomicBool::new(false), &mut |_, _| {})
+        .unwrap();
     assert_eq!((rep.done, rep.skipped), (0, 1));
     assert_eq!(lib.asset(photo).unwrap().adjustments, saved);
     lib.db().trash(&[photo], None).unwrap();
     // Unreadable saved adjustments: error, they are not overwritten.
     lib.set_adjustments(photo, Some("non json")).unwrap();
-    let rep = lib.auto_adjust_many(&[photo, 999_999], &AtomicBool::new(false), &mut |_, _| {}).unwrap();
-    assert_eq!((rep.done, rep.failed, rep.errors.len()), (0, 2, 2), "{rep:?}");
-    assert_eq!(lib.asset(photo).unwrap().adjustments.as_deref(), Some("non json"));
+    let rep = lib
+        .auto_adjust_many(&[photo, 999_999], &AtomicBool::new(false), &mut |_, _| {})
+        .unwrap();
+    assert_eq!(
+        (rep.done, rep.failed, rep.errors.len()),
+        (0, 2, 2),
+        "{rep:?}"
+    );
+    assert_eq!(
+        lib.asset(photo).unwrap().adjustments.as_deref(),
+        Some("non json")
+    );
     // Conditional write: with an old version nothing is written.
     let db = lib.db();
     let ver = db.adjustments_state(photo).unwrap().unwrap().ver;

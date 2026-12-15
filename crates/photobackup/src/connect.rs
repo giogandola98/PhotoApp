@@ -64,8 +64,13 @@ pub fn recipient_of(d: &Destination) -> Option<String> {
 }
 
 pub fn s3_config(d: &Destination) -> Result<S3Config> {
-    serde_json::from_value(d.config.get("s3").cloned().context("S3 destination without configuration")?)
-        .context("invalid S3 configuration")
+    serde_json::from_value(
+        d.config
+            .get("s3")
+            .cloned()
+            .context("S3 destination without configuration")?,
+    )
+    .context("invalid S3 configuration")
 }
 
 /// S3 client of a configured destination (only the S3 secret).
@@ -77,7 +82,10 @@ fn s3_remote(d: &Destination, secrets: &dyn Secrets) -> Result<S3Remote> {
 pub fn open(d: &Destination, secrets: &dyn Secrets) -> Result<(Arc<dyn Remote>, Layout)> {
     let keys = |d: &Destination| -> Result<Option<Keys>> {
         match recipient_of(d) {
-            Some(r) => Ok(Some(Keys::from_local(&r, &secret(secrets, &d.id, SecretKind::Keys)?)?)),
+            Some(r) => Ok(Some(Keys::from_local(
+                &r,
+                &secret(secrets, &d.id, SecretKind::Keys)?,
+            )?)),
             None => Ok(None),
         }
     };
@@ -85,9 +93,15 @@ pub fn open(d: &Destination, secrets: &dyn Secrets) -> Result<(Arc<dyn Remote>, 
         FOLDER => Ok((Arc::new(FsRemote::new(path_of(d)?)), Layout::Mirror)),
         FOLDER_ENCRYPTED => {
             let k = keys(d)?.context("encrypted folder without a key")?;
-            Ok((Arc::new(FsRemote::new(path_of(d)?)), Layout::Repository(Some(k))))
+            Ok((
+                Arc::new(FsRemote::new(path_of(d)?)),
+                Layout::Repository(Some(k)),
+            ))
         }
-        S3 => Ok((Arc::new(s3_remote(d, secrets)?), Layout::Repository(keys(d)?))),
+        S3 => Ok((
+            Arc::new(s3_remote(d, secrets)?),
+            Layout::Repository(keys(d)?),
+        )),
         k => bail!("unknown destination kind: {k}"),
     }
 }
@@ -176,11 +190,19 @@ mod tests {
     pub struct MemSecrets(Mutex<HashMap<String, String>>);
     impl Secrets for MemSecrets {
         fn get(&self, dest: &str, kind: SecretKind) -> Result<Option<SecretString>> {
-            Ok(self.0.lock().unwrap().get(&kind.account(dest)).map(|s| SecretString::from(s.clone())))
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .get(&kind.account(dest))
+                .map(|s| SecretString::from(s.clone())))
         }
         fn set(&self, dest: &str, kind: SecretKind, value: &SecretString) -> Result<()> {
             use age::secrecy::ExposeSecret;
-            self.0.lock().unwrap().insert(kind.account(dest), value.expose_secret().to_string());
+            self.0
+                .lock()
+                .unwrap()
+                .insert(kind.account(dest), value.expose_secret().to_string());
             Ok(())
         }
         fn delete(&self, dest: &str, kind: SecretKind) -> Result<()> {
@@ -196,26 +218,50 @@ mod tests {
     #[test]
     fn prepare_new_then_reconnect_with_the_password() {
         let r = FakeRemote::default();
-        let Setup::New(Some((keys, id, protected))) = prepare(&r, "lib", true, Some(&pw("una password lunga"))).unwrap() else {
+        let Setup::New(Some((keys, id, protected))) =
+            prepare(&r, "lib", true, Some(&pw("una password lunga"))).unwrap()
+        else {
             panic!("new encrypted destination")
         };
         layout::init_repository(&r, "lib", "d1", "w", Some((&keys, &protected))).unwrap();
         // Another library does not reuse it; a non-empty destination is not taken.
-        assert_eq!(crate::engine::error_code(&prepare(&r, "altra", true, None).err().unwrap()), "other_library");
+        assert_eq!(
+            crate::engine::error_code(&prepare(&r, "altra", true, None).err().unwrap()),
+            "other_library"
+        );
         let r2 = FakeRemote::default();
         r2.files.lock().unwrap().insert("x".into(), vec![1]);
-        assert_eq!(crate::engine::error_code(&prepare(&r2, "lib", true, None).err().unwrap()), "not_empty");
+        assert_eq!(
+            crate::engine::error_code(&prepare(&r2, "lib", true, None).err().unwrap()),
+            "not_empty"
+        );
         // Unencrypted backup: never in place of a requested encrypted one.
         let plain = FakeRemote::default();
         crate::layout::init_repository(&plain, "lib", "d", "w", None).unwrap();
-        assert_eq!(crate::engine::error_code(&prepare(&plain, "lib", true, Some(&pw("una password lunga"))).err().unwrap()), "not_encrypted");
-        assert!(matches!(prepare(&plain, "lib", false, None).unwrap(), Setup::Existing(None)));
+        assert_eq!(
+            crate::engine::error_code(
+                &prepare(&plain, "lib", true, Some(&pw("una password lunga")))
+                    .err()
+                    .unwrap()
+            ),
+            "not_encrypted"
+        );
+        assert!(matches!(
+            prepare(&plain, "lib", false, None).unwrap(),
+            Setup::Existing(None)
+        ));
         // Reconnected with the password: same keys.
         assert_eq!(
-            crate::engine::error_code(&prepare(&r, "lib", true, Some(&pw("password sbagliata"))).err().unwrap()),
+            crate::engine::error_code(
+                &prepare(&r, "lib", true, Some(&pw("password sbagliata")))
+                    .err()
+                    .unwrap()
+            ),
             "wrong_password"
         );
-        let Setup::Existing(Some(again)) = prepare(&r, "lib", true, Some(&pw("una password lunga"))).unwrap() else {
+        let Setup::Existing(Some(again)) =
+            prepare(&r, "lib", true, Some(&pw("una password lunga"))).unwrap()
+        else {
             panic!("existing repository")
         };
         assert_eq!(again.recipient(), keys.recipient());
@@ -246,7 +292,10 @@ mod tests {
             catalog_mark: None,
             checked_at: None,
         };
-        assert_eq!(crate::engine::error_code(&open(&d, &s).err().unwrap()), "secret_missing");
+        assert_eq!(
+            crate::engine::error_code(&open(&d, &s).err().unwrap()),
+            "secret_missing"
+        );
         s.set("d", SecretKind::Keys, &keys.local_secret()).unwrap();
         let (_, l) = open(&d, &s).unwrap();
         assert!(l.encrypted());
@@ -264,9 +313,15 @@ mod tests {
             }),
             ..d
         };
-        assert_eq!(crate::engine::error_code(&remote(&s3, &s).err().unwrap()), "secret_missing");
+        assert_eq!(
+            crate::engine::error_code(&remote(&s3, &s).err().unwrap()),
+            "secret_missing"
+        );
         s.set("d", SecretKind::S3, &pw("segreto")).unwrap();
         assert!(remote(&s3, &s).is_ok());
-        assert_eq!(crate::engine::error_code(&open(&s3, &s).err().unwrap()), "secret_missing");
+        assert_eq!(
+            crate::engine::error_code(&open(&s3, &s).err().unwrap()),
+            "secret_missing"
+        );
     }
 }

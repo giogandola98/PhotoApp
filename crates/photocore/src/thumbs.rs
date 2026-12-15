@@ -690,10 +690,7 @@ mod tests {
             sums[2],
             100.0 * (sums[2] as f64 / sums[0] as f64 - 1.0),
         );
-        assert!(
-            sums[1] < sums[0],
-            "optimized tables must reduce the size"
-        );
+        assert!(sums[1] < sums[0], "optimized tables must reduce the size");
         // Standard tables in use: the optimized ones make the files
         // unreadable for `image` (see `cache_jpeg_decodes_with_image`).
         let t = downscale(&imgs[0], THUMB_SIZE);
@@ -851,12 +848,17 @@ mod tests {
         assert!(cr3_preview(fake_cr3(&bad, 0).path(), 1600).is_err());
         // No PRVW box: no preview, `rawler` will be used.
         let mut f = tempfile::NamedTempFile::new().unwrap();
-        std::io::Write::write_all(&mut f, &[0, 0, 0, 16, b'f', b't', b'y', b'p', 0, 0, 0, 0, 0, 0, 0, 0]).unwrap();
+        std::io::Write::write_all(
+            &mut f,
+            &[0, 0, 0, 16, b'f', b't', b'y', b'p', 0, 0, 0, 0, 0, 0, 0, 0],
+        )
+        .unwrap();
         assert!(cr3_preview(f.path(), 1600).unwrap().is_none());
         // Absurd box size, also 64-bit after a first box: no overflow of
         // the sum.
         let mut f = tempfile::NamedTempFile::new().unwrap();
-        std::io::Write::write_all(&mut f, &[0xff, 0xff, 0xff, 0xff, b'u', b'u', b'i', b'd']).unwrap();
+        std::io::Write::write_all(&mut f, &[0xff, 0xff, 0xff, 0xff, b'u', b'u', b'i', b'd'])
+            .unwrap();
         assert!(cr3_preview(f.path(), 1600).is_err());
         let mut f = tempfile::NamedTempFile::new().unwrap();
         let mut b = vec![0, 0, 0, 16, b'f', b't', b'y', b'p', 0, 0, 0, 0, 0, 0, 0, 0];

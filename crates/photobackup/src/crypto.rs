@@ -153,14 +153,16 @@ pub fn identity_matches(id: &age::x25519::Identity, recipient: &str) -> bool {
 
 /// Identity from the recovery key (`AGE-SECRET-KEY-1…`).
 pub fn parse_recovery_key(s: &str) -> Result<age::x25519::Identity> {
-    age::x25519::Identity::from_str(s.trim())
-        .map_err(|_| anyhow::anyhow!("invalid recovery key"))
+    age::x25519::Identity::from_str(s.trim()).map_err(|_| anyhow::anyhow!("invalid recovery key"))
 }
 
 /// Password-protected identity, for `keys/<id>.age` on the destination.
 pub fn protect_identity(id: &age::x25519::Identity, password: &SecretString) -> Result<Vec<u8>> {
     if password.expose_secret().chars().count() < MIN_PASSWORD_CHARS {
-        bail!(photocore::tr!(BackupPasswordShort, count = MIN_PASSWORD_CHARS));
+        bail!(photocore::tr!(
+            BackupPasswordShort,
+            count = MIN_PASSWORD_CHARS
+        ));
     }
     let enc = age::Encryptor::with_user_passphrase(password.clone());
     let mut out = Vec::new();
@@ -361,11 +363,12 @@ mod tests {
         // Weak parameters offered by a hostile destination.
         let mut r = age::scrypt::Recipient::new(pw("una password lunga"));
         r.set_work_factor(10);
-        let e = age::Encryptor::with_recipients(std::iter::once(&r as &dyn age::Recipient))
-            .unwrap();
+        let e =
+            age::Encryptor::with_recipients(std::iter::once(&r as &dyn age::Recipient)).unwrap();
         let mut weak = Vec::new();
         let mut w = e.wrap_output(&mut weak).unwrap();
-        w.write_all(id.to_string().expose_secret().as_bytes()).unwrap();
+        w.write_all(id.to_string().expose_secret().as_bytes())
+            .unwrap();
         w.finish().unwrap();
         assert!(unlock_identity(&weak, &pw("una password lunga")).is_err());
     }

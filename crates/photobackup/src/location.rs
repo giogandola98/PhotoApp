@@ -35,7 +35,13 @@ pub fn repository_dir(parent: &Path, lib_root: &Path, library_id: &str) -> Resul
     pick_dir(parent, lib_root, library_id, "photoapp-encrypted", false)
 }
 
-fn pick_dir(parent: &Path, lib_root: &Path, library_id: &str, ext: &str, mirror: bool) -> Result<PathBuf> {
+fn pick_dir(
+    parent: &Path,
+    lib_root: &Path,
+    library_id: &str,
+    ext: &str,
+    mirror: bool,
+) -> Result<PathBuf> {
     let parent = std::fs::canonicalize(parent)?;
     anyhow::ensure!(parent.is_dir(), tr!(BackupNotAFolder));
     let root = std::fs::canonicalize(lib_root)?;
@@ -70,7 +76,9 @@ fn pick_dir(parent: &Path, lib_root: &Path, library_id: &str, ext: &str, mirror:
             if !detached && marker_library_id(&dir).as_deref() == Some(library_id) {
                 return Ok(plain_path(dir));
             }
-        } else if json_library_id(&dir.join(crate::layout::REPOSITORY)).as_deref() == Some(library_id) {
+        } else if json_library_id(&dir.join(crate::layout::REPOSITORY)).as_deref()
+            == Some(library_id)
+        {
             return Ok(plain_path(dir));
         }
     }
@@ -156,7 +164,10 @@ mod tests {
         let copy = dest.join("Foto.photoapp");
         std::fs::create_dir_all(&copy).unwrap();
         std::fs::write(copy.join(crate::engine::MARKER), br#"{"library_id":"x"}"#).unwrap();
-        assert_eq!(mirror_dir(&dest, &lib, "x").unwrap().file_name().unwrap(), "Foto.photoapp");
+        assert_eq!(
+            mirror_dir(&dest, &lib, "x").unwrap().file_name().unwrap(),
+            "Foto.photoapp"
+        );
         // Detached, with the old, not renamed marker next to it.
         std::fs::write(copy.join(photocore::library::BACKUP_MARKER_DETACHED), b"{}").unwrap();
         assert_eq!(

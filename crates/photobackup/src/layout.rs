@@ -278,7 +278,8 @@ impl Layout {
         let raw = get_small(remote, &manifest_name(seq))?.ok_or(BackupError::BadMarker)?;
         // Version before the MAC: a manifest from a newer app (new fields)
         // is "too new", not "tampered".
-        let v: serde_json::Value = serde_json::from_slice(&raw).map_err(|_| BackupError::BadMarker)?;
+        let v: serde_json::Value =
+            serde_json::from_slice(&raw).map_err(|_| BackupError::BadMarker)?;
         if v.get("format").and_then(|f| f.as_u64()).unwrap_or(0) > FORMAT as u64 {
             return Err(BackupError::TooNew.into());
         }
@@ -295,7 +296,11 @@ impl Layout {
         }
         // The local destination may change id (reconnected after losing the
         // state): the library may not.
-        if m.seq != seq || m.kind != "repository" || m.library_id != d.library_id || m.format > FORMAT {
+        if m.seq != seq
+            || m.kind != "repository"
+            || m.library_id != d.library_id
+            || m.format > FORMAT
+        {
             return Err(BackupError::BadMarker.into());
         }
         Ok(Some(m))
@@ -331,7 +336,11 @@ impl Layout {
             Some(k) => Some(k.mac(&mac_input(&m)?)),
             None => None,
         };
-        put_small(remote, &manifest_name(m.seq), &serde_json::to_vec_pretty(&m)?)?;
+        put_small(
+            remote,
+            &manifest_name(m.seq),
+            &serde_json::to_vec_pretty(&m)?,
+        )?;
         // Old manifests are no longer needed: if they cannot be deleted
         // (object lock on the bucket) they stay, harmlessly.
         let mut seqs: Vec<u64> = remote
@@ -464,7 +473,10 @@ mod tests {
     fn names() {
         let h = "ab".repeat(32);
         assert_eq!(Layout::Mirror.blob_name(&h), format!("originals/ab/{h}"));
-        assert_eq!(Layout::Repository(None).blob_name(&h), format!("blobs/ab/{h}"));
+        assert_eq!(
+            Layout::Repository(None).blob_name(&h),
+            format!("blobs/ab/{h}")
+        );
         let (k, _) = Keys::generate();
         let l = Layout::Repository(Some(k));
         let n = l.blob_name(&h);

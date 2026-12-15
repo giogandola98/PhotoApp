@@ -126,9 +126,10 @@ fn persist(mut tmp: tempfile::NamedTempFile, dest: &Path) -> std::io::Result<()>
     loop {
         match tmp.persist(dest) {
             Ok(_) => return Ok(()),
-            Err(e) if cfg!(windows)
-                && e.error.kind() == std::io::ErrorKind::PermissionDenied
-                && tries < 5 =>
+            Err(e)
+                if cfg!(windows)
+                    && e.error.kind() == std::io::ErrorKind::PermissionDenied
+                    && tries < 5 =>
             {
                 tries += 1;
                 tmp = e.file;
@@ -455,7 +456,12 @@ pub mod fake {
         }
         fn is_empty(&self) -> Result<bool> {
             self.up()?;
-            Ok(self.files.lock().unwrap().keys().all(|k| k.starts_with('.')))
+            Ok(self
+                .files
+                .lock()
+                .unwrap()
+                .keys()
+                .all(|k| k.starts_with('.')))
         }
         fn read_back(&self, path: &str) -> Result<(u64, String)> {
             self.up()?;

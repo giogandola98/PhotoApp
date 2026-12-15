@@ -417,7 +417,9 @@ impl BlobStore {
         }
         let codec = self.identify(hash);
         if codec.is_none() {
-            log::warn!("original {hash} on disk does not match its hash: rewritten from the source");
+            log::warn!(
+                "original {hash} on disk does not match its hash: rewritten from the source"
+            );
         }
         Existing {
             present: true,
@@ -1050,11 +1052,7 @@ mod tests {
             .encode_image(&img)
             .unwrap();
         let a = store.put_bytes(&jpeg, "jpg").unwrap();
-        assert_eq!(
-            a.codec,
-            Codec::JxlJpeg,
-            "the JPEG should be recompressed"
-        );
+        assert_eq!(a.codec, Codec::JxlJpeg, "the JPEG should be recompressed");
         assert!(a.stored_size < a.orig_size);
         assert_eq!(store.read(&a.hash, a.codec).unwrap(), jpeg);
         // Codec detection on an already present blob.
@@ -1073,10 +1071,7 @@ mod tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, b"spazzatura").unwrap();
         let b = store.put_bytes(&data, "tiff").unwrap();
-        assert!(
-            b.new,
-            "rewritten, so to be verified and recorded as new"
-        );
+        assert!(b.new, "rewritten, so to be verified and recorded as new");
         assert_eq!(b.codec, Codec::Zstd);
         assert_eq!(store.read(&hash, b.codec).unwrap(), data);
 

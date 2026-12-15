@@ -32,6 +32,7 @@ export class Viewer {
   private title: HTMLDivElement;
   private side: HTMLDivElement;
   private favBtn: HTMLButtonElement;
+  private editBtn: HTMLButtonElement;
   private trashBtn: HTMLButtonElement;
   private shareBtn: HTMLButtonElement;
   /** Share being prepared (a RAW to develop can take seconds). */
@@ -77,6 +78,7 @@ export class Viewer {
     this.title = h("div", { class: "v-title", id: "v-title" });
     this.favBtn = h("button", { class: "icon-btn", title: t("v.favorite"), "aria-pressed": "false", onclick: () => this.toggleFav() }, icon("heart"));
     this.trashBtn = h("button", { class: "icon-btn", title: t("common.delete"), onclick: () => this.trash() }, icon("trash"));
+    this.editBtn = h("button", { class: "btn", title: t("v.editTip"), onclick: () => this.toggleEdit() }, t("v.edit"));
     this.shareBtn = h("button", { class: "icon-btn", title: t("v.share"), "aria-label": t("v.share"), onclick: () => this.share() }, icon("share"));
     const top = h("div", { class: "v-top", "data-tauri-drag-region": "" },
       h("button", { class: "icon-btn back", title: t("v.back"), onclick: () => this.close() }, icon("back"), t("nav.library")),
@@ -85,7 +87,7 @@ export class Viewer {
         this.shareBtn,
         this.favBtn,
         h("button", { class: "icon-btn", title: t("v.info"), onclick: () => this.setMode(this.mode === "info" ? "none" : "info") }, icon("info")),
-        h("button", { class: "btn", title: t("v.editTip"), onclick: () => this.setMode(this.mode === "edit" ? "none" : "edit") }, t("v.edit")),
+        this.editBtn,
         this.trashBtn,
       ),
     );
@@ -322,6 +324,7 @@ export class Viewer {
     this.resetZoom();
     this.setTitle(a.taken_at, a.filename);
     this.paintFav(a.favorite);
+    this.paintEdit(a.kind === "video");
 
     if (a.kind === "video") {
       const v = h("video", { src: media.video(a.id), controls: true, autoplay: true, playsInline: true });
@@ -392,6 +395,18 @@ export class Viewer {
   private drawGl() {
     this.gl?.render(this.adj, this.cropping ? null : this.adj.crop);
     if (this.cropping) requestAnimationFrame(() => this.placeCropBox());
+  }
+
+  /** Opens or closes the editor. Videos cannot be edited: the button explains why. */
+  private toggleEdit() {
+    if (this.mode !== "edit" && this.cur?.kind === "video") { this.announce(t("edit.noVideo")); return; }
+    this.setMode(this.mode === "edit" ? "none" : "edit");
+  }
+
+  /** On a video the button stays focusable (aria-disabled) and its tooltip says why. */
+  private paintEdit(video: boolean) {
+    this.editBtn.setAttribute("aria-disabled", String(video));
+    this.editBtn.title = video ? t("edit.noVideo") : t("v.editTip");
   }
 
   private setMode(m: "none" | "info" | "edit") {
@@ -500,7 +515,12 @@ export class Viewer {
       this.side.replaceChildren(h("h3", {}, t("info.title")), title, caption, list, people, geo);
       return;
     }
-    // Edit mode.
+    // Edit mode. Reached on a video only by moving from a photo with the
+    // editor open: nothing to edit, the panel says so and the mode is kept.
+    if (a.kind === "video") {
+      this.side.replaceChildren(h("p", { class: "muted" }, t("edit.noVideo")));
+      return;
+    }
     const panel = h("div", { class: "edit" });
     // Auto enhance: values go into the sliders, to change at will.
     // During the computation it stays reachable (aria-disabled, not disabled),
@@ -974,7 +994,7 @@ export class Viewer {
       case "ArrowRight": if (onRange) return; if (this.zoom === 1) void this.go(1, e.repeat); break;
       case "KeyF": void this.toggleFav(); break;
       case "KeyI": this.setMode(this.mode === "info" ? "none" : "info"); break;
-      case "KeyE": this.setMode(this.mode === "edit" ? "none" : "edit"); break;
+      case "KeyE": this.toggleEdit(); break;
       case "Backspace": case "Delete": void this.trash(); break;
       default: return;
     }

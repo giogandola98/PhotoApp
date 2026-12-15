@@ -128,7 +128,11 @@ fn recovery_token(text: &str) -> Option<&str> {
 /// Opens the backup: description, key (with the password or the recovery
 /// key, if encrypted), manifest and index, all checked. `pinned`: the public
 /// key pinned locally for a configured destination.
-pub fn open(remote: &dyn Remote, cred: Option<&Credential>, pinned: Option<&str>) -> Result<Source> {
+pub fn open(
+    remote: &dyn Remote,
+    cred: Option<&Credential>,
+    pinned: Option<&str>,
+) -> Result<Source> {
     remote.probe()?;
     let Some((library_id, recipient)) = layout::describe(remote)? else {
         return Err(BackupError::Missing.into());
@@ -176,7 +180,14 @@ pub fn open(remote: &dyn Remote, cred: Option<&Credential>, pinned: Option<&str>
     if head.catalog.is_none() || head.catalog_hash.is_none() {
         return Err(BackupError::Missing.into());
     }
-    let f = download(remote, name, hash, INDEX_MAX, tempfile::tempfile()?, &AtomicBool::new(false))?;
+    let f = download(
+        remote,
+        name,
+        hash,
+        INDEX_MAX,
+        tempfile::tempfile()?,
+        &AtomicBool::new(false),
+    )?;
     let mut raw = Vec::new();
     plain(f, identity.as_ref(), true)?
         .take(INDEX_MAX + 1)
@@ -204,7 +215,9 @@ impl Source {
             .index
             .iter()
             .filter(|e| e.missing_since.is_none())
-            .fold((0u64, 0u64), |(n, b), e| (n.saturating_add(1), b.saturating_add(e.size)));
+            .fold((0u64, 0u64), |(n, b), e| {
+                (n.saturating_add(1), b.saturating_add(e.size))
+            });
         Summary {
             encrypted: self.identity.is_some(),
             updated_at: self.head.updated_at,
@@ -331,7 +344,9 @@ fn write_atomic(dest: &Path, src: &mut dyn Read, cap: u64) -> Result<u64> {
 /// Files that operating systems put in a folder on their own: they do not
 /// make it "not empty".
 fn is_system_file(name: &str) -> bool {
-    name.starts_with('.') || name.eq_ignore_ascii_case("desktop.ini") || name.eq_ignore_ascii_case("Thumbs.db")
+    name.starts_with('.')
+        || name.eq_ignore_ascii_case("desktop.ini")
+        || name.eq_ignore_ascii_case("Thumbs.db")
 }
 
 /// What to do in the chosen folder.
@@ -354,7 +369,11 @@ fn prepare_target(target: &Path, marker: &WorkMarker) -> Result<Resume> {
         .and_then(|b| serde_json::from_slice::<WorkMarker>(&b).ok());
     let resume = match current {
         Some(c) if c.library_id == marker.library_id && c.seq == marker.seq => {
-            return Ok(if c.refresh { Resume::Newer } else { Resume::Same });
+            return Ok(if c.refresh {
+                Resume::Newer
+            } else {
+                Resume::Same
+            });
         }
         Some(c) if c.library_id == marker.library_id => Resume::Newer,
         _ => {
@@ -380,7 +399,11 @@ fn prepare_target(target: &Path, marker: &WorkMarker) -> Result<Resume> {
 }
 
 fn write_marker(work: &Path, m: &WorkMarker) -> Result<()> {
-    write_atomic(&work.join(WORK_MARKER), &mut serde_json::to_vec(m)?.as_slice(), 1 << 20)?;
+    write_atomic(
+        &work.join(WORK_MARKER),
+        &mut serde_json::to_vec(m)?.as_slice(),
+        1 << 20,
+    )?;
     Ok(())
 }
 
@@ -454,12 +477,17 @@ fn check_catalog(path: &Path, scratch: &Path, authenticated: bool) -> Result<()>
 
 /// Originals referenced by the catalog: hash, codec and size.
 fn catalog_blobs(path: &Path) -> Result<Vec<(String, Codec, u64)>> {
-    let c = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let c =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     c.execute_batch("PRAGMA trusted_schema = OFF;")?;
     let mut st = c.prepare("SELECT hash, codec, stored_size FROM blobs")?;
     let rows = st
         .query_map([], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut out = Vec::with_capacity(rows.len());
@@ -468,7 +496,8 @@ fn catalog_blobs(path: &Path) -> Result<Vec<(String, Codec, u64)>> {
         if !is_valid_hash(&hash) {
             bail!(photocore::tr!(InvalidBackup));
         }
-        let size = u64::try_from(size).map_err(|_| anyhow::anyhow!(photocore::tr!(InvalidBackup)))?;
+        let size =
+            u64::try_from(size).map_err(|_| anyhow::anyhow!(photocore::tr!(InvalidBackup)))?;
         out.push((hash, Codec::parse(&codec)?, size));
     }
     Ok(out)
@@ -479,7 +508,10 @@ fn edit_path(target: &Path, rel: &str) -> Option<PathBuf> {
     if !rel.starts_with("edits/") || check_rel(rel).is_err() {
         return None;
     }
-    Some(rel.split('/').fold(target.to_path_buf(), |p, part| p.join(part)))
+    Some(
+        rel.split('/')
+            .fold(target.to_path_buf(), |p, part| p.join(part)),
+    )
 }
 
 /// Outcome of a file: error of the destination (the restore stops and is
@@ -490,7 +522,13 @@ enum Step {
     Failed,
 }
 
-fn step(remote: &dyn Remote, target: &Path, res: Result<u64>, cancel: &AtomicBool, what: &str) -> Result<Step> {
+fn step(
+    remote: &dyn Remote,
+    target: &Path,
+    res: Result<u64>,
+    cancel: &AtomicBool,
+    what: &str,
+) -> Result<Step> {
     match res {
         Ok(n) => Ok(Step::Done(n)),
         Err(_) if cancel.load(Ordering::SeqCst) => Ok(Step::Cancelled),
@@ -549,7 +587,14 @@ pub fn restore(
         let hash = src.head.catalog_hash.as_deref().context("catalog")?;
         let staged = work.join("library.db");
         let res = (|| -> Result<()> {
-            let f = download(remote, name, hash, CATALOG_MAX, tempfile::tempfile_in(&work)?, cancel)?;
+            let f = download(
+                remote,
+                name,
+                hash,
+                CATALOG_MAX,
+                tempfile::tempfile_in(&work)?,
+                cancel,
+            )?;
             write_atomic(&staged, &mut plain(f, id, true)?, CATALOG_MAX)?;
             check_catalog(&staged, &work, id.is_some())?;
             fs::rename(&staged, &db)?;
@@ -567,7 +612,8 @@ pub fn restore(
     let blobs = catalog_blobs(&db)?;
     let store_root = target.join("originals");
     let path_of = |hash: &str| store_root.join(&hash[..2]).join(hash);
-    let present = |hash: &str, size: u64| fs::metadata(path_of(hash)).is_ok_and(|m| m.len() == size);
+    let present =
+        |hash: &str, size: u64| fs::metadata(path_of(hash)).is_ok_and(|m| m.len() == size);
 
     // 2. Working copies from the index (names and paths checked).
     let mut edits: Vec<(&IndexEntry, PathBuf)> = Vec::new();
@@ -629,7 +675,14 @@ pub fn restore(
         }
         let dest = path_of(hash);
         let res = (|| -> Result<u64> {
-            let f = download(remote, &e.name, &e.hash, e.size, tempfile::tempfile_in(&work)?, cancel)?;
+            let f = download(
+                remote,
+                &e.name,
+                &e.hash,
+                e.size,
+                tempfile::tempfile_in(&work)?,
+                cancel,
+            )?;
             let n = write_atomic(&dest, &mut plain(f, id, false)?, *size)?;
             if n != *size {
                 let _ = fs::remove_file(&dest);
@@ -670,7 +723,14 @@ pub fn restore(
             continue;
         }
         let res = (|| -> Result<u64> {
-            let f = download(remote, &e.name, &e.hash, e.size, tempfile::tempfile_in(&work)?, cancel)?;
+            let f = download(
+                remote,
+                &e.name,
+                &e.hash,
+                e.size,
+                tempfile::tempfile_in(&work)?,
+                cancel,
+            )?;
             // A plaintext file is not larger than the encrypted one.
             write_atomic(dest, &mut plain(f, id, false)?, e.size)?;
             Ok(e.size)
@@ -679,8 +739,12 @@ pub fn restore(
         // so at every resume, skip it like invalid names.
         let rel = e.plain.as_deref().unwrap_or_default();
         let res = match res {
-            Err(err) if !crate::engine::portable_name(rel) && crate::engine::is_name_refused(&err) => {
-                log::warn!("restore: working copy with a name this system does not accept: {err:#}");
+            Err(err)
+                if !crate::engine::portable_name(rel) && crate::engine::is_name_refused(&err) =>
+            {
+                log::warn!(
+                    "restore: working copy with a name this system does not accept: {err:#}"
+                );
                 rep.skipped += 1;
                 continue;
             }
@@ -778,8 +842,18 @@ mod tests {
     #[test]
     fn edit_paths_stay_inside_the_library() {
         let t = Path::new("/r");
-        assert_eq!(edit_path(t, "edits/a/b.tif"), Some(t.join("edits").join("a").join("b.tif")));
-        for bad in ["edits/../x", "/edits/a", "originals/ab/c", "edits/a\\b", "edits/c:d", "edits//a"] {
+        assert_eq!(
+            edit_path(t, "edits/a/b.tif"),
+            Some(t.join("edits").join("a").join("b.tif"))
+        );
+        for bad in [
+            "edits/../x",
+            "/edits/a",
+            "originals/ab/c",
+            "edits/a\\b",
+            "edits/c:d",
+            "edits//a",
+        ] {
             assert_eq!(edit_path(t, bad), None, "{bad}");
         }
     }
@@ -791,10 +865,8 @@ mod tests {
         drop(photocore::db::Db::open(&db).unwrap());
         check_catalog(&db, dir.path(), false).unwrap();
         let c = rusqlite::Connection::open(&db).unwrap();
-        c.execute_batch(
-            "CREATE TRIGGER t AFTER INSERT ON assets BEGIN DELETE FROM assets; END;",
-        )
-        .unwrap();
+        c.execute_batch("CREATE TRIGGER t AFTER INSERT ON assets BEGIN DELETE FROM assets; END;")
+            .unwrap();
         drop(c);
         assert!(check_catalog(&db, dir.path(), false).is_err());
         // An encrypted backup is authenticated by the manifest.
@@ -816,7 +888,8 @@ mod tests {
         let db = dir.path().join("library.db");
         drop(photocore::db::Db::open(&db).unwrap());
         let c = rusqlite::Connection::open(&db).unwrap();
-        c.execute_batch("create   virtual table x using fts5(a);").unwrap();
+        c.execute_batch("create   virtual table x using fts5(a);")
+            .unwrap();
         drop(c);
         assert!(check_catalog(&db, dir.path(), false).is_err());
     }
@@ -830,7 +903,10 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let db = dir.path().join("library.db");
             drop(photocore::db::Db::open(&db).unwrap());
-            rusqlite::Connection::open(&db).unwrap().execute_batch(sql).unwrap();
+            rusqlite::Connection::open(&db)
+                .unwrap()
+                .execute_batch(sql)
+                .unwrap();
             assert!(check_catalog(&db, dir.path(), false).is_err(), "{sql}");
         }
         let dir = tempfile::tempdir().unwrap();
@@ -890,7 +966,10 @@ mod tests {
             refresh: false,
         };
         fs::write(t.join("library.db"), b"x").unwrap();
-        assert_eq!(crate::engine::error_code(&prepare_target(&t, &other).unwrap_err()), "not_empty");
+        assert_eq!(
+            crate::engine::error_code(&prepare_target(&t, &other).unwrap_err()),
+            "not_empty"
+        );
     }
 
     #[test]

@@ -259,7 +259,10 @@ impl std::error::Error for BackupError {}
 /// The error says the destination no longer responds (disk unplugged,
 /// network down).
 pub fn is_unreachable(e: &anyhow::Error) -> bool {
-    matches!(e.downcast_ref::<BackupError>(), Some(BackupError::Unreachable))
+    matches!(
+        e.downcast_ref::<BackupError>(),
+        Some(BackupError::Unreachable)
+    )
 }
 
 /// UI code for a round error: the [`BackupError`] one if present, otherwise
@@ -346,8 +349,7 @@ pub(crate) fn read_marker(remote: &dyn Remote) -> Result<Option<Marker>> {
     }
     let mut buf = Vec::new();
     remote.get(MARKER, &mut buf)?;
-    let m: serde_json::Value =
-        serde_json::from_slice(&buf).map_err(|_| BackupError::BadMarker)?;
+    let m: serde_json::Value = serde_json::from_slice(&buf).map_err(|_| BackupError::BadMarker)?;
     if m.get("format").and_then(|f| f.as_u64()).unwrap_or(0) > FORMAT as u64 {
         return Err(BackupError::TooNew.into());
     }
@@ -550,14 +552,17 @@ fn snapshots_to_prune_as(names: &[String], now: i64, suffix: &str) -> Vec<String
 /// name (CON, PRN, AUX, NUL, COM1-9, LPT1-9, even with an extension).
 pub(crate) fn portable_name(name: &str) -> bool {
     name.split('/').all(|p| {
-        let base = p.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+        let base = p
+            .split('.')
+            .next()
+            .unwrap_or("")
+            .trim_end()
+            .to_ascii_uppercase();
         let reserved = matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL")
             || (base.len() == 4
                 && (base.starts_with("COM") || base.starts_with("LPT"))
                 && base.as_bytes()[3].is_ascii_digit());
-        !p.contains(['<', '>', '"', '|', '?', '*'])
-            && !p.ends_with(['.', ' '])
-            && !reserved
+        !p.contains(['<', '>', '"', '|', '?', '*']) && !p.ends_with(['.', ' ']) && !reserved
     })
 }
 
@@ -626,7 +631,10 @@ fn edit_files(lib: &Library) -> Edits {
         // A name the backup cannot represent is not shortened (two files
         // would end up with the same name): skip it and count it.
         if !utf8 || parts.is_empty() || crate::remote::check_rel(&name).is_err() {
-            log::warn!("working copy with a name that cannot be copied: {}", e.display());
+            log::warn!(
+                "working copy with a name that cannot be copied: {}",
+                e.display()
+            );
             out.skipped += 1;
             continue;
         }
@@ -972,7 +980,11 @@ fn run_inner(
     // incomplete backup (a damaged original leaves it so forever): files
     // lost elsewhere must not go unnoticed.
     let mut drifted = 0;
-    if ours && dest.checked_at.is_none_or(|t| now() - t >= CHECK_EVERY_SECS) {
+    if ours
+        && dest
+            .checked_at
+            .is_none_or(|t| now() - t >= CHECK_EVERY_SECS)
+    {
         drifted = check_destination(state, dest, layout, remote, cancel)?;
         state.set_checked(&dest.id, now())?;
     }
@@ -1040,11 +1052,8 @@ fn run_inner(
         });
         std::fs::create_dir_all(&tmp_dir)?;
         let started = chrono::Utc::now();
-        let s = TempSnapshot(tmp_dir.join(format!(
-            "{}-{}.db",
-            dest.id,
-            started.timestamp_millis()
-        )));
+        let s =
+            TempSnapshot(tmp_dir.join(format!("{}-{}.db", dest.id, started.timestamp_millis())));
         lib.snapshot_catalog(&s.0)?;
         if library_id_of(&s.0)? != library_id {
             return Err(BackupError::LibraryChanged.into());
@@ -1185,7 +1194,9 @@ fn run_inner(
         .collect();
     let todo_edits: Vec<_> = edit_names
         .iter()
-        .filter(|(_, n, _, stamp)| done.get(n).and_then(|o| o.stamp.as_deref()) != Some(stamp.as_str()))
+        .filter(|(_, n, _, stamp)| {
+            done.get(n).and_then(|o| o.stamp.as_deref()) != Some(stamp.as_str())
+        })
         .collect();
     let mut refused_names = 0;
     let mut edits_written = 0u64;
@@ -1326,15 +1337,14 @@ fn run_inner(
     // 10. Retention of the catalogs in the backup.
     if wrote_snapshot {
         let dir = layout.snapshot_dir();
-        let names: Vec<String> = remote
-            .list(dir)?
-            .into_iter()
-            .map(|(n, _)| n)
-            .collect();
+        let names: Vec<String> = remote.list(dir)?.into_iter().map(|(n, _)| n).collect();
         // Never the catalog the just-written manifest points to (a catalog
         // with a later date on the same day, because of a moved clock or
         // another computer, would get it picked).
-        let current = marker.catalog.as_deref().and_then(|c| c.strip_prefix(&format!("{dir}/")));
+        let current = marker
+            .catalog
+            .as_deref()
+            .and_then(|c| c.strip_prefix(&format!("{dir}/")));
         for n in snapshots_to_prune_as(&names, now(), layout.snapshot_suffix())
             .into_iter()
             .filter(|n| Some(n.as_str()) != current)
@@ -1629,9 +1639,8 @@ fn apply_deletes(
     rep: &mut Report,
 ) -> Result<()> {
     let t = now();
-    let is_live = |n: &str| {
-        live.contains(n) || done.get(n).is_none_or(|o| still_on_disk(lib, layout, n, o))
-    };
+    let is_live =
+        |n: &str| live.contains(n) || done.get(n).is_none_or(|o| still_on_disk(lib, layout, n, o));
     let back: Vec<String> = done
         .iter()
         .filter(|(n, o)| o.missing_since.is_some() && is_live(n))
@@ -1664,8 +1673,8 @@ fn apply_deletes(
             .filter_map(|(n, _)| parse_snapshot_as(n, layout.snapshot_suffix()))
             .collect()
     };
-    let limit = ((known as f64 * MASS_DELETE_FRACTION) as usize)
-        .clamp(MASS_DELETE_MIN, MASS_DELETE_MAX);
+    let limit =
+        ((known as f64 * MASS_DELETE_FRACTION) as usize).clamp(MASS_DELETE_MIN, MASS_DELETE_MAX);
     if newly.len() > limit && !opts.confirm_deletes {
         rep.held_deletes = newly.len() as u64;
         state.set_pending_deletes(&dest.id, newly.len() as u64)?;
@@ -1696,8 +1705,7 @@ fn apply_deletes(
         if is_live(n) {
             continue;
         }
-        if o
-            .missing_since
+        if o.missing_since
             .is_some_and(|s| expired(s) && oldest_snapshot > s)
         {
             // A file that cannot be removed (read-only, held open by an
@@ -1855,10 +1863,28 @@ mod tests {
 
     #[test]
     fn portable_names() {
-        for ok in ["edits/12/IMG 1.tif", "edits/3/console.psd", "edits/1/COM10.tif", "edits/1/a.b.c", "edits/1/COM0x"] {
+        for ok in [
+            "edits/12/IMG 1.tif",
+            "edits/3/console.psd",
+            "edits/1/COM10.tif",
+            "edits/1/a.b.c",
+            "edits/1/COM0x",
+        ] {
             assert!(portable_name(ok), "{ok}");
         }
-        for bad in ["edits/1/a?.tif", "edits/1/x\"y.tif", "edits/1/fine.", "edits/1/fine ", "edits/1/NUL.tif", "edits/1/com3", "edits/1/Lpt1.txt", "edits/1/a*b", "edits/1/CON.tar.gz", "edits/1/NUL.", "edits/1/AUX .tif"] {
+        for bad in [
+            "edits/1/a?.tif",
+            "edits/1/x\"y.tif",
+            "edits/1/fine.",
+            "edits/1/fine ",
+            "edits/1/NUL.tif",
+            "edits/1/com3",
+            "edits/1/Lpt1.txt",
+            "edits/1/a*b",
+            "edits/1/CON.tar.gz",
+            "edits/1/NUL.",
+            "edits/1/AUX .tif",
+        ] {
             assert!(!portable_name(bad), "{bad}");
         }
         // Only a refused name counts as "cannot be copied": disk full or
@@ -2005,11 +2031,7 @@ mod tests {
         let p = r.puts.load(Ordering::SeqCst);
         r.corrupt_put_at.store(p + 2, Ordering::SeqCst);
         assert!(go(&f, &r, Options::default()).is_err());
-        assert_eq!(
-            r.names("originals/"),
-            before,
-            "no wrong original stays"
-        );
+        assert_eq!(r.names("originals/"), before, "no wrong original stays");
         let rep = complete(go(&f, &r, Options::default()).unwrap());
         assert_eq!(rep.uploaded, 1);
     }
@@ -2052,7 +2074,10 @@ mod tests {
             Some(t)
         );
         assert_eq!(parse_snapshot_name(".library-20261214T101500Z.db"), None);
-        assert_eq!(parse_snapshot_name("library-20261214T101500Z 2.db"), Some(t));
+        assert_eq!(
+            parse_snapshot_name("library-20261214T101500Z 2.db"),
+            Some(t)
+        );
         assert_eq!(parse_snapshot_name("library-20261214T101500Z x.db"), None);
         assert_eq!(parse_snapshot_name("library-rotto.db"), None);
     }
@@ -2115,7 +2140,8 @@ mod tests {
             .unwrap();
         // An expired copy that cannot be removed does not fail the round: it
         // stays recorded and is retried.
-        r.fail_deletes.store(true, std::sync::atomic::Ordering::SeqCst);
+        r.fail_deletes
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         let rep = complete(go(&f, &r, Options::default()).unwrap());
         assert_eq!(rep.deleted, 0);
         assert_eq!(r.names("originals/").len(), 30);
@@ -2126,7 +2152,8 @@ mod tests {
             .unwrap()
             .get(&gone[0])
             .is_some_and(|o| o.missing_since.is_some()));
-        r.fail_deletes.store(false, std::sync::atomic::Ordering::SeqCst);
+        r.fail_deletes
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         // A kept catalog from before the disappearance still names it: as
         // long as it stays, the copy is not deleted.
         let old = format!(
@@ -2158,7 +2185,8 @@ mod tests {
         // disappearance, deletes.
         r.fail_list.store(true, std::sync::atomic::Ordering::SeqCst);
         assert!(go(&f, &r, Options::default()).is_err());
-        r.fail_list.store(false, std::sync::atomic::Ordering::SeqCst);
+        r.fail_list
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         assert_eq!(r.names("originals/").len(), 30);
         let rep = complete(go(&f, &r, Options::default()).unwrap());
         assert!(!rep.quick);
@@ -2203,11 +2231,7 @@ mod tests {
                 .pending_deletes,
             0
         );
-        assert_eq!(
-            r.names("originals/").len(),
-            29,
-            "marked, not deleted yet"
-        );
+        assert_eq!(r.names("originals/").len(), 29, "marked, not deleted yet");
     }
 
     #[test]
@@ -2242,7 +2266,10 @@ mod tests {
         assert_eq!(rep.damaged, vec![h]);
         assert!(!rep.is_complete());
         let d = f.state.destination(&f.dest.id).unwrap().unwrap();
-        assert_eq!((d.last_ok, d.last_error.as_deref(), d.failures), (None, Some("damaged"), 0));
+        assert_eq!(
+            (d.last_ok, d.last_error.as_deref(), d.failures),
+            (None, Some("damaged"), 0)
+        );
         let m: Marker = serde_json::from_slice(&r.files.lock().unwrap()[MARKER]).unwrap();
         assert!(!m.complete);
     }
@@ -2257,7 +2284,10 @@ mod tests {
         r.files.lock().unwrap().clear();
         let puts = r.puts.load(Ordering::SeqCst);
         let err = go(&f, &r, Options::default()).unwrap_err();
-        assert!(matches!(err.downcast_ref(), Some(BackupError::Missing)), "{err:#}");
+        assert!(
+            matches!(err.downcast_ref(), Some(BackupError::Missing)),
+            "{err:#}"
+        );
         assert_eq!(r.puts.load(Ordering::SeqCst), puts, "nothing written");
         // A take-over does not count as "redo from scratch".
         let opts = Options {
@@ -2265,7 +2295,10 @@ mod tests {
             ..Default::default()
         };
         let err = go(&f, &r, opts).unwrap_err();
-        assert!(matches!(err.downcast_ref(), Some(BackupError::Missing)), "{err:#}");
+        assert!(
+            matches!(err.downcast_ref(), Some(BackupError::Missing)),
+            "{err:#}"
+        );
         let opts = Options {
             restart: true,
             ..Default::default()
@@ -2283,7 +2316,11 @@ mod tests {
         // An original evicted from the disk by iCloud: the placeholder stays.
         let name = {
             let files = r.files.lock().unwrap();
-            files.keys().find(|n| n.starts_with("originals/")).unwrap().clone()
+            files
+                .keys()
+                .find(|n| n.starts_with("originals/"))
+                .unwrap()
+                .clone()
         };
         {
             let mut files = r.files.lock().unwrap();
@@ -2294,7 +2331,10 @@ mod tests {
         let puts = r.puts.load(Ordering::SeqCst);
         complete(go(&f, &r, Options::default()).unwrap());
         assert!(!r.has(&name), "not uploaded again");
-        assert!(r.puts.load(Ordering::SeqCst) - puts <= 2, "only catalog and marker");
+        assert!(
+            r.puts.load(Ordering::SeqCst) - puts <= 2,
+            "only catalog and marker"
+        );
     }
 
     #[test]
@@ -2310,7 +2350,10 @@ mod tests {
             .insert(MARKER_DETACHED.to_string(), b"{}".to_vec());
         let puts = r.puts.load(Ordering::SeqCst);
         let err = go(&f, &r, Options::default()).unwrap_err();
-        assert!(matches!(err.downcast_ref(), Some(BackupError::Detached)), "{err:#}");
+        assert!(
+            matches!(err.downcast_ref(), Some(BackupError::Detached)),
+            "{err:#}"
+        );
         assert_eq!(r.puts.load(Ordering::SeqCst), puts, "nothing written");
     }
 
@@ -2334,8 +2377,18 @@ mod tests {
         let puts = r.puts.load(Ordering::SeqCst);
         let rep = complete(go(&f, &r, Options::default()).unwrap());
         assert!(rep.quick && rep.is_complete());
-        assert_eq!(r.puts.load(Ordering::SeqCst), puts, "nothing uploaded again");
-        assert!(f.state.destination(&f.dest.id).unwrap().unwrap().last_ok.is_some());
+        assert_eq!(
+            r.puts.load(Ordering::SeqCst),
+            puts,
+            "nothing uploaded again"
+        );
+        assert!(f
+            .state
+            .destination(&f.dest.id)
+            .unwrap()
+            .unwrap()
+            .last_ok
+            .is_some());
         // A new photo: full round, with only the new original.
         photo(&f.src, "nuova.png", 90);
         import::import_folder(&f.lib, &f.src, &AtomicBool::new(false), &mut |_| {}).unwrap();
@@ -2354,7 +2407,9 @@ mod tests {
         let lost = r.names("originals/")[0].clone();
         r.files.lock().unwrap().remove(&lost);
         // The check is done once a day.
-        f.state.set_checked(&f.dest.id, now() - CHECK_EVERY_SECS - 1).unwrap();
+        f.state
+            .set_checked(&f.dest.id, now() - CHECK_EVERY_SECS - 1)
+            .unwrap();
         let rep = complete(go(&f, &r, Options::default()).unwrap());
         assert!(!rep.quick);
         assert_eq!(rep.uploaded, 1);
@@ -2371,9 +2426,7 @@ mod tests {
         let (h, _) = f.lib.reader().blobs().unwrap()[0].clone();
         f.lib
             .db()
-            .execute_raw(&format!(
-                "DELETE FROM assets WHERE hash='{h}'; "
-            ))
+            .execute_raw(&format!("DELETE FROM assets WHERE hash='{h}'; "))
             .unwrap();
         f.lib
             .db()
@@ -2541,7 +2594,10 @@ mod tests {
         assert!(head.complete && head.mac.is_some());
         let cat = head.catalog.clone().unwrap();
         let cat_bytes = r.files.lock().unwrap()[&cat].clone();
-        assert_eq!(head.catalog_hash.as_deref(), Some(blake3::hash(&cat_bytes).to_hex().as_str()));
+        assert_eq!(
+            head.catalog_hash.as_deref(),
+            Some(blake3::hash(&cat_bytes).to_hex().as_str())
+        );
         let db = zstd::decode_all(&decrypt_all(&cat_bytes, &id)[..]).unwrap();
         assert!(db.starts_with(b"SQLite format 3"));
         let idx = head.index.clone().unwrap();
@@ -2550,7 +2606,10 @@ mod tests {
             serde_json::from_slice(&zstd::decode_all(&decrypt_all(&idx_bytes, &id)[..]).unwrap())
                 .unwrap();
         assert_eq!(index.objects.len(), 3);
-        assert!(index.objects.iter().all(|o| o.plain.as_deref().is_some_and(is_valid_hash)));
+        assert!(index
+            .objects
+            .iter()
+            .all(|o| o.plain.as_deref().is_some_and(is_valid_hash)));
         // Another round without changes is short and writes nothing.
         let puts = r.puts.load(Ordering::SeqCst);
         let rep = complete(go_as(&f, &l, &r, Options::default()).unwrap());
@@ -2579,7 +2638,9 @@ mod tests {
         // manifest of their own.
         let m = r.names("manifest/").pop().unwrap();
         let mut data = r.files.lock().unwrap()[&m].clone();
-        let text = String::from_utf8(data.clone()).unwrap().replace("\"complete\": true", "\"complete\": false");
+        let text = String::from_utf8(data.clone())
+            .unwrap()
+            .replace("\"complete\": true", "\"complete\": false");
         assert_ne!(text.as_bytes(), &data[..]);
         data = text.into_bytes();
         r.files.lock().unwrap().insert(m.clone(), data);
@@ -2670,7 +2731,10 @@ mod tests {
         let (l, id) = encrypted();
         init(&f, &l, &id, &r);
         complete(go_as(&f, &l, &r, Options::default()).unwrap());
-        assert!(out.join("cifrata").join(crate::layout::REPOSITORY).is_file());
+        assert!(out
+            .join("cifrata")
+            .join(crate::layout::REPOSITORY)
+            .is_file());
         // Not encrypted (explicit choice): the blobs are the stored bytes.
         let f2 = fixture(2);
         let r2 = FakeRemote::default();
@@ -2726,7 +2790,11 @@ mod tests {
         ))
     }
 
-    fn restore_into(r: &dyn Remote, c: &crate::restore::Credential, target: &Path) -> crate::restore::Report {
+    fn restore_into(
+        r: &dyn Remote,
+        c: &crate::restore::Credential,
+        target: &Path,
+    ) -> crate::restore::Report {
         let src = crate::restore::open(r, Some(c), None).unwrap();
         crate::restore::restore(r, &src, target, &AtomicBool::new(false), &mut |_| {}).unwrap()
     }
@@ -2736,7 +2804,10 @@ mod tests {
     fn assert_restored(f: &Fixture, target: &Path) {
         assert!(!target.join(crate::restore::WORK_DIR).exists());
         let lib = Library::open(target).unwrap();
-        assert_eq!(lib.reader().library_id().unwrap(), f.lib.reader().library_id().unwrap());
+        assert_eq!(
+            lib.reader().library_id().unwrap(),
+            f.lib.reader().library_id().unwrap()
+        );
         let mut a = hashes(f);
         let mut b: Vec<String> = {
             let db = lib.reader();
@@ -2768,19 +2839,34 @@ mod tests {
         let wrong = crate::restore::Credential::Password(age::secrecy::SecretString::from(
             "un'altra password".to_string(),
         ));
-        assert_eq!(error_code(&crate::restore::open(&r, Some(&wrong), None).err().unwrap()), "wrong_password");
-        assert_eq!(error_code(&crate::restore::open(&r, None, None).err().unwrap()), "wrong_password");
+        assert_eq!(
+            error_code(&crate::restore::open(&r, Some(&wrong), None).err().unwrap()),
+            "wrong_password"
+        );
+        assert_eq!(
+            error_code(&crate::restore::open(&r, None, None).err().unwrap()),
+            "wrong_password"
+        );
         let (_, other) = crate::crypto::Keys::generate();
         let other = crate::connect::recovery_file(&other, "x");
         let other = crate::restore::Credential::RecoveryKey(other);
-        assert_eq!(error_code(&crate::restore::open(&r, Some(&other), None).err().unwrap()), "wrong_password");
+        assert_eq!(
+            error_code(&crate::restore::open(&r, Some(&other), None).err().unwrap()),
+            "wrong_password"
+        );
         // Configured destination: the backup must declare the pinned key.
         let (stranger, _) = crate::crypto::Keys::generate();
         assert_eq!(
-            error_code(&crate::restore::open(&r, Some(&password()), Some(&stranger.recipient())).err().unwrap()),
+            error_code(
+                &crate::restore::open(&r, Some(&password()), Some(&stranger.recipient()))
+                    .err()
+                    .unwrap()
+            ),
             "key_changed"
         );
-        let Layout::Repository(Some(k)) = &l else { unreachable!() };
+        let Layout::Repository(Some(k)) = &l else {
+            unreachable!()
+        };
         assert!(crate::restore::open(&r, Some(&password()), Some(&k.recipient())).is_ok());
         // With the password.
         let t1 = f._dir.path().join("R1");
@@ -2790,7 +2876,8 @@ mod tests {
         assert_restored(&f, &t1);
         // With the recovery key file, as it was saved.
         let t2 = f._dir.path().join("R2");
-        let key = crate::restore::Credential::RecoveryKey(crate::connect::recovery_file(&id, "Prova"));
+        let key =
+            crate::restore::Credential::RecoveryKey(crate::connect::recovery_file(&id, "Prova"));
         restore_into(&r, &key, &t2);
         assert_restored(&f, &t2);
         // Never into a folder with other files, nor over a library.
@@ -2828,7 +2915,8 @@ mod tests {
         let bad = l.blob_name(&hashes(&f)[3]);
         r.files.lock().unwrap().get_mut(&bad).unwrap()[200] ^= 1;
         let puts = r.puts.load(Ordering::SeqCst);
-        let rep = crate::restore::restore(&r, &src, &target, &AtomicBool::new(false), &mut |_| {}).unwrap();
+        let rep = crate::restore::restore(&r, &src, &target, &AtomicBool::new(false), &mut |_| {})
+            .unwrap();
         assert_eq!(rep.failed, vec![hashes(&f)[3].clone()]);
         assert_eq!(rep.originals, 3);
         // Restore never writes to the destination.
@@ -2836,7 +2924,8 @@ mod tests {
         // Still to resume; with the backup fixed it finishes.
         assert!(target.join(crate::restore::WORK_DIR).exists());
         r.files.lock().unwrap().get_mut(&bad).unwrap()[200] ^= 1;
-        let rep = crate::restore::restore(&r, &src, &target, &AtomicBool::new(false), &mut |_| {}).unwrap();
+        let rep = crate::restore::restore(&r, &src, &target, &AtomicBool::new(false), &mut |_| {})
+            .unwrap();
         assert_eq!((rep.originals, rep.failed.len()), (4, 0));
         assert_restored(&f, &target);
     }
@@ -2853,7 +2942,10 @@ mod tests {
         r.files.lock().unwrap().get_mut(&cat).unwrap()[300] ^= 1;
         let src = crate::restore::open(&r, Some(&password()), None).unwrap();
         let target = f._dir.path().join("R");
-        assert!(crate::restore::restore(&r, &src, &target, &AtomicBool::new(false), &mut |_| {}).is_err());
+        assert!(
+            crate::restore::restore(&r, &src, &target, &AtomicBool::new(false), &mut |_| {})
+                .is_err()
+        );
         assert!(!target.join("library.db").exists());
         let idx = head.index.unwrap();
         r.files.lock().unwrap().get_mut(&idx).unwrap()[100] ^= 1;
@@ -2881,8 +2973,14 @@ mod tests {
         let rep = restore_into(&r, &password(), &target);
         assert!(rep.failed.is_empty(), "{:?}", rep.failed);
         assert_eq!(rep.edits, 2);
-        assert_eq!(std::fs::read(target.join("edits").join("a.tif")).unwrap(), b"seconda versione, piu lunga");
-        assert_eq!(std::fs::read(target.join("edits").join("b.tif")).unwrap(), b"nuova");
+        assert_eq!(
+            std::fs::read(target.join("edits").join("a.tif")).unwrap(),
+            b"seconda versione, piu lunga"
+        );
+        assert_eq!(
+            std::fs::read(target.join("edits").join("b.tif")).unwrap(),
+            b"nuova"
+        );
     }
 
     #[test]
@@ -2899,7 +2997,8 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(20));
         std::fs::write(edits.join("a.tif"), b"seconda versione").unwrap();
         // The working copy arrives, the index does not.
-        r.fail_after_puts.store(r.puts.load(Ordering::SeqCst) + 1, Ordering::SeqCst);
+        r.fail_after_puts
+            .store(r.puts.load(Ordering::SeqCst) + 1, Ordering::SeqCst);
         assert!(go_as(&f, &l, &r, Options::default()).is_err());
         r.fail_after_puts.store(0, Ordering::SeqCst);
         let rep = complete(go_as(&f, &l, &r, Options::default()).unwrap());
@@ -2907,7 +3006,10 @@ mod tests {
         let target = f._dir.path().join("R");
         let rep = restore_into(&r, &password(), &target);
         assert!(rep.failed.is_empty(), "{:?}", rep.failed);
-        assert_eq!(std::fs::read(target.join("edits").join("a.tif")).unwrap(), b"seconda versione");
+        assert_eq!(
+            std::fs::read(target.join("edits").join("a.tif")).unwrap(),
+            b"seconda versione"
+        );
     }
 
     #[cfg(unix)]
@@ -2938,16 +3040,23 @@ mod tests {
             // Running as root: permissions do not stop reading.
             return;
         }
-        let rep = crate::restore::restore(&r, &src, &target, &AtomicBool::new(false), &mut |_| {}).unwrap();
+        let rep = crate::restore::restore(&r, &src, &target, &AtomicBool::new(false), &mut |_| {})
+            .unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert_eq!(rep.failed, vec![h.clone()]);
         assert!(path.exists(), "an unreadable file is not deleted");
         // Wrong bytes instead are: the next attempt downloads it again.
-        std::fs::write(&path, vec![0u8; std::fs::metadata(&path).unwrap().len() as usize]).unwrap();
-        let rep = crate::restore::restore(&r, &src, &target, &AtomicBool::new(false), &mut |_| {}).unwrap();
+        std::fs::write(
+            &path,
+            vec![0u8; std::fs::metadata(&path).unwrap().len() as usize],
+        )
+        .unwrap();
+        let rep = crate::restore::restore(&r, &src, &target, &AtomicBool::new(false), &mut |_| {})
+            .unwrap();
         assert_eq!(rep.failed, vec![h.clone()]);
         assert!(!path.exists());
-        let rep = crate::restore::restore(&r, &src, &target, &AtomicBool::new(false), &mut |_| {}).unwrap();
+        let rep = crate::restore::restore(&r, &src, &target, &AtomicBool::new(false), &mut |_| {})
+            .unwrap();
         assert!(rep.failed.is_empty());
         assert_restored(&f, &target);
     }
@@ -2973,7 +3082,8 @@ mod tests {
         assert_eq!(error_code(&err), "unreachable");
         // Once back, it resumes in the same folder.
         r.offline.store(false, Ordering::SeqCst);
-        let rep = crate::restore::restore(&r, &src, &target, &AtomicBool::new(false), &mut |_| {}).unwrap();
+        let rep = crate::restore::restore(&r, &src, &target, &AtomicBool::new(false), &mut |_| {})
+            .unwrap();
         assert!(rep.failed.is_empty());
         assert_restored(&f, &target);
     }
@@ -2994,9 +3104,23 @@ mod tests {
         complete(go_as(&f, &l, &r, Options::default()).unwrap());
         // With a password, or with a locally pinned key, an unencrypted
         // backup is refused (someone may have removed the key).
-        assert_eq!(error_code(&crate::restore::open(&r, Some(&password()), None).err().unwrap()), "not_encrypted");
+        assert_eq!(
+            error_code(
+                &crate::restore::open(&r, Some(&password()), None)
+                    .err()
+                    .unwrap()
+            ),
+            "not_encrypted"
+        );
         let (k, _) = crate::crypto::Keys::generate();
-        assert_eq!(error_code(&crate::restore::open(&r, None, Some(&k.recipient())).err().unwrap()), "not_encrypted");
+        assert_eq!(
+            error_code(
+                &crate::restore::open(&r, None, Some(&k.recipient()))
+                    .err()
+                    .unwrap()
+            ),
+            "not_encrypted"
+        );
         let src = crate::restore::open(&r, None, None).unwrap();
         assert!(!src.summary().encrypted);
         let target = f._dir.path().join("R");

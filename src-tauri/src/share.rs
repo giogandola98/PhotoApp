@@ -19,7 +19,7 @@
 //!   Linux has no standard share window.
 
 use crate::{blocking, AppState, R};
-use photocore::export::{ExportOptions, Folders, Format};
+use photocore::export::{ExportOptions, Folders, Format, Version};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Mutex;
@@ -96,14 +96,17 @@ fn prepare(lib: &photocore::Library, id: i64) -> anyhow::Result<PathBuf> {
     std::fs::create_dir_all(&dest)?;
     let opts = ExportOptions {
         format,
-        apply_edits: format != Format::Original,
+        version: if format == Format::Original {
+            Version::Original
+        } else {
+            Version::Edited
+        },
         quality: 92,
         max_side: None,
         folders: Folders::Flat,
         xmp: false,
         set_mtime: true,
         live_video: false,
-        edited_copy: false,
     };
     let cancel = AtomicBool::new(false);
     let p = photocore::export::export(lib, &[id], &dest, &opts, &cancel, &mut |_| {})?;
@@ -219,15 +222,25 @@ mod mac {
         // usually has its origin at the bottom.
         let bounds = view.bounds();
         let flipped = view.isFlipped();
-        let top = if flipped { y } else { bounds.size.height - y - h };
+        let top = if flipped {
+            y
+        } else {
+            bounds.size.height - y - h
+        };
         let rect = NSRect::new(NSPoint::new(x, top), NSSize::new(w.max(1.0), h.max(1.0)));
         // Bottom edge of the button (in view coordinates).
-        let edge = if flipped { NSRectEdge::MaxY } else { NSRectEdge::MinY };
+        let edge = if flipped {
+            NSRectEdge::MaxY
+        } else {
+            NSRectEdge::MinY
+        };
         let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
-        let items = NSArray::from_retained_slice(&[Retained::into_super(Retained::into_super(url))]);
+        let items =
+            NSArray::from_retained_slice(&[Retained::into_super(Retained::into_super(url))]);
         // SAFETY: the items are NSURLs, as `initWithItems:` expects.
-        let picker =
-            unsafe { NSSharingServicePicker::initWithItems(NSSharingServicePicker::alloc(), &items) };
+        let picker = unsafe {
+            NSSharingServicePicker::initWithItems(NSSharingServicePicker::alloc(), &items)
+        };
         picker.showRelativeToRect_ofView_preferredEdge(rect, &view, edge);
         PICKER.with(|p| *p.borrow_mut() = Some(picker));
         Ok(())
