@@ -1503,15 +1503,16 @@ async fn rebuild_library(
     let cancel = state.rebuild_cancel.clone();
     cancel.store(false, Ordering::SeqCst);
     blocking(move || {
-        let last =
-            std::sync::Mutex::new(std::time::Instant::now() - std::time::Duration::from_secs(1));
+        // `None`: the first event goes out at once. (Subtracting from
+        // `Instant::now()` can panic on a freshly booted machine.)
+        let last = std::sync::Mutex::new(None::<std::time::Instant>);
         let emit = |phase: photocore::library::RebuildPhase, done: usize, total: usize| {
             // At most one event every 100 ms (plus the last of each phase).
             let mut l = last.lock().unwrap_or_else(|p| p.into_inner());
-            if done < total && done > 0 && l.elapsed().as_millis() < 100 {
+            if done < total && done > 0 && l.is_some_and(|l| l.elapsed().as_millis() < 100) {
                 return;
             }
-            *l = std::time::Instant::now();
+            *l = Some(std::time::Instant::now());
             let phase = match phase {
                 photocore::library::RebuildPhase::Verify => "verify",
                 photocore::library::RebuildPhase::Caches => "caches",

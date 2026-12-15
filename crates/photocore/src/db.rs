@@ -1156,15 +1156,6 @@ impl Db {
             .transpose()
     }
 
-    /// Does the catalog know this blob? Unlike `blob_codec` it doesn't
-    /// read the codec: a catalog error stays an error.
-    pub fn blob_exists(&self, hash: &str) -> Result<bool> {
-        Ok(self
-            .conn
-            .prepare_cached("SELECT EXISTS (SELECT 1 FROM blobs WHERE hash=?1)")?
-            .query_row([hash], |r| r.get(0))?)
-    }
-
     /// The catalog still uses this content: a row in `blobs`, or an
     /// item that has it as original or as edit. A file in
     /// `originals/` is deleted only if this is false (see

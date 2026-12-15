@@ -178,23 +178,30 @@ export class PhotoMap {
         if (id) this.setThumb(img, Number(id));
       }).catch(() => {});
       // All photos of the cluster, shown in the grid.
+      // The cluster queries can fail (source replaced while the map
+      // refreshes): the click then does nothing, without an unhandled rejection.
       const openCluster = async () => {
-        const leaves = await src.getClusterLeaves(p.cluster_id, Math.max(1, p.point_count), 0);
-        this.onOpenIds(leaves.map((l) => Number(l.properties?.id)).filter(Number.isFinite), t("map.place"));
+        try {
+          const leaves = await src.getClusterLeaves(p.cluster_id, Math.max(1, p.point_count), 0);
+          this.onOpenIds(leaves.map((l) => Number(l.properties?.id)).filter(Number.isFinite), t("map.place"));
+        } catch (err) { console.warn("map cluster", err); }
       };
-      el.addEventListener("click", async (e) => {
+      el.addEventListener("click", (e) => {
         e.stopPropagation();
         const map = this.map;
         if (!map) return;
-        const zoom = await src.getClusterExpansionZoom(p.cluster_id);
-        const target = (f.geometry as Point).coordinates as [number, number];
-        if (zoom <= map.getMaxZoom() && map.getZoom() < CLUSTER_MAX_ZOOM) {
-          map.easeTo({ center: target, zoom: Math.min(zoom + 0.5, CLUSTER_MAX_ZOOM + 1) });
-        } else {
-          openCluster();
-        }
+        void (async () => {
+          let zoom: number;
+          try { zoom = await src.getClusterExpansionZoom(p.cluster_id); } catch (err) { console.warn("map cluster", err); return; }
+          const target = (f.geometry as Point).coordinates as [number, number];
+          if (zoom <= map.getMaxZoom() && map.getZoom() < CLUSTER_MAX_ZOOM) {
+            map.easeTo({ center: target, zoom: Math.min(zoom + 0.5, CLUSTER_MAX_ZOOM + 1) });
+          } else {
+            await openCluster();
+          }
+        })();
       });
-      el.addEventListener("dblclick", (e) => { e.stopPropagation(); openCluster(); });
+      el.addEventListener("dblclick", (e) => { e.stopPropagation(); void openCluster(); });
     } else {
       this.setThumb(img, p.id);
       el.addEventListener("click", (e) => { e.stopPropagation(); this.onOpenIds([p.id], t("map.place")); });
@@ -204,7 +211,7 @@ export class PhotoMap {
 }
 
 /** Longitude wrapped to between -180 and 180. */
-export function wrapLon(lon: number): number {
+function wrapLon(lon: number): number {
   return ((((lon + 180) % 360) + 360) % 360) - 180;
 }
 

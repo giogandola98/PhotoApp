@@ -62,13 +62,13 @@ pub struct JobGuard {
     cancel: Arc<AtomicBool>,
 }
 
-#[allow(dead_code)] // `cancelled`: for the planned jobs (see JobKind)
 impl JobGuard {
     /// Cancellation flag to pass to the job.
     pub fn cancel_flag(&self) -> Arc<AtomicBool> {
         self.cancel.clone()
     }
 
+    #[cfg(test)]
     pub fn cancelled(&self) -> bool {
         self.cancel.load(Ordering::SeqCst)
     }

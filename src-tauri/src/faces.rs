@@ -201,10 +201,12 @@ pub fn start_scan(app: &AppHandle, lib: Arc<Library>) {
                     }
                 }
             };
-            let mut last = std::time::Instant::now() - std::time::Duration::from_secs(1);
+            // `None`: the first event goes out at once. (Subtracting from
+            // `Instant::now()` can panic on a freshly booted machine.)
+            let mut last: Option<std::time::Instant> = None;
             lib.scan_faces(&models, &state.faces_cancel, &mut |done, total| {
-                if last.elapsed().as_millis() >= 500 {
-                    last = std::time::Instant::now();
+                if last.is_none_or(|l| l.elapsed().as_millis() >= 500) {
+                    last = Some(std::time::Instant::now());
                     let _ = app.emit(
                         "faces-progress",
                         FacesProgress {
