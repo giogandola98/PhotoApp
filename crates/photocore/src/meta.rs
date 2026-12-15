@@ -581,7 +581,7 @@ mod tests {
         jpeg.extend(b"Exif\0\0junk");
         jpeg.extend(testdata::apple_makernote(id));
         assert_eq!(apple_makernote_content_id(&jpeg).as_deref(), Some(id));
-        assert_eq!(apple_makernote_content_id(b"niente"), None);
+        assert_eq!(apple_makernote_content_id(b"nothing"), None);
         let mut moov = 8u32.to_be_bytes().to_vec();
         moov.extend(b"mvhd");
         moov.extend(testdata::quicktime_meta(id));

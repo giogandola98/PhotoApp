@@ -31,8 +31,8 @@ CREATE TABLE IF NOT EXISTS assets (
     width         INTEGER,
     height        INTEGER,
     orientation   INTEGER,
-    taken_at      INTEGER NOT NULL,           -- secondi, ora locale "naive"
-    tz_offset     INTEGER,                    -- secondi rispetto a UTC, se noto
+    taken_at      INTEGER NOT NULL,           -- seconds, "naive" local time
+    tz_offset     INTEGER,                    -- seconds from UTC, if known
     lat           REAL,
     lon           REAL,
     make          TEXT,
@@ -45,11 +45,11 @@ CREATE TABLE IF NOT EXISTS assets (
     imported_at   INTEGER NOT NULL,
     title         TEXT,
     caption       TEXT,
-    live_video_id INTEGER REFERENCES assets(id),   -- Live Photo: foto -> clip
-    is_component  INTEGER NOT NULL DEFAULT 0,      -- clip di Live Photo, non in griglia
-    edited_hash   TEXT REFERENCES blobs(hash),     -- versione modificata importata
+    live_video_id INTEGER REFERENCES assets(id),   -- Live Photo: photo -> clip
+    is_component  INTEGER NOT NULL DEFAULT 0,      -- Live Photo clip, not in the grid
+    edited_hash   TEXT REFERENCES blobs(hash),     -- imported edited version
     edited_ext    TEXT,
-    adjustments   TEXT                             -- modifiche non distruttive (JSON)
+    adjustments   TEXT                             -- non-destructive edits (JSON)
 );
 CREATE INDEX IF NOT EXISTS assets_taken ON assets(taken_at DESC);
 CREATE INDEX IF NOT EXISTS assets_geo ON assets(lat, lon) WHERE lat IS NOT NULL;
@@ -72,7 +72,7 @@ CREATE TABLE IF NOT EXISTS album_assets (
 );
 CREATE INDEX IF NOT EXISTS album_assets_asset ON album_assets(asset_id);
 
--- Elementi di Apple Foto eliminati definitivamente: un nuovo import non li riporta.
+-- Apple Photos items deleted permanently: a new import does not bring them back.
 CREATE TABLE IF NOT EXISTS tombstones (
     source    TEXT NOT NULL,
     source_id TEXT NOT NULL,
@@ -86,21 +86,21 @@ CREATE TABLE IF NOT EXISTS source_map (
     PRIMARY KEY (source, source_id)
 );
 
--- Originali che l'ultima verifica ha trovato rovinati ('corrupt': il
--- contenuto non torna) o illeggibili ('unreadable': errore del disco, disco
--- scollegato): un nuovo import dalla sorgente li ricontrolla e, se serve, li
--- riscrive. (Tabelle aggiunte senza cambiare versione: le versioni
--- precedenti le ignorano.) Nessun vincolo sui valori di `kind`: una versione
--- futura potrebbe aggiungerne; quelli sconosciuti si leggono come
--- illeggibili (vedi `Damage::parse`).
+-- Originals the last verification found damaged ('corrupt': the content
+-- does not match) or unreadable ('unreadable': disk error, disk
+-- disconnected): a new import from the source checks them again and, if
+-- needed, rewrites them. (Tables added without changing the version: older
+-- versions ignore them.) No constraint on the values of `kind`: a future
+-- version may add some; unknown ones are read as unreadable (see
+-- `Damage::parse`).
 CREATE TABLE IF NOT EXISTS damaged (
     hash     TEXT PRIMARY KEY,
     kind     TEXT NOT NULL DEFAULT 'corrupt',
     found_at INTEGER NOT NULL
 ) WITHOUT ROWID;
 
--- Originali eliminati dal catalogo il cui file non si è potuto cancellare
--- (Windows: file aperto da un altro programma): si riprova all'apertura.
+-- Originals removed from the catalog whose file could not be deleted
+-- (Windows: file open in another program): retried on opening.
 CREATE TABLE IF NOT EXISTS pending_deletes (
     hash TEXT PRIMARY KEY
 ) WITHOUT ROWID;
@@ -498,14 +498,14 @@ const MIGRATIONS: &[&str] = &[
         created_at INTEGER NOT NULL
     );
     CREATE TABLE faces (
-        -- AUTOINCREMENT: gli id non si riusano (i ritagli in cache sono per id).
+        -- AUTOINCREMENT: ids are not reused (cached crops are keyed by id).
         id        INTEGER PRIMARY KEY AUTOINCREMENT,
         asset_id  INTEGER NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
         x REAL NOT NULL, y REAL NOT NULL, w REAL NOT NULL, h REAL NOT NULL,
         score     REAL NOT NULL,
         embedding BLOB NOT NULL,
         person_id INTEGER REFERENCES persons(id) ON DELETE SET NULL,
-        -- 1 = scelta fatta dall'utente: il raggruppamento automatico non la tocca.
+        -- 1 = choice made by the user: automatic grouping does not touch it.
         manual    INTEGER NOT NULL DEFAULT 0
     );
     CREATE INDEX faces_asset ON faces(asset_id);
@@ -514,32 +514,32 @@ const MIGRATIONS: &[&str] = &[
     "#,
     // v4: indexes for slow operations on large libraries.
     r#"
-    -- Eliminazione definitiva: ricerca delle parti collegate e delle sorgenti
-    -- (senza indice: ~400 ms per elemento, con: frazioni di millisecondo).
+    -- Permanent deletion: lookup of linked parts and of sources
+    -- (without index: ~400 ms per item, with: fractions of a millisecond).
     CREATE INDEX assets_live ON assets(live_video_id) WHERE live_video_id IS NOT NULL;
     CREATE INDEX assets_edited ON assets(edited_hash) WHERE edited_hash IS NOT NULL;
-    -- Foto da analizzare per i volti: stesso predicato di faces_pending/faces_progress.
-    -- (Per SQLite un indice parziale "copre" una query solo se anche le
-    -- colonne del suo filtro sono tra quelle dell'indice: vale per tutti.)
+    -- Photos to scan for faces: same predicate as faces_pending/faces_progress.
+    -- (For SQLite a partial index "covers" a query only if the columns of
+    -- its filter are also among the index columns: true for all of these.)
     CREATE INDEX assets_faces_todo ON assets(faces_ver, taken_at DESC, kind, trashed_at, is_component, screenshot)
         WHERE kind != 'video' AND is_component = 0 AND trashed_at IS NULL AND screenshot = 0;
-    -- Persone: elenco, conteggi e volto di copertina senza leggere i vettori.
+    -- People: list, counts and cover face without reading the vectors.
     DROP INDEX IF EXISTS faces_person;
     CREATE INDEX faces_person_cov ON faces(person_id, asset_id, manual, score, w);
-    -- Viste filtrate: RAW, nascosti, cestino.
+    -- Filtered views: RAW, hidden, trash.
     CREATE INDEX assets_raw ON assets(taken_at DESC, id DESC, trashed_at, hidden) WHERE kind = 'raw';
     CREATE INDEX assets_hidden ON assets(taken_at DESC, id DESC) WHERE hidden = 1;
     CREATE INDEX assets_trash ON assets(trashed_at DESC) WHERE trashed_at IS NOT NULL;
-    -- Mappa: indice "coprente" con lo stesso filtro della query dei punti.
+    -- Map: "covering" index with the same filter as the points query.
     DROP INDEX IF EXISTS assets_geo;
     CREATE INDEX assets_geo ON assets(lat, lon, trashed_at, hidden, is_component)
         WHERE lat IS NOT NULL AND trashed_at IS NULL AND hidden = 0 AND is_component = 0;
-    -- Griglia principale: con trashed_at l'indice diventa davvero coprente.
+    -- Main grid: with trashed_at the index becomes truly covering.
     DROP INDEX IF EXISTS assets_grid;
     CREATE INDEX assets_grid ON assets(taken_at DESC, id DESC, width, height, kind,
         favorite, live_video_id, adj_ver, trashed_at, hidden, is_component) WHERE trashed_at IS NULL AND hidden=0 AND is_component=0;
-    -- Sorgenti ed eliminazioni ricordate: la chiave è già la riga, senza
-    -- rowid i testi (percorsi, UUID) non sono salvati due volte.
+    -- Sources and remembered deletions: the key is already the row; without
+    -- rowid the texts (paths, UUIDs) are not stored twice.
     CREATE TABLE tombstones_new (
         source    TEXT NOT NULL,
         source_id TEXT NOT NULL,
@@ -564,24 +564,24 @@ const MIGRATIONS: &[&str] = &[
     // Frozen since the 0.1.6 release: from then on fixes go
     // into a v6, never here.
     r#"
-    -- Stelline (0 = nessuna, 1..5).
+    -- Stars (0 = none, 1..5).
     ALTER TABLE assets ADD COLUMN rating INTEGER NOT NULL DEFAULT 0 CHECK (rating BETWEEN 0 AND 5);
-    -- Impronte percettive a 64 bit (pHash e dHash) per i doppioni.
+    -- 64-bit perceptual fingerprints (pHash and dHash) for duplicates.
     ALTER TABLE assets ADD COLUMN phash INTEGER;
     ALTER TABLE assets ADD COLUMN dhash INTEGER;
-    -- Versione dell'analisi comune (pHash, luogo, ...) già fatta sulla foto.
+    -- Version of the common analysis (pHash, place, ...) already done on the photo.
     ALTER TABLE assets ADD COLUMN analysis_ver INTEGER NOT NULL DEFAULT 0;
-    -- Luogo dal gazetteer offline (id GeoNames) e paese (ISO 3166-1 alfa-2).
+    -- Place from the offline gazetteer (GeoNames id) and country (ISO 3166-1 alpha-2).
     ALTER TABLE assets ADD COLUMN place_id INTEGER;
     ALTER TABLE assets ADD COLUMN country TEXT;
-    -- Album smart: regole in JSON; NULL = album normale.
+    -- Smart albums: rules in JSON; NULL = regular album.
     ALTER TABLE albums ADD COLUMN rules TEXT CHECK (rules IS NULL OR json_valid(rules));
 
-    -- Parole chiave ad albero (come in Lightroom: "Luoghi|Italia|Roma"), al
-    -- massimo 8 livelli. A una foto si collegano solo le parole scelte: gli
-    -- antenati entrano da soli nella ricerca (vedi `keyword_chain`).
-    -- `name_key` è il nome in minuscolo calcolato dall'app (anche per lettere
-    -- non ASCII, che NOCASE non confronta): due fratelli non hanno lo stesso.
+    -- Hierarchical keywords (as in Lightroom: "Places|Italy|Rome"), at most
+    -- 8 levels. Only the chosen keywords are linked to a photo: the
+    -- ancestors enter the search by themselves (see `keyword_chain`).
+    -- `name_key` is the lowercase name computed by the app (also for non-ASCII
+    -- letters, which NOCASE does not compare): two siblings never share it.
     CREATE TABLE keywords (
         id         INTEGER PRIMARY KEY,
         name       TEXT NOT NULL,
@@ -600,7 +600,7 @@ const MIGRATIONS: &[&str] = &[
     ) WITHOUT ROWID;
     CREATE INDEX asset_keywords_kw ON asset_keywords(keyword_id, asset_id);
 
-    -- Coppie che l'utente ha detto non essere doppioni (a < b).
+    -- Pairs the user said are not duplicates (a < b).
     CREATE TABLE dup_ignored (
         a INTEGER NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
         b INTEGER NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
@@ -609,11 +609,11 @@ const MIGRATIONS: &[&str] = &[
     ) WITHOUT ROWID;
     CREATE INDEX dup_ignored_b ON dup_ignored(b);
 
-    -- Operazioni annullabili sul catalogo (modifiche di più foto insieme):
-    -- payload JSON compresso con zstd; `undone` = 1 se annullata (si può
-    -- ripetere). Se ne tengono poche, le più recenti.
-    -- `kind` dice che operazione è, `fmt` la versione del formato del
-    -- payload: una versione futura riconosce (o rifiuta) quelli vecchi.
+    -- Undoable operations on the catalog (edits of several photos at once):
+    -- JSON payload compressed with zstd; `undone` = 1 if undone (it can be
+    -- redone). Only a few are kept, the most recent ones.
+    -- `kind` says which operation it is, `fmt` the version of the payload
+    -- format: a future version recognizes (or rejects) old ones.
     CREATE TABLE undo_log (
         id         INTEGER PRIMARY KEY AUTOINCREMENT,
         created_at INTEGER NOT NULL,
@@ -624,9 +624,9 @@ const MIGRATIONS: &[&str] = &[
         undone     INTEGER NOT NULL DEFAULT 0
     );
 
-    -- Ricordi e viaggi. `key` (tipo, giorno di inizio, luogo) resta uguale
-    -- quando si ricalcolano, così le scelte dell'utente (titolo, copertina,
-    -- nascosto) sopravvivono.
+    -- Memories and trips. `key` (kind, start day, place) stays the same when
+    -- they are recomputed, so the user's choices (title, cover, hidden)
+    -- survive.
     CREATE TABLE memories (
         id         INTEGER PRIMARY KEY,
         kind       TEXT NOT NULL,
@@ -650,15 +650,14 @@ const MIGRATIONS: &[&str] = &[
     ) WITHOUT ROWID;
     CREATE INDEX memory_assets_asset ON memory_assets(asset_id);
 
-    -- Indice parziale: le query devono contenere `rating > 0` per usarlo.
+    -- Partial index: queries must contain `rating > 0` to use it.
     CREATE INDEX assets_rating ON assets(rating, taken_at DESC) WHERE rating > 0;
     CREATE INDEX assets_place ON assets(place_id) WHERE place_id IS NOT NULL;
     CREATE INDEX assets_analysis ON assets(analysis_ver);
 
-    -- Parola chiave con i suoi antenati (a1 = genitore, fino a 8 livelli
-    -- sopra) e il testo per la ricerca (nomi di tutto il percorso, al
-    -- massimo 8). `a8` serve solo a riconoscere un nono livello. Senza CTE:
-    -- nei trigger SQLite non le ammette.
+    -- Keyword with its ancestors (a1 = parent, up to 8 levels above) and the
+    -- search text (names of the whole path, at most 8). `a8` only serves to
+    -- detect a ninth level. No CTE: SQLite does not allow them in triggers.
     CREATE VIEW keyword_chain(id, a1, a2, a3, a4, a5, a6, a7, a8, text) AS
         SELECT k0.id, k1.id, k2.id, k3.id, k4.id, k5.id, k6.id, k7.id, k8.id,
                trim(k0.name || ' ' || COALESCE(k1.name,'') || ' ' || COALESCE(k2.name,'') || ' ' ||
@@ -673,8 +672,8 @@ const MIGRATIONS: &[&str] = &[
         LEFT JOIN keywords k6 ON k6.id = k5.parent_id
         LEFT JOIN keywords k7 ON k7.id = k6.parent_id
         LEFT JOIN keywords k8 ON k8.id = k7.parent_id;
-    -- Niente cicli e niente oltre gli 8 livelli, nemmeno spostando un ramo
-    -- con i suoi discendenti.
+    -- No cycles and nothing beyond 8 levels, not even when moving a branch
+    -- with its descendants.
     CREATE TRIGGER keywords_depth_ins BEFORE INSERT ON keywords
     WHEN new.parent_id IS NOT NULL BEGIN
         SELECT RAISE(ABORT, 'keyword too deep')
@@ -688,8 +687,8 @@ const MIGRATIONS: &[&str] = &[
         SELECT RAISE(ABORT, 'keyword too deep')
         WHERE (SELECT a7 FROM keyword_chain WHERE id = new.parent_id) IS NOT NULL;
     END;
-    -- Dopo lo spostamento: un discendente finito al nono livello annulla
-    -- tutto (prima nessuno ci arrivava, quindi viene dal ramo spostato).
+    -- After the move: a descendant that ended up on the ninth level aborts
+    -- everything (before, none was there, so it comes from the moved branch).
     CREATE TRIGGER keywords_depth_upd AFTER UPDATE OF parent_id ON keywords
     WHEN new.parent_id IS NOT NULL AND new.parent_id IS NOT old.parent_id BEGIN
         SELECT RAISE(ABORT, 'keyword too deep')
@@ -697,9 +696,9 @@ const MIGRATIONS: &[&str] = &[
             AND new.id IN (c.id, c.a1, c.a2, c.a3, c.a4, c.a5, c.a6, c.a7));
     END;
 
-    -- Ricerca a testo libero con le parole chiave (tutti i livelli del
-    -- percorso, separati da spazi). `extra`: testo aggiunto da funzioni
-    -- future (luoghi, persone) senza ricostruire la tabella.
+    -- Free-text search with keywords (all levels of the path, separated by
+    -- spaces). `extra`: text added by future features (places, people)
+    -- without rebuilding the table.
     DROP TRIGGER IF EXISTS assets_fts_ins;
     DROP TRIGGER IF EXISTS assets_fts_del;
     DROP TRIGGER IF EXISTS assets_fts_upd;
@@ -726,10 +725,10 @@ const MIGRATIONS: &[&str] = &[
             camera = trim(COALESCE(new.make,'') || ' ' || COALESCE(new.model,'') || ' ' || COALESCE(new.lens,''))
         WHERE rowid = new.id;
     END;
-    -- Testo delle parole chiave di una foto (con gli antenati), ricalcolato
-    -- quando cambiano i collegamenti, il nome o la posizione di una parola
-    -- chiave. Le modifiche in blocco conviene farle per foto, in una sola
-    -- transazione: ogni collegamento riscrive la riga FTS della foto.
+    -- Keyword text of a photo (with the ancestors), recomputed when the links,
+    -- the name or the position of a keyword change. Bulk edits are best done
+    -- per photo, in a single transaction: each link rewrites the photo's FTS
+    -- row.
     CREATE TRIGGER asset_keywords_fts_ins AFTER INSERT ON asset_keywords BEGIN
         UPDATE assets_fts SET keywords = COALESCE((SELECT group_concat(c.text, ' ')
             FROM asset_keywords ak JOIN keyword_chain c ON c.id = ak.keyword_id
@@ -749,9 +748,9 @@ const MIGRATIONS: &[&str] = &[
             WHERE ak.asset_id = assets_fts.rowid), '')
         WHERE rowid IN (old.asset_id, new.asset_id);
     END;
-    -- Rinomina o spostamento: cambiano anche le foto dei discendenti.
-    -- Prima le parole chiave toccate (poche righe), poi le loro foto con
-    -- l'indice `asset_keywords_kw`: mai una lettura di tutti i collegamenti.
+    -- Rename or move: the photos of the descendants change too.
+    -- First the keywords touched (few rows), then their photos through the
+    -- `asset_keywords_kw` index: never a read of all the links.
     CREATE TRIGGER keywords_fts_upd AFTER UPDATE OF name, parent_id ON keywords
     WHEN old.name IS NOT new.name OR old.parent_id IS NOT new.parent_id BEGIN
         UPDATE assets_fts SET keywords = COALESCE((SELECT group_concat(c.text, ' ')
@@ -3331,7 +3330,7 @@ mod tests {
                 params![i, h, format!("IMG_{i:05}.JPG")],
             )
             .unwrap();
-            let src = format!("/Users/qualcuno/Pictures/Vacanze 2023/Scheda SD/DCIM/100CANON/IMG_{i:05}.JPG|4123456|1692000000123456789");
+            let src = format!("/Users/someone/Pictures/Holiday 2023/SD Card/DCIM/100CANON/IMG_{i:05}.JPG|4123456|1692000000123456789");
             tx.execute(
                 "INSERT INTO source_map VALUES ('folder', ?1, ?2)",
                 params![src, i],
@@ -3562,7 +3561,7 @@ mod tests {
         assert!(before.iter().zip(&after).all(|(a, b)| (a - b).abs() < 1e-3));
         assert_eq!(db.person_sums().unwrap().len(), 1);
         // Sources and remembered deletions intact, tombstones without rowid.
-        assert_eq!(db.source_asset("folder", "/Users/qualcuno/Pictures/Vacanze 2023/Scheda SD/DCIM/100CANON/IMG_00042.JPG|4123456|1692000000123456789").unwrap(), Some(42));
+        assert_eq!(db.source_asset("folder", "/Users/someone/Pictures/Holiday 2023/SD Card/DCIM/100CANON/IMG_00042.JPG|4123456|1692000000123456789").unwrap(), Some(42));
         assert!(db
             .is_tombstoned(
                 "applephotos",
@@ -3666,10 +3665,10 @@ mod tests {
             !db.vacuum_if_fragmented().unwrap(),
             "small catalog: nothing to do"
         );
-        db.conn.execute_batch("CREATE TABLE ingombro(x BLOB); WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 2000) INSERT INTO ingombro SELECT randomblob(2000) FROM n; PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+        db.conn.execute_batch("CREATE TABLE filler(x BLOB); WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 2000) INSERT INTO filler SELECT randomblob(2000) FROM n; PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
         assert!(!db.vacuum_if_fragmented().unwrap(), "no free pages");
         db.conn
-            .execute_batch("DELETE FROM ingombro; PRAGMA wal_checkpoint(TRUNCATE);")
+            .execute_batch("DELETE FROM filler; PRAGMA wal_checkpoint(TRUNCATE);")
             .unwrap();
         let before = std::fs::metadata(&path).unwrap().len();
         assert!(db.vacuum_if_fragmented().unwrap());
@@ -3695,7 +3694,7 @@ mod tests {
             "library-20240102-000000-manuale.db",
             "library-20240103-000000-manuale.db",
             "library-20240104-000000-manuale.db",
-            "altro-file.db",
+            "other-file.db",
         ];
         for n in names {
             std::fs::write(dir.path().join(n), b"x").unwrap();
@@ -3710,7 +3709,6 @@ mod tests {
         assert_eq!(
             left,
             [
-                "altro-file.db",
                 "library-20240101-000000-manuale.db",
                 "library-20240102-000000-manuale.db",
                 "library-20240102-000000-prima-dell-import.db",
@@ -3723,6 +3721,7 @@ mod tests {
                 "library-20240105-000000-automatico.db",
                 "library-20240201-000000-prima-della-v3.db",
                 "library-20240301-000000-prima-della-v4.db",
+                "other-file.db",
             ]
         );
     }
@@ -3811,7 +3810,7 @@ mod tests {
         // A kind written by a future version: no constraint rejects it.
         db.conn
             .execute(
-                "INSERT INTO damaged(hash, kind, found_at) VALUES (?1, 'futuro', 1)",
+                "INSERT INTO damaged(hash, kind, found_at) VALUES (?1, 'future', 1)",
                 [&h],
             )
             .unwrap();
@@ -3922,7 +3921,7 @@ mod tests {
         assert!(db.mark_render_component(b).unwrap());
         // Same file already imported from a folder: stays an item of its own.
         let (c, _) = db.insert_asset(&mk("c"), 0).unwrap();
-        db.map_source("folder", "/foto/c.jpg", c).unwrap();
+        db.map_source("folder", "/photos/c.jpg", c).unwrap();
         db.map_source("applephotos", "U2#edit", c).unwrap();
         assert!(!db.mark_render_component(c).unwrap());
         assert_eq!(
@@ -4248,26 +4247,26 @@ mod tests {
             taken_at: 5,
             ..Default::default()
         };
-        for h in ["foto", "clip", "render", "altra"] {
+        for h in ["photo", "clip", "render", "other"] {
             db.insert_blob_test(h, "raw", 1, 1).unwrap();
         }
-        let (photo, _) = db.insert_asset(&mk("foto", "image"), 0).unwrap();
+        let (photo, _) = db.insert_asset(&mk("photo", "image"), 0).unwrap();
         let (clip, _) = db.insert_asset(&mk("clip", "video"), 0).unwrap();
         let (render, _) = db.insert_asset(&mk("render", "image"), 0).unwrap();
-        let (other, _) = db.insert_asset(&mk("altra", "image"), 0).unwrap();
+        let (other, _) = db.insert_asset(&mk("other", "image"), 0).unwrap();
         db.link_live(photo, clip).unwrap();
         db.set_edited(photo, "render", "jpg").unwrap();
         db.conn
             .execute("UPDATE assets SET is_component=1 WHERE id=?1", [render])
             .unwrap();
-        db.forget_failed_import("foto", 0).unwrap();
+        db.forget_failed_import("photo", 0).unwrap();
         for id in [photo, clip, render] {
             assert!(
                 db.asset(id).unwrap().is_none(),
                 "{id} stays invisible in the catalog"
             );
         }
-        for h in ["foto", "clip", "render"] {
+        for h in ["photo", "clip", "render"] {
             assert!(db.blob_codec(h).unwrap().is_none(), "{h}");
         }
         assert!(db.asset(other).unwrap().is_some());
@@ -4350,17 +4349,17 @@ mod tests {
             taken_at: 5,
             ..Default::default()
         };
-        for x in ["altra", "render", "nuova", "clip"] {
+        for x in ["other", "render", "new", "clip"] {
             db.insert_blob_test(x, "raw", 1, 1).unwrap();
         }
-        let (other, _) = db.insert_asset(&mk("altra"), 0).unwrap();
+        let (other, _) = db.insert_asset(&mk("other"), 0).unwrap();
         let (render, _) = db.insert_asset(&mk("render"), 0).unwrap();
         db.set_edited(other, "render", "jpg").unwrap();
         db.conn
             .execute("UPDATE assets SET is_component=1 WHERE id=?1", [render])
             .unwrap();
         let start = db.last_asset_id().unwrap();
-        let (new_photo, _) = db.insert_asset(&mk("nuova"), 0).unwrap();
+        let (new_photo, _) = db.insert_asset(&mk("new"), 0).unwrap();
         let (clip, _) = db.insert_asset(&mk("clip"), 0).unwrap();
         db.set_edited(new_photo, "render", "jpg").unwrap();
         db.link_live(new_photo, clip).unwrap();
@@ -4369,7 +4368,7 @@ mod tests {
                 "INSERT INTO faces(asset_id, x, y, w, h, score, embedding) VALUES ({clip}, 0, 0, 1, 1, 1, x'0000');"
             ))
             .unwrap();
-        let faces = db.forget_failed_import("nuova", start).unwrap();
+        let faces = db.forget_failed_import("new", start).unwrap();
         assert_eq!(faces.len(), 1, "the face of the new clip");
         assert!(db.asset(clip).unwrap().is_none());
         let comp: i64 = db
@@ -4399,7 +4398,7 @@ mod tests {
             taken_at: 5,
             ..Default::default()
         };
-        for x in ["clip", "nuova", "render"] {
+        for x in ["clip", "new", "render"] {
             db.insert_blob_test(x, "raw", 1, 1).unwrap();
         }
         // Already present, with the lowest id: the video `clip`, hidden.
@@ -4409,14 +4408,14 @@ mod tests {
             .unwrap();
         let start = db.last_asset_id().unwrap();
         // New: the photo and its render, which has `clip` as Live video.
-        let (new_photo, _) = db.insert_asset(&mk("nuova", "image"), 0).unwrap();
+        let (new_photo, _) = db.insert_asset(&mk("new", "image"), 0).unwrap();
         let (render, _) = db.insert_asset(&mk("render", "image"), 0).unwrap();
         db.set_edited(new_photo, "render", "jpg").unwrap();
         db.conn
             .execute("UPDATE assets SET is_component=1 WHERE id=?1", [render])
             .unwrap();
         db.link_live(render, clip).unwrap();
-        db.forget_failed_import("nuova", start).unwrap();
+        db.forget_failed_import("new", start).unwrap();
         assert!(db.asset(new_photo).unwrap().is_none());
         assert!(db.asset(render).unwrap().is_none());
         let comp: i64 = db
@@ -4710,7 +4709,7 @@ mod tests {
         for (sql, want) in cases {
             let p = plan(&db, sql);
             if !p.contains(want) || p.contains("TEMP B-TREE") {
-                wrong.push(format!("{sql}\n  piano: {p}\n  atteso: {want}"));
+                wrong.push(format!("{sql}\n  plan: {p}\n  expected: {want}"));
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));

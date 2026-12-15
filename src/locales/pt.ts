@@ -1,4 +1,4 @@
-// Português do Brasil (pt-BR), coerente com a terminologia da Apple Brasil (app Fotos do macOS).
+// Brazilian Portuguese (pt-BR), consistent with Apple Brazil terminology (macOS Photos app).
 import type { Dict } from "./en";
 
 export const pt: Dict = {

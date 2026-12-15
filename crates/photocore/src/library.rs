@@ -3647,7 +3647,7 @@ mod tests {
     fn thumb_fix_does_not_follow_symlinks() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("lib");
-        let photos = dir.path().join("foto");
+        let photos = dir.path().join("photos");
         std::fs::create_dir_all(&photos).unwrap();
         std::fs::create_dir_all(root.join("cache/thumbs")).unwrap();
         let h = "cd".repeat(32);
@@ -3663,7 +3663,7 @@ mod tests {
     fn unreadable_cached_thumb_is_dropped() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("t.jpg");
-        std::fs::write(&p, b"non un jpeg").unwrap();
+        std::fs::write(&p, b"not a jpeg").unwrap();
         assert!(open_cached_or_drop(&p).is_none());
         assert!(!p.exists());
     }
@@ -3692,7 +3692,7 @@ mod tests {
         assert_eq!(sniff_ext(b"FOVb\x00\x00\x02\x00"), Some("x3f"));
         assert_eq!(sniff_ext(b"\0MRM\0\0\0\0"), Some("mrw"));
         assert_eq!(sniff_ext(b"II\x1a\0\0\0HEAPCCDR"), Some("crw"));
-        assert_eq!(sniff_ext(b"testo qualsiasi"), None);
+        assert_eq!(sniff_ext(b"any text"), None);
         // All recognized extensions are importable.
         for ext in ["avi", "webm", "mkv", "mts", "x3f", "mrw", "crw"] {
             assert!(
@@ -3710,11 +3710,11 @@ mod tests {
         std::fs::create_dir_all(root.join("cache/edit/6")).unwrap();
         std::fs::create_dir_all(root.join("edits/6")).unwrap();
         std::fs::write(root.join("cache/edit/5/a.jpg.xmp"), b"x").unwrap();
-        std::fs::write(root.join("cache/edit/6/b.pp3"), b"nuovo").unwrap();
-        std::fs::write(root.join("edits/6/b.pp3"), b"gia").unwrap();
+        std::fs::write(root.join("cache/edit/6/b.pp3"), b"new").unwrap();
+        std::fs::write(root.join("edits/6/b.pp3"), b"already").unwrap();
         std::fs::write(root.join("cache/edit/6/c.xmp"), b"c").unwrap();
-        std::fs::write(root.join("edits/6/d.xmp"), b"nuovo in edits").unwrap();
-        std::fs::write(root.join("cache/edit/6/d.xmp"), b"vecchio in cache").unwrap();
+        std::fs::write(root.join("edits/6/d.xmp"), b"new in edits").unwrap();
+        std::fs::write(root.join("cache/edit/6/d.xmp"), b"old in cache").unwrap();
         let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
         std::fs::File::options()
             .write(true)
@@ -3736,12 +3736,15 @@ mod tests {
         assert_eq!(std::fs::read(e.join("5/a.jpg.xmp")).unwrap(), b"x");
         assert!(e.join("6/c.xmp").exists());
         // Conflict: the newest in place, the other next to it with a suffix.
-        assert_eq!(std::fs::read(e.join("6/b.pp3")).unwrap(), b"nuovo");
-        assert_eq!(std::fs::read(e.join("6/b-cache-edit.pp3")).unwrap(), b"gia");
-        assert_eq!(std::fs::read(e.join("6/d.xmp")).unwrap(), b"nuovo in edits");
+        assert_eq!(std::fs::read(e.join("6/b.pp3")).unwrap(), b"new");
+        assert_eq!(
+            std::fs::read(e.join("6/b-cache-edit.pp3")).unwrap(),
+            b"already"
+        );
+        assert_eq!(std::fs::read(e.join("6/d.xmp")).unwrap(), b"new in edits");
         assert_eq!(
             std::fs::read(e.join("6/d-cache-edit.xmp")).unwrap(),
-            b"vecchio in cache"
+            b"old in cache"
         );
         // Nothing stays in the cache.
         assert!(!root.join("cache/edit").exists());
@@ -3759,18 +3762,18 @@ mod tests {
         std::fs::create_dir(d.join("c")).unwrap();
         std::fs::create_dir(d.join("e")).unwrap();
         assert!(rename_no_replace(&d.join("c"), &d.join("e")).is_err());
-        rename_no_replace(&d.join("a"), &d.join("nuovo")).unwrap();
-        assert_eq!(std::fs::read(d.join("nuovo")).unwrap(), b"a");
+        rename_no_replace(&d.join("a"), &d.join("new")).unwrap();
+        assert_eq!(std::fs::read(d.join("new")).unwrap(), b"a");
         // A file that is not moved (edits/ already has a folder with the same
         // name) stays in cache/edit, even after the cleanup.
         let root = d.join("L.photoapp");
         std::fs::create_dir_all(root.join("cache/edit")).unwrap();
         std::fs::create_dir_all(root.join("edits/7")).unwrap();
-        std::fs::write(root.join("cache/edit/7"), b"resto").unwrap();
+        std::fs::write(root.join("cache/edit/7"), b"rest").unwrap();
         let lib = Library::open(&root).unwrap();
         lib.after_open_maintenance();
         lib.sweep_temps();
-        assert_eq!(std::fs::read(root.join("cache/edit/7")).unwrap(), b"resto");
+        assert_eq!(std::fs::read(root.join("cache/edit/7")).unwrap(), b"rest");
     }
 
     #[cfg(unix)]
@@ -3779,12 +3782,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("L.photoapp");
         std::fs::create_dir_all(&root).unwrap();
-        let victim = dir.path().join("vittima.db");
-        std::fs::write(&victim, b"contenuto prezioso").unwrap();
+        let victim = dir.path().join("victim.db");
+        std::fs::write(&victim, b"precious content").unwrap();
         std::os::unix::fs::symlink(&victim, root.join("library.lock")).unwrap();
         let err = Library::open(&root).err().expect("opening refused");
         assert!(format!("{err:#}").contains("library.lock"), "{err:#}");
-        assert_eq!(std::fs::read(&victim).unwrap(), b"contenuto prezioso");
+        assert_eq!(std::fs::read(&victim).unwrap(), b"precious content");
         // A folder in place of the file is refused too.
         std::fs::remove_file(root.join("library.lock")).unwrap();
         std::fs::create_dir(root.join("library.lock")).unwrap();
@@ -3797,7 +3800,7 @@ mod tests {
         let root = dir.path().join("L.photoapp");
         std::fs::create_dir_all(&root).unwrap();
         // Lock left by a dead process: it is taken over.
-        std::fs::write(root.join("library.lock"), b"999999\naltro-mac\n").unwrap();
+        std::fs::write(root.join("library.lock"), b"999999\nother-mac\n").unwrap();
         let lib = Library::open(&root).unwrap();
         // On Windows the lock is mandatory: the locked file cannot be read.
         #[cfg(unix)]
@@ -3838,8 +3841,8 @@ mod tests {
     #[test]
     fn lock_file_owners_are_sanitised() {
         assert_eq!(
-            parse_lock_owner("123\nmac-di-casa\n"),
-            Some(("123".into(), "mac-di-casa".into()))
+            parse_lock_owner("123\nhome-mac\n"),
+            Some(("123".into(), "home-mac".into()))
         );
         // Non-numeric, empty or too long pid: no owner.
         for bad in ["", "\nhost", "12a\nhost", "-1\nhost", "12345678901\nhost"] {
@@ -3907,7 +3910,7 @@ mod tests {
         drop(lib);
         rusqlite::Connection::open(&path)
             .unwrap()
-            .execute("UPDATE meta SET value='altro' WHERE key='library_id'", [])
+            .execute("UPDATE meta SET value='other' WHERE key='library_id'", [])
             .unwrap();
         Library::restore_backup(&root, &name).unwrap();
         let after = Db::open_reader(&root.join("library.db"))
@@ -3993,7 +3996,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("library.db");
         let db = Db::open(&path).unwrap();
-        db.meta_set("prova", "1").unwrap();
+        db.meta_set("test", "1").unwrap();
         assert!(
             ensure_wal_checkpointed(&path).is_err(),
             "changes still only in the WAL"
@@ -4131,14 +4134,14 @@ mod tests {
         let root = dir.path().join("L");
         std::fs::create_dir_all(&root).unwrap();
         let path = root.join("library.db");
-        std::fs::write(&path, b"attuale").unwrap();
+        std::fs::write(&path, b"current").unwrap();
         // A non-empty folder in place of the WAL: `remove_file` fails.
         std::fs::create_dir_all(root.join("library.db-wal/x")).unwrap();
         let tmp = root.join(RESTORE_TEMPS[0]);
         std::fs::write(&tmp, b"backup").unwrap();
         let before = catalog_generation(&root);
         assert!(install_restored(&root, &tmp, &path).is_err());
-        assert_eq!(std::fs::read(&path).unwrap(), b"attuale");
+        assert_eq!(std::fs::read(&path).unwrap(), b"current");
         assert!(!tmp.exists());
         assert_eq!(catalog_generation(&root), before);
         // With the obstacle removed, it succeeds.
@@ -4256,7 +4259,7 @@ mod tests {
                 for ext in ["-wal", "-shm"] {
                     let _ = std::fs::remove_file(root.join(format!("library.db{ext}")));
                 }
-                std::fs::write(root.join("library.db"), b"non un catalogo").unwrap();
+                std::fs::write(root.join("library.db"), b"not a catalog").unwrap();
             }
             Library::restore_backup(&root, &oldest).unwrap_or_else(|e| panic!("{label}: {e:#}"));
             assert!(Db::open_reader(&root.join("library.db"))
@@ -4288,7 +4291,7 @@ mod tests {
         let a = mk(d.join(".tmpAAA"), true);
         let b = mk(d.join("ab/.tmpBBB"), true);
         mk(d.join("ab/.tmpNEW"), false);
-        mk(d.join("ab/normale.jpg"), true);
+        mk(d.join("ab/normal.jpg"), true);
         let c = mk(d.join(".library-20240101-000000-x.tmp"), true);
         let mut found = stale_temps_in(d, 2);
         found.sort();
@@ -4376,9 +4379,9 @@ mod tests {
                 ErrorKind::Other,
                 "Frame requires too much memory for decoding",
             ),
-            io(ErrorKind::OutOfMemory, "memoria"),
+            io(ErrorKind::OutOfMemory, "memory"),
             Err(anyhow!("jxl: Cannot create a decoder")),
-            Err(anyhow!("errore interno")),
+            Err(anyhow!("internal error")),
             Err(Error::from_raw_os_error(5).into()),
         ] {
             assert!(
@@ -4392,7 +4395,7 @@ mod tests {
         let h = "d".repeat(64);
         let p = store.path_for(&h);
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-        std::fs::write(&p, b"non un jxl").unwrap();
+        std::fs::write(&p, b"not a jxl").unwrap();
         assert_eq!(check_blob(&store, &h, Codec::JxlJpeg), BlobCheck::Corrupt);
         let z = zstd::stream::encode_all(&vec![7u8; 100_000][..], 3).unwrap();
         std::fs::write(&p, &z[..z.len() / 2]).unwrap();
@@ -4469,8 +4472,8 @@ mod tests {
     fn a_dropped_lock_never_clears_the_file_of_a_newer_one() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("library.lock");
-        std::fs::write(&path, b"123\nquesto\n").unwrap();
-        let key = dir.path().join("chiave-di-prova");
+        std::fs::write(&path, b"123\nthis\n").unwrap();
+        let key = dir.path().join("test-key");
         let open = || std::fs::OpenOptions::new().write(true).open(&path).unwrap();
         let (old, new) = {
             let mut reg = LOCKS.lock().unwrap();
@@ -4498,7 +4501,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("L.photoapp");
         let lib = Library::open(&root).unwrap();
-        lib.db().meta_set("prova", "1").unwrap();
+        lib.db().meta_set("test", "1").unwrap();
         let _ = lib.reader().cache_gen().unwrap();
         drop(lib);
         for ext in ["-wal", "-shm"] {

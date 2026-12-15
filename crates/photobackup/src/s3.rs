@@ -725,48 +725,48 @@ mod tests {
 
     #[test]
     fn s3_objects_roundtrip_on_a_real_server() {
-        let Some(r) = test_remote("oggetti") else {
+        let Some(r) = test_remote("objects") else {
             eprintln!("test S3 not configured: test skipped");
             return;
         };
         r.probe().unwrap();
         assert!(r.is_empty().unwrap());
         assert_eq!(r.stat("a/b").unwrap(), None);
-        let (n, h) = r.put("a/b", &mut &b"ciao"[..]).unwrap();
+        let (n, h) = r.put("a/b", &mut &b"data"[..]).unwrap();
         assert_eq!(
             (n, h.as_str()),
-            (4, blake3::hash(b"ciao").to_hex().as_str())
+            (4, blake3::hash(b"data").to_hex().as_str())
         );
         assert!(r.verify("a/b", 4, &h).unwrap());
         assert!(!r
-            .verify("a/b", 4, blake3::hash(b"altro").to_hex().as_ref())
+            .verify("a/b", 4, blake3::hash(b"other").to_hex().as_ref())
             .unwrap());
         assert_eq!(r.stat("a/b").unwrap(), Some(4));
         assert!(!r.is_empty().unwrap());
         // Large: multipart, verified with the parts' ETag.
         let big: Vec<u8> = (0..PART + 12_345).map(|i| (i % 251) as u8).collect();
-        let (n, h) = r.put("a/grande", &mut &big[..]).unwrap();
+        let (n, h) = r.put("a/big", &mut &big[..]).unwrap();
         assert_eq!(n, big.len() as u64);
-        assert!(r.verify("a/grande", n, &h).unwrap());
+        assert!(r.verify("a/big", n, &h).unwrap());
         let mut back = Vec::new();
-        r.get("a/grande", &mut back).unwrap();
+        r.get("a/big", &mut back).unwrap();
         assert!(back == big);
         // Exactly one part: no empty part at the end.
         let one = vec![3u8; PART];
-        let (n, h) = r.put("a/una", &mut &one[..]).unwrap();
-        assert!(r.verify("a/una", n, &h).unwrap());
+        let (n, h) = r.put("a/one", &mut &one[..]).unwrap();
+        assert!(r.verify("a/one", n, &h).unwrap());
         let mut names = r.list("a").unwrap();
         names.sort();
         assert_eq!(
             names,
             vec![
                 ("b".into(), 4),
-                ("grande".into(), big.len() as u64),
-                ("una".into(), PART as u64)
+                ("big".into(), big.len() as u64),
+                ("one".into(), PART as u64)
             ]
         );
-        assert!(r.list("vuota").unwrap().is_empty());
-        for n in ["a/b", "a/grande", "a/una", "a/non-c-e"] {
+        assert!(r.list("empty").unwrap().is_empty());
+        for n in ["a/b", "a/big", "a/one", "a/missing"] {
             r.delete(n).unwrap();
         }
         assert!(r.is_empty().unwrap());
@@ -774,18 +774,18 @@ mod tests {
 
     #[test]
     fn s3_hidden_files_do_not_hide_other_objects() {
-        let Some(r) = test_remote("nascosti") else {
+        let Some(r) = test_remote("hidden") else {
             return;
         };
         r.put(".DS_Store", &mut &b"x"[..]).unwrap();
         assert!(r.is_empty().unwrap());
-        r.put("foto.jpg", &mut &b"y"[..]).unwrap();
+        r.put("photo.jpg", &mut &b"y"[..]).unwrap();
         assert!(!r.is_empty().unwrap());
     }
 
     #[test]
     fn s3_bucket_protection_does_not_fail() {
-        let Some(r) = test_remote("protezione") else {
+        let Some(r) = test_remote("protection") else {
             return;
         };
         // The test server may not say: it is enough that asking breaks nothing.
@@ -795,7 +795,7 @@ mod tests {
 
     #[test]
     fn s3_wrong_secret_is_an_error_not_unreachable() {
-        let Some(good) = test_remote("credenziali") else {
+        let Some(good) = test_remote("credentials") else {
             return;
         };
         let cfg = S3Config {
@@ -807,13 +807,13 @@ mod tests {
             access_key: std::env::var("PHOTOBACKUP_S3_KEY").unwrap(),
             allow_http: true,
         };
-        let bad = S3Remote::new(&cfg, &SecretString::from("sbagliato".to_string())).unwrap();
+        let bad = S3Remote::new(&cfg, &SecretString::from("wrongsecret".to_string())).unwrap();
         let e = bad.probe().unwrap_err();
         assert!(
             e.downcast_ref::<crate::engine::BackupError>().is_none(),
             "{e:#}"
         );
-        assert!(!format!("{e:#}").contains("sbagliato"));
+        assert!(!format!("{e:#}").contains("wrongsecret"));
     }
 
     #[test]
@@ -824,7 +824,7 @@ mod tests {
             error_code("<Error><Code>AccessDenied</Code><Message>x</Message></Error>"),
             "AccessDenied"
         );
-        assert_eq!(error_code("niente"), "");
+        assert_eq!(error_code("nothing"), "");
         let e = S3Error {
             status: Some(403),
             code: "AccessDenied".into(),
@@ -837,8 +837,8 @@ mod tests {
         S3Config {
             endpoint: "https://s3.example.com".into(),
             region: "eu-central-1".into(),
-            bucket: "foto".into(),
-            prefix: "/PhotoApp/Libreria/".into(),
+            bucket: "photos".into(),
+            prefix: "/PhotoApp/Library/".into(),
             path_style: true,
             access_key: "AKIAEXAMPLE".into(),
             allow_http: false,
@@ -863,11 +863,11 @@ mod tests {
 
     #[test]
     fn configuration_is_checked() {
-        let secret = SecretString::from("segreto".to_string());
+        let secret = SecretString::from("topsecret123".to_string());
         let r = S3Remote::new(&cfg(), &secret).unwrap();
-        assert_eq!(r.key("blobs/ab/x").unwrap(), "PhotoApp/Libreria/blobs/ab/x");
+        assert_eq!(r.key("blobs/ab/x").unwrap(), "PhotoApp/Library/blobs/ab/x");
         assert!(r.key("../x").is_err());
-        assert!(!format!("{r:?}").contains("segreto"));
+        assert!(!format!("{r:?}").contains("topsecret123"));
         let mut c = cfg();
         c.endpoint = "http://s3.example.com".into();
         assert!(S3Remote::new(&c, &secret).is_err(), "http only if chosen");

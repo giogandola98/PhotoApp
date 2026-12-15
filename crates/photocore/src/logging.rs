@@ -361,7 +361,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut f = RotatingFile::new(dir.path(), 100, 3).unwrap();
         for i in 0..40 {
-            f.write_line(&format!("riga {i:03} con un po' di testo"))
+            f.write_line(&format!("line {i:03} with a bit of text"))
                 .unwrap();
         }
         let names: Vec<_> = (0..4).map(|i| f.path(i).exists()).collect();
@@ -374,7 +374,7 @@ mod tests {
             assert!(std::fs::metadata(f.path(i)).unwrap().len() <= 100);
         }
         let last = std::fs::read_to_string(f.path(0)).unwrap();
-        assert!(last.contains("riga 039"));
+        assert!(last.contains("line 039"));
     }
 
     #[test]
@@ -399,21 +399,21 @@ mod tests {
     fn failed_rename_never_overwrites_an_older_log() {
         let dir = tempfile::tempdir().unwrap();
         let mut f = RotatingFile::new(dir.path(), 100, 3).unwrap();
-        std::fs::write(f.path(1), b"uno\n").unwrap();
+        std::fs::write(f.path(1), b"one\n").unwrap();
         // `app.2.log` is a non-empty folder: it cannot be removed.
         std::fs::create_dir_all(f.path(2).join("x")).unwrap();
-        f.write_line("attuale").unwrap();
+        f.write_line("current").unwrap();
         assert!(f.rotate().is_err());
-        assert_eq!(std::fs::read(f.path(1)).unwrap(), b"uno\n", "app.1 intact");
+        assert_eq!(std::fs::read(f.path(1)).unwrap(), b"one\n", "app.1 intact");
         assert!(!f.rotating_path().exists(), "app.log back in place");
         assert!(std::fs::read_to_string(f.path(0))
             .unwrap()
-            .contains("attuale"));
+            .contains("current"));
         // Writing goes on to the current file.
-        f.write_line("ancora").unwrap();
+        f.write_line("again").unwrap();
         assert!(std::fs::read_to_string(f.path(0))
             .unwrap()
-            .contains("ancora"));
+            .contains("again"));
     }
 
     /// A link in place of the log is not followed; an existing log folder
@@ -429,13 +429,13 @@ mod tests {
         create_private_dir(&dir).unwrap();
         let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o700);
-        let target = base.path().join("altrove.txt");
-        std::fs::write(&target, b"intatto").unwrap();
+        let target = base.path().join("elsewhere.txt");
+        std::fs::write(&target, b"intact").unwrap();
         std::os::unix::fs::symlink(&target, dir.join("import.txt")).unwrap();
         assert!(write_private(&dir.join("import.txt"), b"x").is_err());
         std::os::unix::fs::symlink(&target, dir.join("app.log")).unwrap();
         assert!(RotatingFile::new(&dir, 100, 3).is_err());
-        assert_eq!(std::fs::read(&target).unwrap(), b"intatto");
+        assert_eq!(std::fs::read(&target).unwrap(), b"intact");
     }
 
     /// Rotation that fails: writing goes on to the current file and it is not
@@ -450,8 +450,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut f = RotatingFile::new(dir.path(), 50, 3).unwrap();
         f.write_line(&"x".repeat(40)).unwrap();
-        std::fs::write(f.path(1), b"uno").unwrap();
-        std::fs::write(f.path(2), b"due").unwrap();
+        std::fs::write(f.path(1), b"one").unwrap();
+        std::fs::write(f.path(2), b"two").unwrap();
         // Folder not writable: renaming is not possible.
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
         f.write_line(&"y".repeat(40)).unwrap();
@@ -463,8 +463,8 @@ mod tests {
         let text = std::fs::read_to_string(f.path(0)).unwrap();
         assert!(text.contains(&"y".repeat(40)) && text.contains(&"z".repeat(40)));
         // Older logs are not lost.
-        assert_eq!(std::fs::read(f.path(1)).unwrap(), b"uno");
-        assert_eq!(std::fs::read(f.path(2)).unwrap(), b"due");
+        assert_eq!(std::fs::read(f.path(1)).unwrap(), b"one");
+        assert_eq!(std::fs::read(f.path(2)).unwrap(), b"two");
     }
 
     #[test]
@@ -474,10 +474,10 @@ mod tests {
         // File closed (as after a failed rotation): the next line reopens it
         // instead of getting lost.
         f.file = None;
-        f.write_line("dopo").unwrap();
+        f.write_line("after").unwrap();
         assert!(std::fs::read_to_string(f.path(0))
             .unwrap()
-            .contains("dopo\n"));
+            .contains("after\n"));
     }
 
     #[cfg(unix)]
@@ -488,14 +488,14 @@ mod tests {
         let dir = base.path().join("logs");
         // An existing log with 0.1.4 permissions gets fixed.
         std::fs::create_dir(&dir).unwrap();
-        std::fs::write(dir.join("app.log"), b"vecchio\n").unwrap();
+        std::fs::write(dir.join("app.log"), b"old\n").unwrap();
         std::fs::set_permissions(dir.join("app.log"), std::fs::Permissions::from_mode(0o644))
             .unwrap();
         let f = RotatingFile::new(&dir, 100, 3).unwrap();
         let mode = std::fs::metadata(f.path(0)).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
         // New folder: user only; same for the library logs.
-        let fresh = base.path().join("nuova/logs");
+        let fresh = base.path().join("new/logs");
         create_private_dir(&fresh).unwrap();
         let mode = std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o700);

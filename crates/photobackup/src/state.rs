@@ -23,34 +23,34 @@ PRAGMA synchronous = NORMAL;
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS destinations (
     id            TEXT PRIMARY KEY,
-    kind          TEXT NOT NULL,          -- folder (poi s3, ftp, sftp)
-    name          TEXT NOT NULL,          -- nome mostrato
-    config        TEXT NOT NULL,          -- JSON, senza segreti
+    kind          TEXT NOT NULL,          -- folder (later s3, ftp, sftp)
+    name          TEXT NOT NULL,          -- display name
+    config        TEXT NOT NULL,          -- JSON, without secrets
     cloud         INTEGER NOT NULL DEFAULT 0,
     enabled       INTEGER NOT NULL DEFAULT 1,
     created_at    INTEGER NOT NULL,
-    last_ok       INTEGER,                -- fine dell'ultimo giro completo
+    last_ok       INTEGER,                -- end of the last complete run
     last_error    TEXT,
     last_error_at INTEGER,
     failures      INTEGER NOT NULL DEFAULT 0,
-    remaining     INTEGER,                -- originali ancora da copiare
-    -- Eliminazioni sospese in attesa di conferma (troppe in un giro).
+    remaining     INTEGER,                -- originals still to copy
+    -- Deletions held back awaiting confirmation (too many in one run).
     pending_deletes INTEGER NOT NULL DEFAULT 0,
-    -- Impronta del catalogo copiato per ultimo (vedi `Library::catalog_mark`):
-    -- se non è cambiato e la copia è completa, il giro non lo ricarica.
+    -- Fingerprint of the catalog copied last (see `Library::catalog_mark`):
+    -- if it has not changed and the copy is complete, the run does not upload it again.
     catalog_mark  TEXT,
-    -- Ultimo controllo degli originali presenti sulla destinazione.
+    -- Last check of the originals present on the destination.
     checked_at    INTEGER
 );
 CREATE TABLE IF NOT EXISTS objects (
     dest_id       TEXT NOT NULL REFERENCES destinations(id) ON DELETE CASCADE,
-    name          TEXT NOT NULL,          -- percorso nella destinazione
+    name          TEXT NOT NULL,          -- path on the destination
     size          INTEGER NOT NULL,
-    hash          TEXT NOT NULL,          -- BLAKE3 dei byte sulla destinazione
-    stamp         TEXT,                   -- per riconoscere i cambi: copie di lavoro dimensione e data, originali formato e dimensione
-    -- (v2: colonna `plain`, vedi `migrate`)
+    hash          TEXT NOT NULL,          -- BLAKE3 of the bytes on the destination
+    stamp         TEXT,                   -- to detect changes: working copies size and date, originals format and size
+    -- (v2: `plain` column, see `migrate`)
     done_at       INTEGER NOT NULL,
-    missing_since INTEGER,                -- non più nella libreria da allora
+    missing_since INTEGER,                -- no longer in the library since then
     PRIMARY KEY (dest_id, name)
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS runs (
@@ -66,7 +66,7 @@ CREATE TABLE IF NOT EXISTS runs (
 CREATE INDEX IF NOT EXISTS runs_dest ON runs(dest_id, started_at DESC);
 "#;
 
-/// Destinazione configurata.
+/// Configured destination.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Destination {
     pub id: String,
@@ -641,7 +641,7 @@ mod tests {
         let d = s
             .add_destination(
                 "folder",
-                "Disco",
+                "Disk",
                 &serde_json::json!({"path": "/Volumes/X/L.photoapp"}),
                 false,
             )
@@ -663,10 +663,13 @@ mod tests {
             None
         );
         let run = s.run_started(&d.id).unwrap();
-        s.run_ended(run, &d.id, 1, 3, 0, Some(0), RunEnd::Failed("rete"))
+        s.run_ended(run, &d.id, 1, 3, 0, Some(0), RunEnd::Failed("network"))
             .unwrap();
         let d2 = s.destination(&d.id).unwrap().unwrap();
-        assert_eq!((d2.failures, d2.last_error.as_deref()), (1, Some("rete")));
+        assert_eq!(
+            (d2.failures, d2.last_error.as_deref()),
+            (1, Some("network"))
+        );
         let run = s.run_started(&d.id).unwrap();
         s.run_ended(run, &d.id, 0, 0, 0, Some(0), RunEnd::Complete)
             .unwrap();

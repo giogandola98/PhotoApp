@@ -96,7 +96,7 @@ export class Jobs {
     if (!this.canStart(kind)) return null;
     this.running.add(kind);
     this.onChange();
-    const p = this.panel(o.label, () => { o.cancel().catch(() => {}); });
+    const p = this.panel(o.label, () => { o.cancel().catch((e) => console.warn("job cancel", e)); });
     let un: UnlistenFn | undefined;
     try {
       un = await o.listen(p);

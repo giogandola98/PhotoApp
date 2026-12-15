@@ -481,8 +481,8 @@ mod tests {
         let l = Layout::Repository(Some(k));
         let n = l.blob_name(&h);
         assert!(n.starts_with("blobs/") && !n.contains(&h));
-        let e = l.edit_name("edits/12/foto.psd");
-        assert!(e.starts_with("edits/") && !e.contains("foto"));
+        let e = l.edit_name("edits/12/photo.psd");
+        assert!(e.starts_with("edits/") && !e.contains("photo"));
         assert_eq!(parse_manifest_name("00000000000000000042.json"), Some(42));
         assert_eq!(parse_manifest_name("42.json"), None);
     }
@@ -507,7 +507,7 @@ mod tests {
         use std::sync::atomic::Ordering;
         let r = FakeRemote::default();
         let (k, id) = Keys::generate();
-        let pw = age::secrecy::SecretString::from("una password lunga".to_string());
+        let pw = age::secrecy::SecretString::from("a long password".to_string());
         let protected = crate::crypto::protect_identity(&id, &pw).unwrap();
         // The key arrives, the description does not.
         r.fail_after_puts.store(1, Ordering::SeqCst);
@@ -523,11 +523,11 @@ mod tests {
     fn a_manifest_from_a_newer_app_is_too_new_not_tampered() {
         let r = crate::remote::fake::FakeRemote::default();
         let (k, id) = Keys::generate();
-        let pw = age::secrecy::SecretString::from("una password lunga".to_string());
+        let pw = age::secrecy::SecretString::from("a long password".to_string());
         let protected = crate::crypto::protect_identity(&id, &pw).unwrap();
         init_repository(&r, "lib", "d", "w", Some((&k, &protected[..]))).unwrap();
         let l = Layout::Repository(Some(k));
-        let raw = br#"{"format": 999, "campo_nuovo": 1}"#;
+        let raw = br#"{"format": 999, "new_field": 1}"#;
         r.put(&manifest_name(1), &mut &raw[..]).unwrap();
         let e = l.read_head(&r).unwrap_err();
         assert_eq!(crate::engine::error_code(&e), "too_new");

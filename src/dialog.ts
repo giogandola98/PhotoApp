@@ -131,6 +131,8 @@ function show(o: { title: string; message?: string; input?: string; placeholder?
 
 export const dialog = {
   custom,
+  /** Is a dialog open? (Global shortcuts stay off while one is.) */
+  isOpen: () => stack.length > 0,
   /** Choice among several buttons: returns the pressed index, or -1 (Esc). */
   choose: (title: string, message: string, buttons: { label: string; primary?: boolean; danger?: boolean }[]) =>
     custom<number>({ title, message, buttons: buttons.map((b, i) => ({ ...b, value: i })), cancel: -1 }),

@@ -219,14 +219,14 @@ mod tests {
     fn prepare_new_then_reconnect_with_the_password() {
         let r = FakeRemote::default();
         let Setup::New(Some((keys, id, protected))) =
-            prepare(&r, "lib", true, Some(&pw("una password lunga"))).unwrap()
+            prepare(&r, "lib", true, Some(&pw("a long password"))).unwrap()
         else {
             panic!("new encrypted destination")
         };
         layout::init_repository(&r, "lib", "d1", "w", Some((&keys, &protected))).unwrap();
         // Another library does not reuse it; a non-empty destination is not taken.
         assert_eq!(
-            crate::engine::error_code(&prepare(&r, "altra", true, None).err().unwrap()),
+            crate::engine::error_code(&prepare(&r, "other", true, None).err().unwrap()),
             "other_library"
         );
         let r2 = FakeRemote::default();
@@ -240,7 +240,7 @@ mod tests {
         crate::layout::init_repository(&plain, "lib", "d", "w", None).unwrap();
         assert_eq!(
             crate::engine::error_code(
-                &prepare(&plain, "lib", true, Some(&pw("una password lunga")))
+                &prepare(&plain, "lib", true, Some(&pw("a long password")))
                     .err()
                     .unwrap()
             ),
@@ -253,20 +253,20 @@ mod tests {
         // Reconnected with the password: same keys.
         assert_eq!(
             crate::engine::error_code(
-                &prepare(&r, "lib", true, Some(&pw("password sbagliata")))
+                &prepare(&r, "lib", true, Some(&pw("wrong password")))
                     .err()
                     .unwrap()
             ),
             "wrong_password"
         );
         let Setup::Existing(Some(again)) =
-            prepare(&r, "lib", true, Some(&pw("una password lunga"))).unwrap()
+            prepare(&r, "lib", true, Some(&pw("a long password"))).unwrap()
         else {
             panic!("existing repository")
         };
         assert_eq!(again.recipient(), keys.recipient());
         assert_eq!(again.object_name("x"), keys.object_name("x"));
-        let text = recovery_file(&id, "Disco");
+        let text = recovery_file(&id, "Disk");
         use age::secrecy::ExposeSecret;
         assert!(text.expose_secret().contains("AGE-SECRET-KEY-1"));
     }
@@ -317,7 +317,7 @@ mod tests {
             crate::engine::error_code(&remote(&s3, &s).err().unwrap()),
             "secret_missing"
         );
-        s.set("d", SecretKind::S3, &pw("segreto")).unwrap();
+        s.set("d", SecretKind::S3, &pw("secret")).unwrap();
         assert!(remote(&s3, &s).is_ok());
         assert_eq!(
             crate::engine::error_code(&open(&s3, &s).err().unwrap()),

@@ -134,7 +134,7 @@ mod tests {
         assert_eq!(marker_library_id(dir.path()), None);
         #[cfg(unix)]
         {
-            let other = dir.path().join("altro.json");
+            let other = dir.path().join("other.json");
             std::fs::write(&other, br#"{"library_id":"abc"}"#).unwrap();
             std::fs::remove_file(&p).unwrap();
             std::os::unix::fs::symlink(&other, &p).unwrap();
@@ -145,34 +145,34 @@ mod tests {
     #[test]
     fn the_copy_never_goes_inside_or_onto_the_library() {
         let dir = tempfile::tempdir().unwrap();
-        let lib = dir.path().join("Foto.photoapp");
+        let lib = dir.path().join("Photos.photoapp");
         std::fs::create_dir_all(lib.join("originals")).unwrap();
         // Inside the library: no.
         assert!(mirror_dir(&lib.join("originals"), &lib, "x").is_err());
         // In the folder containing the library: another name, never the
         // library itself.
         let d = mirror_dir(dir.path(), &lib, "x").unwrap();
-        assert_eq!(d.file_name().unwrap(), "Foto (2).photoapp");
+        assert_eq!(d.file_name().unwrap(), "Photos (2).photoapp");
     }
 
     #[test]
     fn a_detached_copy_is_not_picked_again() {
         let dir = tempfile::tempdir().unwrap();
-        let lib = dir.path().join("lib/Foto.photoapp");
+        let lib = dir.path().join("lib/Photos.photoapp");
         std::fs::create_dir_all(&lib).unwrap();
-        let dest = dir.path().join("disco");
-        let copy = dest.join("Foto.photoapp");
+        let dest = dir.path().join("disk");
+        let copy = dest.join("Photos.photoapp");
         std::fs::create_dir_all(&copy).unwrap();
         std::fs::write(copy.join(crate::engine::MARKER), br#"{"library_id":"x"}"#).unwrap();
         assert_eq!(
             mirror_dir(&dest, &lib, "x").unwrap().file_name().unwrap(),
-            "Foto.photoapp"
+            "Photos.photoapp"
         );
         // Detached, with the old, not renamed marker next to it.
         std::fs::write(copy.join(photocore::library::BACKUP_MARKER_DETACHED), b"{}").unwrap();
         assert_eq!(
             mirror_dir(&dest, &lib, "x").unwrap().file_name().unwrap(),
-            "Foto (2).photoapp"
+            "Photos (2).photoapp"
         );
     }
 }

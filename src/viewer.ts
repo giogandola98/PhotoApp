@@ -437,7 +437,7 @@ export class Viewer {
           else if (f.person_id !== null && !f.name) await api.namePerson(f.person_id, n);
           else await api.setFacePerson(f.id, null, n);
           this.mark(id, "other");
-        } catch (e) { dialog.alert(t("common.opFailed"), errorText(e)); }
+        } catch (e) { void dialog.alert(t("common.opFailed"), errorText(e)); }
         this.renderFaces(id, box);
       });
       return chip;
@@ -457,7 +457,7 @@ export class Viewer {
         const ti = title.value.trim() || null, c = caption.value.trim() || null;
         if (ti === (a.title ?? null) && c === (a.caption ?? null)) return;
         try { await api.setText(a.id, ti, c); a.title = ti; a.caption = c; this.mark(a.id, "other"); }
-        catch (e) { dialog.alert(t("info.saveFailed"), errorText(e)); }
+        catch (e) { void dialog.alert(t("info.saveFailed"), errorText(e)); }
       };
       title.addEventListener("change", saveText);
       caption.addEventListener("change", saveText);
@@ -504,7 +504,7 @@ export class Viewer {
         // Version edited in Apple Photos: can switch back to the original (and vice versa).
         const showingEdit = a.edited_hash !== null;
         geo.append(h("button", { class: "btn", onclick: async () => {
-          try { await api.setUseOriginal(a.id, showingEdit); } catch (e) { dialog.alert(t("common.opFailed"), errorText(e)); return; }
+          try { await api.setUseOriginal(a.id, showingEdit); } catch (e) { void dialog.alert(t("common.opFailed"), errorText(e)); return; }
           this.mark(a.id, "edit");
           this.invalidate(a.id);
           this.load();
@@ -887,7 +887,7 @@ export class Viewer {
     const r = await pickLocation(a.lat, a.lon);
     if (r === null) return;
     const [lat, lon] = r === "remove" ? [null, null] : r;
-    try { await api.setLocation([a.id], lat, lon); } catch (e) { dialog.alert(t("info.locationFailed"), errorText(e)); return; }
+    try { await api.setLocation([a.id], lat, lon); } catch (e) { void dialog.alert(t("info.locationFailed"), errorText(e)); return; }
     a.lat = lat; a.lon = lon;
     this.mark(a.id, "other");
     this.renderSide();
@@ -897,7 +897,7 @@ export class Viewer {
     const a = this.cur!;
     const ts = await askDate(a.taken_at);
     if (ts === null) return;
-    try { await api.setTakenAt([a.id], ts); } catch (e) { dialog.alert(t("date.saveFailed"), errorText(e)); return; }
+    try { await api.setTakenAt([a.id], ts); } catch (e) { void dialog.alert(t("date.saveFailed"), errorText(e)); return; }
     a.taken_at = ts;
     this.mark(a.id, "date");
     if (this.cur !== a) return;
@@ -926,7 +926,7 @@ export class Viewer {
     } catch (e) {
       a.favorite = !a.favorite;
       paint();
-      dialog.alert(t("v.favFailed"), errorText(e));
+      void dialog.alert(t("v.favFailed"), errorText(e));
     }
   }
 
@@ -945,7 +945,7 @@ export class Viewer {
       const r = this.shareBtn.getBoundingClientRect();
       await api.shareAsset(a.id, { x: r.left, y: r.top, w: r.width, h: r.height });
     } catch (e) {
-      dialog.alert(t("common.opFailed"), errorText(e));
+      void dialog.alert(t("common.opFailed"), errorText(e));
     } finally {
       this.sharing = false;
       this.shareBtn.removeAttribute("aria-busy");
@@ -957,7 +957,7 @@ export class Viewer {
     const a = this.cur;
     if (!a || this.inTrash || this.trashing) return;
     this.trashing = true;
-    try { await api.trash([a.id]); } catch (e) { dialog.alert(t("v.deleteFailed"), errorText(e)); return; } finally { this.trashing = false; }
+    try { await api.trash([a.id]); } catch (e) { void dialog.alert(t("v.deleteFailed"), errorText(e)); return; } finally { this.trashing = false; }
     this.mark(a.id, "trash");
     this.invalidate(a.id);
     // Meanwhile the user may have moved on: remove by id.
@@ -977,7 +977,7 @@ export class Viewer {
     // Text fields and dialogs handle their own keys; the Live button handles
     // Enter and Space (playback while held down); running jobs and
     // warnings (outside the viewer) handle theirs.
-    if (target.closest?.("input:not([type=range]),textarea,select,[contenteditable],.dlg-back,.panels,.warnings") || document.querySelector(".dlg-back")) return;
+    if (target.closest?.("input:not([type=range]),textarea,select,[contenteditable],.dlg-back,.panels,.warnings") || dialog.isOpen()) return;
     if (target.closest?.(".live-badge") && (e.key === "Enter" || e.key === " ")) return;
     e.stopPropagation();
     if (e.metaKey || e.ctrlKey || e.altKey) return;

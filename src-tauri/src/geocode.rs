@@ -114,9 +114,9 @@ mod tests {
     fn keeps_only_valid_places() {
         let body = br#"[
             {"lat":"41.8902","lon":"12.4922","display_name":"Colosseo, Roma"},
-            {"lat":"999","lon":"12","display_name":"fuori scala"},
-            {"lat":"x","lon":"12","display_name":"non numero"},
-            {"lon":"12","display_name":"senza lat"}
+            {"lat":"999","lon":"12","display_name":"out of range"},
+            {"lat":"x","lon":"12","display_name":"not a number"},
+            {"lon":"12","display_name":"no lat"}
         ]"#;
         let p = parse(body).unwrap();
         assert_eq!(p.len(), 1);

@@ -1861,12 +1861,12 @@ mod tests {
     #[test]
     fn explorer_gets_plain_paths() {
         assert_eq!(
-            explorer_path(std::path::Path::new(r"\\?\C:\Foto\L.photoapp\logs\a.txt")),
-            r"C:\Foto\L.photoapp\logs\a.txt"
+            explorer_path(std::path::Path::new(r"\\?\C:\Photos\L.photoapp\logs\a.txt")),
+            r"C:\Photos\L.photoapp\logs\a.txt"
         );
         assert_eq!(
-            explorer_path(std::path::Path::new(r"\\?\UNC\nas\foto\a.txt")),
-            r"\\nas\foto\a.txt"
+            explorer_path(std::path::Path::new(r"\\?\UNC\nas\photos\a.txt")),
+            r"\\nas\photos\a.txt"
         );
         assert_eq!(
             explorer_path(std::path::Path::new("/Users/a/b.txt")),
@@ -1878,18 +1878,18 @@ mod tests {
     fn explorer_selects_paths_with_spaces() {
         assert_eq!(
             explorer_select_arg(std::path::Path::new(
-                r"\\?\C:\Le mie foto\L.photoapp\logs\a b.txt"
+                r"\\?\C:\My Photos\L.photoapp\logs\a b.txt"
             )),
-            r#"/select,"C:\Le mie foto\L.photoapp\logs\a b.txt""#
+            r#"/select,"C:\My Photos\L.photoapp\logs\a b.txt""#
         );
     }
 
     #[test]
     fn restore_and_open_errors_only_for_the_configured_library() {
-        let cfg = std::path::Path::new("/Foto/L.photoapp");
-        assert!(is_configured(Some(cfg), "/Foto/L.photoapp"));
-        assert!(!is_configured(Some(cfg), "/Foto/Altra.photoapp"));
-        assert!(!is_configured(None, "/Foto/L.photoapp"));
+        let cfg = std::path::Path::new("/Photos/L.photoapp");
+        assert!(is_configured(Some(cfg), "/Photos/L.photoapp"));
+        assert!(!is_configured(Some(cfg), "/Photos/Other.photoapp"));
+        assert!(!is_configured(None, "/Photos/L.photoapp"));
         // "Retry" on the library that does not open: the reason stays.
         assert!(records_open_error(false, Some(cfg), cfg));
         // A library open, or another folder: nothing remembered.
@@ -1897,14 +1897,14 @@ mod tests {
         assert!(!records_open_error(
             false,
             Some(cfg),
-            std::path::Path::new("/Altrove")
+            std::path::Path::new("/Elsewhere")
         ));
         assert!(!records_open_error(false, None, cfg));
         let (msg, kind) = open_error_of(&photocore::error::coded(
             photocore::error::ErrorKind::Locked,
-            "in uso",
+            "in use",
         ));
-        assert_eq!((msg.as_str(), kind), ("in uso", Some("locked")));
+        assert_eq!((msg.as_str(), kind), ("in use", Some("locked")));
     }
 
     #[test]

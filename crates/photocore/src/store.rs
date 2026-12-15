@@ -960,17 +960,17 @@ mod tests {
         for (p, on) in [
             (r"C:\Users\a\L.photoapp", true),
             (r"c:\x", true),
-            (r"\\?\C:\Foto\L.photoapp", true),
-            (r"D:\Foto", false),
-            (r"\\?\E:\Foto", false),
-            (r"\\nas\foto\L.photoapp", false),
-            (r"\\?\UNC\nas\foto", false),
-            (r"\\?\Volume{0a1b}\Foto", false),
-            (r"relativo\L.photoapp", true),
+            (r"\\?\C:\Photos\L.photoapp", true),
+            (r"D:\Photos", false),
+            (r"\\?\E:\Photos", false),
+            (r"\\nas\photos\L.photoapp", false),
+            (r"\\?\UNC\nas\photos", false),
+            (r"\\?\Volume{0a1b}\Photos", false),
+            (r"relative\L.photoapp", true),
         ] {
             assert_eq!(windows_on_system_drive(p, "C:"), on, "{p}");
         }
-        assert!(windows_on_system_drive(r"D:\Foto", "d:"));
+        assert!(windows_on_system_drive(r"D:\Photos", "d:"));
     }
 
     /// Invalid signature and a stream rejected by libjxl are corrupt
@@ -1013,7 +1013,7 @@ mod tests {
         assert_eq!(second.stored_size, data.len() as u64);
         assert!(store.verify(&hash, second.codec).unwrap());
         // The same, streaming.
-        let src = dir.path().join("sorgente.tiff");
+        let src = dir.path().join("source.tiff");
         std::fs::write(&src, &data).unwrap();
         let (tmp, h, total) = store.stream_to_temp(&src).unwrap();
         assert_eq!(h, hash);
@@ -1069,7 +1069,7 @@ mod tests {
         // write, bad sector): it must not be adopted.
         let path = store.path_for(&hash);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, b"spazzatura").unwrap();
+        std::fs::write(&path, b"garbage").unwrap();
         let b = store.put_bytes(&data, "tiff").unwrap();
         assert!(b.new, "rewritten, so to be verified and recorded as new");
         assert_eq!(b.codec, Codec::Zstd);
@@ -1094,7 +1094,7 @@ mod tests {
         // The same for streamed files.
         let src = dir.path().join("video.mov");
         std::fs::write(&src, &data).unwrap();
-        std::fs::write(&path, b"ancora sbagliato").unwrap();
+        std::fs::write(&path, b"still wrong").unwrap();
         let b = store.put_file_streaming_known(&src, &|_| None).unwrap();
         assert!(b.new && b.codec == Codec::Raw);
         assert!(store.verify(&hash, Codec::Raw).unwrap());
@@ -1108,7 +1108,7 @@ mod tests {
         let data: Vec<u8> = (0..100_000u32).map(|i| (i % 11) as u8).collect();
         std::fs::write(&src, &data).unwrap();
         let b = store.put_bytes(&data, "tif").unwrap();
-        std::fs::write(store.path_for(&b.hash), b"rovinato").unwrap();
+        std::fs::write(store.path_for(&b.hash), b"damaged").unwrap();
         for streaming in [false, true] {
             let r = store
                 .rewrite_from(&src, "tif", &b.hash, streaming)
@@ -1117,7 +1117,7 @@ mod tests {
             assert!(store.verify(&b.hash, r.codec).unwrap());
         }
         // Source changed meanwhile: no write, no orphans.
-        std::fs::write(&src, b"altro").unwrap();
+        std::fs::write(&src, b"other").unwrap();
         let before = store.list().len();
         assert!(store
             .rewrite_from(&src, "tif", &b.hash, true)
@@ -1172,7 +1172,7 @@ mod tests {
         assert!(b.new && b.repaired && !b.reverified);
         assert!(store.verify(&a.hash, b.codec).unwrap());
         // Size differs from the catalog's: even without verification.
-        std::fs::write(store.path_for(&a.hash), b"corto").unwrap();
+        std::fs::write(store.path_for(&a.hash), b"short").unwrap();
         let src = dir.path().join("v.mov");
         std::fs::write(&src, &data).unwrap();
         let b = store.put_file_streaming_known(&src, &|_| Some(k)).unwrap();
@@ -1260,14 +1260,14 @@ mod tests {
     #[test]
     fn free_space_is_known_for_temp_dirs() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(free_space(&dir.path().join("non/ancora")).is_some_and(|b| b > 0));
+        assert!(free_space(&dir.path().join("not/yet")).is_some_and(|b| b > 0));
     }
 
     #[test]
     fn home_is_on_boot_volume() {
         if let Some(h) = std::env::var_os("HOME") {
             assert!(on_boot_volume(Path::new(&h)));
-            assert!(on_boot_volume(&Path::new(&h).join("non-esiste/ancora")));
+            assert!(on_boot_volume(&Path::new(&h).join("does-not-exist/yet")));
         }
     }
 

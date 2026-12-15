@@ -1273,7 +1273,7 @@ mod tests {
     fn recovery_file_names_are_portable() {
         assert_eq!(portable_file_name("bucket/PhotoApp"), "bucket-PhotoApp");
         assert_eq!(portable_file_name("E:\\"), "E");
-        assert_eq!(portable_file_name("Disco: foto?"), "Disco- foto");
+        assert_eq!(portable_file_name("Disk: photos?"), "Disk- photos");
         assert_eq!(portable_file_name("///"), "backup");
     }
 

@@ -540,10 +540,10 @@ mod tests {
         let r = FsRemote::new(dir.path().join("L.photoapp"));
         r.probe().unwrap();
         assert!(r.is_empty().unwrap());
-        let (n, h) = r.put("originals/ab/x", &mut &b"ciao"[..]).unwrap();
+        let (n, h) = r.put("originals/ab/x", &mut &b"data"[..]).unwrap();
         assert_eq!(n, 4);
         assert!(!r.is_empty().unwrap());
-        r.put_batched("originals/cd/y", &mut &b"ciao"[..]).unwrap();
+        r.put_batched("originals/cd/y", &mut &b"data"[..]).unwrap();
         r.barrier().unwrap();
         assert_eq!(r.stat("originals/cd/y").unwrap(), Some(4));
         assert_eq!(r.read_back("originals/ab/x").unwrap(), (4, h));
@@ -564,7 +564,7 @@ mod tests {
     #[test]
     fn fs_probe_fails_when_the_disk_is_gone() {
         let dir = tempfile::tempdir().unwrap();
-        let r = FsRemote::new(dir.path().join("Disco/L.photoapp"));
+        let r = FsRemote::new(dir.path().join("Disk/L.photoapp"));
         assert!(r.probe().is_err());
     }
 
@@ -575,9 +575,9 @@ mod tests {
         let mount = dir.path().join("nas");
         fs::create_dir_all(&mount).unwrap();
         let r = FsRemote::new(mount.join("L.photoapp"));
-        r.put("originals/ab/x", &mut &b"ciao"[..]).unwrap();
+        r.put("originals/ab/x", &mut &b"data"[..]).unwrap();
         fs::remove_dir_all(mount.join("L.photoapp")).unwrap();
-        let err = r.put("originals/cd/y", &mut &b"ciao"[..]).unwrap_err();
+        let err = r.put("originals/cd/y", &mut &b"data"[..]).unwrap_err();
         assert!(matches!(
             err.downcast_ref::<crate::engine::BackupError>(),
             Some(crate::engine::BackupError::Unreachable)
@@ -589,9 +589,9 @@ mod tests {
     fn fs_copy_folder_created_only_inside_an_existing_folder() {
         let dir = tempfile::tempdir().unwrap();
         // Its parent folder does not exist (disk not connected): nothing.
-        let r = FsRemote::new(dir.path().join("Disco/L.photoapp"));
+        let r = FsRemote::new(dir.path().join("Disk/L.photoapp"));
         assert!(r.put_batched("library.db", &mut &b"x"[..]).is_err());
-        assert!(!dir.path().join("Disco").exists());
+        assert!(!dir.path().join("Disk").exists());
         // It exists: the backup folder is created with the first file.
 
         let r = FsRemote::new(dir.path().join("L.photoapp"));

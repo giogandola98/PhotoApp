@@ -1759,7 +1759,7 @@ mod tests {
         import::import_folder(&lib, &src, &AtomicBool::new(false), &mut |_| {}).unwrap();
         let state = State::open(&lib.root).unwrap();
         let dest = state
-            .add_destination("folder", "Prova", &serde_json::json!({}), false)
+            .add_destination("folder", "Test", &serde_json::json!({}), false)
             .unwrap();
         Fixture {
             _dir: dir,
@@ -1792,7 +1792,7 @@ mod tests {
     #[test]
     fn mirror_is_an_openable_library_that_verifies() {
         let f = fixture(3);
-        let out = f._dir.path().join("Disco");
+        let out = f._dir.path().join("Disk");
         std::fs::create_dir_all(&out).unwrap();
         let r = FsRemote::new(out.join("L.photoapp"));
         let rep = complete(go(&f, &r, Options::default()).unwrap());
@@ -1834,13 +1834,13 @@ mod tests {
         r.files
             .lock()
             .unwrap()
-            .insert("altro.txt".into(), b"x".to_vec());
+            .insert("other.txt".into(), b"x".to_vec());
         let err = go(&f, &r, Options::default()).unwrap_err();
         assert!(matches!(err.downcast_ref(), Some(BackupError::NotEmpty)));
         assert_eq!(r.names("").len(), 1);
         // Marker of another library.
         let r = FakeRemote::default();
-        let mut m = serde_json::json!({"format": 1, "kind": "mirror", "library_id": "altra",
+        let mut m = serde_json::json!({"format": 1, "kind": "mirror", "library_id": "other",
             "destination_id": "d", "writer": "w", "complete": true, "updated_at": 1, "app_version": "x"});
         r.files
             .lock()
@@ -1950,7 +1950,7 @@ mod tests {
         complete(go(&f, &r, Options::default()).unwrap());
         // Another installation writes to the same backup.
         let mut m: Marker = serde_json::from_slice(&r.files.lock().unwrap()[MARKER]).unwrap();
-        m.writer = "altro".into();
+        m.writer = "other".into();
         r.files
             .lock()
             .unwrap()
@@ -2023,7 +2023,7 @@ mod tests {
         let f = fixture(2);
         let r = FakeRemote::default();
         complete(go(&f, &r, Options::default()).unwrap());
-        photo(&f.src, "nuova.png", 200);
+        photo(&f.src, "new.png", 200);
         import::import_folder(&f.lib, &f.src, &AtomicBool::new(false), &mut |_| {}).unwrap();
         let before = r.names("originals/");
         // In the round: marker (the day's catalog is already there), then the
@@ -2079,7 +2079,7 @@ mod tests {
             Some(t)
         );
         assert_eq!(parse_snapshot_name("library-20261214T101500Z x.db"), None);
-        assert_eq!(parse_snapshot_name("library-rotto.db"), None);
+        assert_eq!(parse_snapshot_name("library-broken.db"), None);
     }
 
     /// A catalog dated after the clock (moved clock, catalog from another
@@ -2094,7 +2094,7 @@ mod tests {
             "backups/{}",
             snapshot_name(chrono::DateTime::from_timestamp(ahead, 0).unwrap())
         );
-        r.put(&name, &mut &b"catalogo"[..]).unwrap();
+        r.put(&name, &mut &b"catalog"[..]).unwrap();
         let ids = f.lib.reader().library_ids().unwrap();
         purge(&f, &ids[..1]);
         complete(go(&f, &r, Options::default()).unwrap());
@@ -2160,7 +2160,7 @@ mod tests {
             "backups/{}",
             snapshot_name(chrono::DateTime::from_timestamp(missing - 86_400, 0).unwrap())
         );
-        r.put(&old, &mut &b"catalogo"[..]).unwrap();
+        r.put(&old, &mut &b"catalog"[..]).unwrap();
         let rep = complete(go(&f, &r, Options::default()).unwrap());
         assert_eq!(rep.deleted, 0);
         assert_eq!(r.names("originals/").len(), 30);
@@ -2171,14 +2171,14 @@ mod tests {
         for n in &kept {
             r.delete(n).unwrap();
         }
-        r.put("backups/library-rotto.db", &mut &b"x"[..]).unwrap();
+        r.put("backups/library-broken.db", &mut &b"x"[..]).unwrap();
         let rep = complete(go(&f, &r, Options::default()).unwrap());
         assert!(rep.quick, "catalog unchanged: short round, without step 5");
         assert_eq!(rep.deleted, 0);
         assert_eq!(r.names("originals/").len(), 30);
-        r.delete("backups/library-rotto.db").unwrap();
+        r.delete("backups/library-broken.db").unwrap();
         let fresh = format!("backups/{}", snapshot_name(chrono::Utc::now()));
-        r.put(&fresh, &mut &b"catalogo"[..]).unwrap();
+        r.put(&fresh, &mut &b"catalog"[..]).unwrap();
         // Catalog listing unreadable: the round stops and nothing is
         // deleted; the next one is full (the short one would not mark the
         // gone originals) and, with a kept catalog newer than the
@@ -2390,7 +2390,7 @@ mod tests {
             .last_ok
             .is_some());
         // A new photo: full round, with only the new original.
-        photo(&f.src, "nuova.png", 90);
+        photo(&f.src, "new.png", 90);
         import::import_folder(&f.lib, &f.src, &AtomicBool::new(false), &mut |_| {}).unwrap();
         let rep = complete(go(&f, &r, Options::default()).unwrap());
         assert!(!rep.quick);
@@ -2441,7 +2441,7 @@ mod tests {
     #[test]
     fn an_unfinished_mirror_does_not_open_as_a_library() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("Copia.photoapp");
+        let root = dir.path().join("Copy.photoapp");
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join(MARKER), b"{}").unwrap();
         assert!(Library::open(&root).is_err());
@@ -2491,7 +2491,7 @@ mod tests {
             names.push(mk(now - d * day));
             names.push(mk(now - d * day - 3600));
         }
-        names.push("altro.txt".into());
+        names.push("other.txt".into());
         let pruned = snapshots_to_prune(&names, now);
         let kept: Vec<_> = names
             .iter()
@@ -2500,7 +2500,7 @@ mod tests {
         // The latest, one a day for 7 days, one a week up to 6 weeks.
         assert!(kept.contains(&&mk(now)));
         assert!(kept.len() >= 7 && kept.len() <= 7 + 7 + 1, "{}", kept.len());
-        assert!(!pruned.contains(&"altro.txt".to_string()));
+        assert!(!pruned.contains(&"other.txt".to_string()));
         assert!(pruned.contains(&mk(now - 59 * day)));
         // Two on the same day: only the latest stays.
         let same = vec![mk(now - 3600), mk(now - 3660)];
@@ -2543,7 +2543,7 @@ mod tests {
         let Layout::Repository(Some(k)) = l else {
             panic!("not encrypted")
         };
-        let pw = age::secrecy::SecretString::from("una password lunga".to_string());
+        let pw = age::secrecy::SecretString::from("a long password".to_string());
         let protected = crate::crypto::protect_identity(id, &pw).unwrap();
         crate::layout::init_repository(
             r,
@@ -2724,15 +2724,15 @@ mod tests {
     #[test]
     fn repository_on_disk_and_unencrypted_repository() {
         let f = fixture(2);
-        let out = f._dir.path().join("Disco");
+        let out = f._dir.path().join("Disk");
         std::fs::create_dir_all(&out).unwrap();
         // Encrypted folder.
-        let r = FsRemote::new(out.join("cifrata"));
+        let r = FsRemote::new(out.join("encrypted"));
         let (l, id) = encrypted();
         init(&f, &l, &id, &r);
         complete(go_as(&f, &l, &r, Options::default()).unwrap());
         assert!(out
-            .join("cifrata")
+            .join("encrypted")
             .join(crate::layout::REPOSITORY)
             .is_file());
         // Not encrypted (explicit choice): the blobs are the stored bytes.
@@ -2752,7 +2752,7 @@ mod tests {
 
     #[test]
     fn encrypted_repository_on_s3() {
-        let Some(r) = crate::s3::test_remote("motore") else {
+        let Some(r) = crate::s3::test_remote("engine") else {
             eprintln!("test S3 not configured: test skipped");
             return;
         };
@@ -2776,7 +2776,7 @@ mod tests {
         let rep = complete(go_as(&f, &l, &r, Options::default()).unwrap());
         assert_eq!((rep.uploaded, rep.adopted), (0, 4));
         // Restore from S3 into a new folder.
-        let target = f._dir.path().join("Ripristino");
+        let target = f._dir.path().join("Restore");
         let rep = restore_into(&r, &password(), &target);
         assert_eq!((rep.originals, rep.failed.len()), (4, 0));
         assert_restored(&f, &target);
@@ -2786,7 +2786,7 @@ mod tests {
 
     fn password() -> crate::restore::Credential {
         crate::restore::Credential::Password(age::secrecy::SecretString::from(
-            "una password lunga".to_string(),
+            "a long password".to_string(),
         ))
     }
 
@@ -2837,7 +2837,7 @@ mod tests {
         complete(go_as(&f, &l, &r, Options::default()).unwrap());
         // Wrong password or key: nothing.
         let wrong = crate::restore::Credential::Password(age::secrecy::SecretString::from(
-            "un'altra password".to_string(),
+            "another password".to_string(),
         ));
         assert_eq!(
             error_code(&crate::restore::open(&r, Some(&wrong), None).err().unwrap()),
@@ -2877,7 +2877,7 @@ mod tests {
         // With the recovery key file, as it was saved.
         let t2 = f._dir.path().join("R2");
         let key =
-            crate::restore::Credential::RecoveryKey(crate::connect::recovery_file(&id, "Prova"));
+            crate::restore::Credential::RecoveryKey(crate::connect::recovery_file(&id, "Test"));
         restore_into(&r, &key, &t2);
         assert_restored(&f, &t2);
         // Never into a folder with other files, nor over a library.
@@ -2960,13 +2960,13 @@ mod tests {
         init(&f, &l, &id, &r);
         let edits = f.lib.root.join("edits");
         std::fs::create_dir_all(&edits).unwrap();
-        std::fs::write(edits.join("a.tif"), b"prima versione").unwrap();
+        std::fs::write(edits.join("a.tif"), b"first version").unwrap();
         complete(go_as(&f, &l, &r, Options::default()).unwrap());
         // The editor rewrites the working copy: the catalog does not change,
         // the round is short.
         std::thread::sleep(std::time::Duration::from_millis(20));
-        std::fs::write(edits.join("a.tif"), b"seconda versione, piu lunga").unwrap();
-        std::fs::write(edits.join("b.tif"), b"nuova").unwrap();
+        std::fs::write(edits.join("a.tif"), b"second version, a bit longer").unwrap();
+        std::fs::write(edits.join("b.tif"), b"new").unwrap();
         let rep = complete(go_as(&f, &l, &r, Options::default()).unwrap());
         assert!(rep.quick);
         let target = f._dir.path().join("R");
@@ -2975,11 +2975,11 @@ mod tests {
         assert_eq!(rep.edits, 2);
         assert_eq!(
             std::fs::read(target.join("edits").join("a.tif")).unwrap(),
-            b"seconda versione, piu lunga"
+            b"second version, a bit longer"
         );
         assert_eq!(
             std::fs::read(target.join("edits").join("b.tif")).unwrap(),
-            b"nuova"
+            b"new"
         );
     }
 
@@ -2992,10 +2992,10 @@ mod tests {
         init(&f, &l, &id, &r);
         let edits = f.lib.root.join("edits");
         std::fs::create_dir_all(&edits).unwrap();
-        std::fs::write(edits.join("a.tif"), b"prima").unwrap();
+        std::fs::write(edits.join("a.tif"), b"first").unwrap();
         complete(go_as(&f, &l, &r, Options::default()).unwrap());
         std::thread::sleep(std::time::Duration::from_millis(20));
-        std::fs::write(edits.join("a.tif"), b"seconda versione").unwrap();
+        std::fs::write(edits.join("a.tif"), b"second version").unwrap();
         // The working copy arrives, the index does not.
         r.fail_after_puts
             .store(r.puts.load(Ordering::SeqCst) + 1, Ordering::SeqCst);
@@ -3008,7 +3008,7 @@ mod tests {
         assert!(rep.failed.is_empty(), "{:?}", rep.failed);
         assert_eq!(
             std::fs::read(target.join("edits").join("a.tif")).unwrap(),
-            b"seconda versione"
+            b"second version"
         );
     }
 

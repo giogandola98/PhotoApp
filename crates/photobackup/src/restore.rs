@@ -834,9 +834,9 @@ mod tests {
 
     #[test]
     fn recovery_key_is_found_in_the_saved_file() {
-        let text = "PhotoApp – chiave\n\nDestinazione: x\n\nAGE-SECRET-KEY-1ABC\n";
+        let text = "PhotoApp – key\n\nDestination: x\n\nAGE-SECRET-KEY-1ABC\n";
         assert_eq!(recovery_token(text), Some("AGE-SECRET-KEY-1ABC"));
-        assert_eq!(recovery_token("nessuna chiave"), None);
+        assert_eq!(recovery_token("no key here"), None);
     }
 
     #[test]
@@ -961,7 +961,7 @@ mod tests {
         // Another library: no.
 
         let other = WorkMarker {
-            library_id: "altra".into(),
+            library_id: "other".into(),
             seq: 7,
             refresh: false,
         };

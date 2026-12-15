@@ -864,8 +864,8 @@ mod tests {
         assert_eq!(f("IMG_0001.JPG", "jpg"), ("IMG_0001".into(), "JPG".into()));
         assert_eq!(f("a.heic", "heic"), ("a".into(), "heic".into()));
         // Last part not clean: stays in the name, extension from the catalog.
-        assert_eq!(f("foto.jp g", "JPG"), ("foto.jp g".into(), "jpg".into()));
-        assert_eq!(f("senza", "PNG"), ("senza".into(), "png".into()));
+        assert_eq!(f("photo.jp g", "JPG"), ("photo.jp g".into(), "jpg".into()));
+        assert_eq!(f("noext", "PNG"), ("noext".into(), "png".into()));
         assert_eq!(
             f("x.verylongext1", "../x"),
             ("x.verylongext1".into(), "bin".into())
@@ -882,7 +882,7 @@ mod tests {
             ("LPT9.tar.gz", "_LPT9.tar.gz"),
             ("COM¹", "_COM¹"),
             ("aux ", "_aux"),
-            ("Vacanze. . ", "Vacanze"),
+            ("Holiday. . ", "Holiday"),
             ("COM0", "_COM0"),
             ("lpt0", "_lpt0"),
             ("CONIN$", "_CONIN$"),

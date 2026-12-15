@@ -820,7 +820,7 @@ class App {
     });
     // Cmd/Ctrl+F goes to search.
     document.addEventListener("keydown", (e) => {
-      if ((e.metaKey || e.ctrlKey) && keyCode(e) === "KeyF" && !this.viewer.isOpen && !document.querySelector(".dlg-back")) {
+      if ((e.metaKey || e.ctrlKey) && keyCode(e) === "KeyF" && !this.viewer.isOpen && !dialog.isOpen()) {
         e.preventDefault(); this.searchInput.focus(); this.searchInput.select();
       }
     });

@@ -1619,7 +1619,7 @@ mod tests {
         let size = std::fs::metadata(&path).unwrap().len();
         let item = ImportItem {
             path,
-            source: Some(("prova".into(), "a".into())),
+            source: Some(("test".into(), "a".into())),
             ..Default::default()
         };
         assert_eq!(
@@ -1732,7 +1732,7 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let locked = d.join("chiusa");
+            let locked = d.join("sealed");
             std::fs::create_dir(&locked).unwrap();
             std::fs::write(locked.join("b.jpg"), b"x").unwrap();
             std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
@@ -1744,7 +1744,7 @@ mod tests {
             }
             assert_eq!(s.unreadable.len(), 1);
             let msg = unreadable_message(&s.unreadable[0].0, &s.unreadable[0].1);
-            assert!(msg.contains("chiusa"), "{msg}");
+            assert!(msg.contains("sealed"), "{msg}");
         }
     }
 }

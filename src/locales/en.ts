@@ -1,7 +1,7 @@
-// Testi in inglese: lingua di riferimento. Ogni altra lingua deve avere le
-// stesse chiavi (lo controlla il tipo `Dict`).
+// English texts: the reference language. Every other language must have the
+// same keys (the `Dict` type checks it).
 
-/** Testo semplice, oppure forme plurali scelte con Intl.PluralRules sul parametro `count`. */
+/** Plain text, or plural forms chosen with Intl.PluralRules on the `count` parameter. */
 export type Msg = string | { zero?: string; one?: string; two?: string; few?: string; many?: string; other: string };
 
 export const en = {

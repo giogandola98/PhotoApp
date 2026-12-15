@@ -50,7 +50,7 @@ fn import_edit_export() {
     let src = tempfile::tempdir().unwrap();
     let libdir = tempfile::tempdir().unwrap();
     write_jpeg(&src.path().join("a.jpg"), 800, 600);
-    std::fs::copy(src.path().join("a.jpg"), src.path().join("copia.jpg")).unwrap();
+    std::fs::copy(src.path().join("a.jpg"), src.path().join("copy.jpg")).unwrap();
 
     let lib = Library::open(libdir.path().join("T.photoapp")).unwrap();
     let p = import::import_folder(&lib, src.path(), &AtomicBool::new(false), &mut |_| {}).unwrap();
@@ -58,10 +58,7 @@ fn import_edit_export() {
 
     let id = lib.db().grid(photocore::db::Filter::All).unwrap()[0].0;
     // Album without duplicating storage.
-    let al = lib
-        .db()
-        .create_album("Prova", None, false, 0, None)
-        .unwrap();
+    let al = lib.db().create_album("Test", None, false, 0, None).unwrap();
     lib.db().add_to_album(al, &[id]).unwrap();
     assert_eq!(lib.db().stats().unwrap().assets, 1);
 
@@ -155,7 +152,7 @@ fn trash_purge_frees_space() {
     let src = tempfile::tempdir().unwrap();
     let libdir = tempfile::tempdir().unwrap();
     write_jpeg(&src.path().join("IMG_1.jpg"), 640, 480);
-    write_jpeg(&src.path().join("altra.jpg"), 300, 200);
+    write_jpeg(&src.path().join("other.jpg"), 300, 200);
     // Live video (short) paired with IMG_1 by name.
     write_mp4(&src.path().join("IMG_1.mov"), 2_500);
 
@@ -241,8 +238,8 @@ fn video_thumbnail_without_ffmpeg() {
 fn long_video_with_same_name_is_not_a_live_photo() {
     let src = tempfile::tempdir().unwrap();
     let libdir = tempfile::tempdir().unwrap();
-    write_jpeg(&src.path().join("Vacanze.jpg"), 320, 240);
-    write_mp4(&src.path().join("Vacanze.mp4"), 20 * 60 * 1000);
+    write_jpeg(&src.path().join("Holiday.jpg"), 320, 240);
+    write_mp4(&src.path().join("Holiday.mp4"), 20 * 60 * 1000);
     let lib = Library::open(libdir.path().join("T.photoapp")).unwrap();
     import::import_folder(&lib, src.path(), &AtomicBool::new(false), &mut |_| {}).unwrap();
     let grid = lib.reader().grid(photocore::db::Filter::All).unwrap();
@@ -300,7 +297,7 @@ fn purge_ignores_items_not_in_trash() {
 fn orphans_can_be_recovered_or_deleted() {
     let src = tempfile::tempdir().unwrap();
     let libdir = tempfile::tempdir().unwrap();
-    write_jpeg(&src.path().join("persa.jpg"), 320, 200);
+    write_jpeg(&src.path().join("lost.jpg"), 320, 200);
     let lib = Library::open(libdir.path().join("T.photoapp")).unwrap();
     import::import_folder(&lib, src.path(), &AtomicBool::new(false), &mut |_| {}).unwrap();
     let a = lib
@@ -499,7 +496,7 @@ fn apple_photos_fixture() {
     // Live video of the edited version of C.
     write_mp4(&p.join("resources/renders/B/UUID-C_2_100_a.mov"), 2400);
     // Files that belong to no item: reported, not lost.
-    write_jpeg(&p.join("originals/B/SCONOSCIUTO.jpeg"), 40, 40);
+    write_jpeg(&p.join("originals/B/UNKNOWN.jpeg"), 40, 40);
     std::fs::write(p.join("originals/B/UUID-C.aae"), b"<plist/>").unwrap();
     // Hidden system files: ignored.
     std::fs::write(p.join("originals/B/.DS_Store"), b"x").unwrap();
@@ -572,7 +569,7 @@ fn apple_photos_fixture() {
         r.unmatched,
         [std::path::Path::new("originals")
             .join("B")
-            .join("SCONOSCIUTO.jpeg")
+            .join("UNKNOWN.jpeg")
             .display()
             .to_string()]
     );
@@ -580,7 +577,7 @@ fn apple_photos_fixture() {
         r.progress
             .all_errors
             .iter()
-            .any(|e| e.contains("SCONOSCIUTO.jpeg")),
+            .any(|e| e.contains("UNKNOWN.jpeg")),
         "in the import log"
     );
     let by_name = |n: &str| {
@@ -823,7 +820,7 @@ fn import_is_a_safe_transaction() {
     use photocore::import::{ImportGuard, Progress, Written, BACKUP_BEFORE_IMPORT};
     let src = tempfile::tempdir().unwrap();
     let libdir = tempfile::tempdir().unwrap();
-    write_jpeg(&src.path().join("uno.jpg"), 320, 200);
+    write_jpeg(&src.path().join("one.jpg"), 320, 200);
     let lib = Library::open(libdir.path().join("T.photoapp")).unwrap();
     // Empty library: nothing to protect, no backup.
     let p = import::import_folder(&lib, src.path(), &AtomicBool::new(false), &mut |_| {}).unwrap();
@@ -837,7 +834,7 @@ fn import_is_a_safe_transaction() {
     assert!(lib.thumb_path(&a.hash).exists() && lib.small_thumb_path(&a.hash).exists());
 
     // Second import succeeded: the backup made before is deleted.
-    write_jpeg(&src.path().join("due.jpg"), 330, 200);
+    write_jpeg(&src.path().join("two.jpg"), 330, 200);
     let p = import::import_folder(&lib, src.path(), &AtomicBool::new(false), &mut |_| {}).unwrap();
     assert_eq!((p.imported, p.duplicates), (1, 1));
     assert!(p.unverified.is_empty());
@@ -857,7 +854,7 @@ fn import_is_a_safe_transaction() {
     let written = || Written {
         hash: a.hash.clone(),
         codec: photocore::store::Codec::parse(&a.codec).unwrap(),
-        source: src.path().join("uno.jpg"),
+        source: src.path().join("one.jpg"),
         ext: "jpg".into(),
         streaming: false,
         new_asset: true,
@@ -890,7 +887,7 @@ fn import_is_a_safe_transaction() {
     // item created after the guard started: one that already existed is
     // never removed.
     let more = tempfile::tempdir().unwrap();
-    write_jpeg(&more.path().join("tre.jpg"), 340, 200);
+    write_jpeg(&more.path().join("three.jpg"), 340, 200);
     let guard = ImportGuard::begin(&lib, 1).unwrap();
     import::import_folder(&lib, more.path(), &AtomicBool::new(false), &mut |_| {}).unwrap();
     let t = lib
@@ -899,16 +896,16 @@ fn import_is_a_safe_transaction() {
         .unwrap()
         .into_iter()
         .map(|g| lib.asset(g.0).unwrap())
-        .find(|x| x.filename.ends_with("tre.jpg"))
-        .expect("tre.jpg imported");
+        .find(|x| x.filename.ends_with("three.jpg"))
+        .expect("three.jpg imported");
     let tblob = lib.store.path_for(&t.hash);
     let mut bytes = std::fs::read(&tblob).unwrap();
     let mid = bytes.len() / 2;
     bytes[mid] ^= 0xff;
     std::fs::write(&tblob, bytes).unwrap();
     std::fs::rename(
-        more.path().join("tre.jpg"),
-        libdir.path().join("tre-spostato.jpg"),
+        more.path().join("three.jpg"),
+        libdir.path().join("three-moved.jpg"),
     )
     .unwrap();
     let mut p = Progress {
@@ -916,7 +913,7 @@ fn import_is_a_safe_transaction() {
         written: vec![Written {
             hash: t.hash.clone(),
             codec: photocore::store::Codec::parse(&t.codec).unwrap(),
-            source: more.path().join("tre.jpg"),
+            source: more.path().join("three.jpg"),
             ext: "jpg".into(),
             streaming: false,
             new_asset: true,
@@ -926,14 +923,14 @@ fn import_is_a_safe_transaction() {
         ..Default::default()
     };
     guard.finish(&lib, &mut p, &mut |_| {});
-    assert_eq!(p.unverified, ["tre.jpg"]);
+    assert_eq!(p.unverified, ["three.jpg"]);
     assert_eq!((p.imported, p.failed), (0, 1));
-    assert!(p.all_errors.iter().any(|e| e.contains("tre.jpg")));
+    assert!(p.all_errors.iter().any(|e| e.contains("three.jpg")));
     assert!(!tblob.exists() && lib.asset(t.id).is_err());
     assert!(lib.reader().blob_codec(&t.hash).unwrap().is_none());
     assert!(
         blob.exists() && lib.asset(a.id).is_ok(),
-        "uno.jpg already existed: it stays"
+        "one.jpg already existed: it stays"
     );
     assert!(lib.orphans().unwrap().is_empty());
     let kept = backups_labelled(&lib, BACKUP_BEFORE_IMPORT);
@@ -945,8 +942,8 @@ fn import_is_a_safe_transaction() {
     assert_eq!(db.stats().unwrap().assets, 2);
     // The file comes back: a new import takes it again.
     std::fs::rename(
-        libdir.path().join("tre-spostato.jpg"),
-        more.path().join("tre.jpg"),
+        libdir.path().join("three-moved.jpg"),
+        more.path().join("three.jpg"),
     )
     .unwrap();
     let p = import::import_folder(&lib, more.path(), &AtomicBool::new(false), &mut |_| {}).unwrap();
@@ -1004,8 +1001,8 @@ fn export_whole_library() {
     write_jpeg(&src.path().join("a/IMG_1.jpg"), 300, 200);
     write_mp4(&src.path().join("a/IMG_1.mov"), 2_000);
     write_jpeg(&src.path().join("b/IMG_1.jpg"), 310, 200);
-    write_jpeg(&src.path().join("nascosta.jpg"), 320, 200);
-    write_jpeg(&src.path().join("cestino.jpg"), 330, 200);
+    write_jpeg(&src.path().join("hidden.jpg"), 320, 200);
+    write_jpeg(&src.path().join("trash.jpg"), 330, 200);
     let lib = Library::open(libdir.path().join("T.photoapp")).unwrap();
     import::import_folder(&lib, src.path(), &AtomicBool::new(false), &mut |_| {}).unwrap();
     let ids: Vec<i64> = lib
@@ -1024,10 +1021,10 @@ fn export_whole_library() {
     {
         let db = lib.db();
         db.set_taken_at(&ids, Some(1_692_036_000), 0).unwrap(); // August 2023
-        db.set_hidden(&by_name("nascosta.jpg"), true).unwrap();
-        db.trash(&by_name("cestino.jpg"), Some(1)).unwrap();
+        db.set_hidden(&by_name("hidden.jpg"), true).unwrap();
+        db.trash(&by_name("trash.jpg"), Some(1)).unwrap();
         // Adjusted in the app: next to the original also the edited version.
-        db.set_adjustments(by_name("nascosta.jpg")[0], Some(r#"{"exposure":0.5}"#))
+        db.set_adjustments(by_name("hidden.jpg")[0], Some(r#"{"exposure":0.5}"#))
             .unwrap();
     }
     let p = photocore::export::export_library(
@@ -1059,12 +1056,12 @@ fn export_whole_library() {
             "IMG_1.jpg",
             "IMG_1.mov",
             "IMG_1.xmp",
-            "nascosta (edited).jpg",
-            "nascosta.jpg",
-            "nascosta.xmp"
+            "hidden (edited).jpg",
+            "hidden.jpg",
+            "hidden.xmp"
         ]
     );
-    let edited = image::open(dir.join("nascosta (edited).jpg")).unwrap();
+    let edited = image::open(dir.join("hidden (edited).jpg")).unwrap();
     assert_eq!(edited.width(), 320, "edited version at full resolution");
     // Bit-for-bit identical originals, file date = capture date.
     assert_eq!(
@@ -1077,10 +1074,10 @@ fn export_whole_library() {
         std::fs::read(src.path().join("b/IMG_1.jpg")).unwrap()
     );
     assert_eq!(
-        std::fs::read(dir.join("nascosta.jpg")).unwrap(),
-        std::fs::read(src.path().join("nascosta.jpg")).unwrap()
+        std::fs::read(dir.join("hidden.jpg")).unwrap(),
+        std::fs::read(src.path().join("hidden.jpg")).unwrap()
     );
-    let mtime = std::fs::metadata(dir.join("nascosta.jpg"))
+    let mtime = std::fs::metadata(dir.join("hidden.jpg"))
         .unwrap()
         .modified()
         .unwrap();
@@ -1104,7 +1101,7 @@ fn export_whole_library() {
     )
     .unwrap();
     assert!(p.errors.is_empty(), "{:?}", p.errors);
-    assert!(!out2.path().join("2023/08/nascosta (edited).jpg").exists());
+    assert!(!out2.path().join("2023/08/hidden (edited).jpg").exists());
 }
 
 #[test]
@@ -1130,7 +1127,7 @@ fn rebuild_verifies_originals_and_regenerates_caches() {
         .set_adjustments(b.id, Some(r#"{"exposure":0.5}"#))
         .unwrap();
     // Damaged or missing caches.
-    std::fs::write(lib.thumb_path(&a.hash), b"rotto").unwrap();
+    std::fs::write(lib.thumb_path(&a.hash), b"broken").unwrap();
     std::fs::remove_file(lib.small_thumb_path(&a.hash)).unwrap();
     // Damaged original.
     let blob = lib.store.path_for(&b.hash);
@@ -1238,7 +1235,7 @@ fn an_unreadable_catalog_row_never_stops_a_reimport() {
     let a = first(&lib);
     // Codec this version does not know (written by a newer one, or damaged).
     let c = rusqlite::Connection::open(lib.root.join("library.db")).unwrap();
-    c.execute("UPDATE blobs SET codec='futuro' WHERE hash=?1", [&a.hash])
+    c.execute("UPDATE blobs SET codec='future' WHERE hash=?1", [&a.hash])
         .unwrap();
     drop(c);
     let p = import::import_folder(&lib, src.path(), &AtomicBool::new(false), &mut |_| {}).unwrap();
@@ -1323,10 +1320,10 @@ fn restore_backup_checks_names_and_keeps_cache_gen_growing() {
     std::fs::write(root.join("cache/faces/01/1.jpg"), b"x").unwrap();
     drop(lib);
     // Invalid names: paths, files that are not backups, nonexistent backups.
-    std::fs::write(root.join("backups/altro.db"), b"x").unwrap();
+    std::fs::write(root.join("backups/other.db"), b"x").unwrap();
     for bad in [
         "../library.db",
-        "altro.db",
+        "other.db",
         "library-20000101-000000-nessuno.db",
         "library.db",
     ] {
@@ -1356,7 +1353,7 @@ fn unrecognized_orphans_are_reported() {
     let src = tempfile::tempdir().unwrap();
     let (_d, lib) = open_with(src.path(), &["a.jpg"]);
     // A file in the store that nobody knows and that is not a photo.
-    let junk = b"non sono una foto".repeat(10);
+    let junk = b"this is not a photo".repeat(10);
     let h = photocore::store::BlobStore::hash_bytes(&junk);
     let p = lib.store.path_for(&h);
     std::fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -1408,13 +1405,13 @@ fn temps_and_old_edit_copies_are_swept() {
     #[cfg(unix)]
     {
         std::fs::create_dir_all(root.join("cache/.tmpDIR")).unwrap();
-        std::fs::write(root.join("cache/.tmpDIR/recuperato.jpg"), b"x").unwrap();
+        std::fs::write(root.join("cache/.tmpDIR/recovered.jpg"), b"x").unwrap();
         std::fs::File::open(root.join("cache/.tmpDIR"))
             .unwrap()
             .set_modified(old)
             .unwrap();
     }
-    let fresh = root.join("originals/.tmpNUOVO");
+    let fresh = root.join("originals/.tmpNEW");
     std::fs::write(&fresh, b"x").unwrap();
     let (n, _) = lib.sweep_temps();
     assert_eq!(n, temps.len() + usize::from(cfg!(unix)));
@@ -1454,14 +1451,14 @@ fn temps_and_old_edit_copies_are_swept() {
     // A file saved next to it by the editor (export) always stays; a copy
     // modified by the editor is no longer identical to the original: it
     // stays.
-    let saved = copy.with_file_name("a-esportata.jpg");
-    std::fs::write(&saved, b"lavoro dell'utente").unwrap();
+    let saved = copy.with_file_name("a-exported.jpg");
+    std::fs::write(&saved, b"the user's work").unwrap();
     age(&copy);
     age(&saved);
     assert_eq!(lib.expire_edit_copies(max).0, 1);
     assert!(!copy.exists() && saved.exists(), "only the working copy");
     let copy = lib.edit_copy(a.id).unwrap();
-    std::fs::write(&copy, b"modificata dall'editor").unwrap();
+    std::fs::write(&copy, b"changed by the editor").unwrap();
     age(&copy);
     assert_eq!(lib.expire_edit_copies(max).0, 0);
     assert!(
@@ -1473,7 +1470,7 @@ fn temps_and_old_edit_copies_are_swept() {
         .unwrap();
     assert_eq!(
         std::fs::read(&copy).unwrap(),
-        b"modificata dall'editor",
+        b"changed by the editor",
         "verification does not touch the editor work"
     );
 }
@@ -1498,7 +1495,7 @@ fn parallel_export_never_overwrites() {
         .map(|g| g.0)
         .collect();
     let out = tempfile::tempdir().unwrap();
-    std::fs::write(out.path().join("IMG_0001.jpg"), b"gia qui").unwrap();
+    std::fs::write(out.path().join("IMG_0001.jpg"), b"already here").unwrap();
     let opts = photocore::export::ExportOptions {
         xmp: true,
         ..Default::default()
@@ -1515,7 +1512,7 @@ fn parallel_export_never_overwrites() {
     assert_eq!((p.done, p.errors.len()), (12, 0), "{:?}", p.errors);
     assert_eq!(
         std::fs::read(out.path().join("IMG_0001.jpg")).unwrap(),
-        b"gia qui"
+        b"already here"
     );
     let jpgs = std::fs::read_dir(out.path())
         .unwrap()
@@ -1549,7 +1546,7 @@ fn undecodable_photo_is_still_imported() {
         0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0,
     ];
     bad.extend(std::iter::repeat_n(0x5Au8, 4000));
-    std::fs::write(src.path().join("rotta.jpg"), &bad).unwrap();
+    std::fs::write(src.path().join("broken.jpg"), &bad).unwrap();
     let libdir = tempfile::tempdir().unwrap();
     let lib = Library::open(libdir.path().join("T.photoapp")).unwrap();
     let p = import::import_folder(&lib, src.path(), &AtomicBool::new(false), &mut |_| {}).unwrap();
@@ -1843,8 +1840,8 @@ fn edited_video_is_shown_and_played_as_a_video() {
     let src = tempfile::tempdir().unwrap();
     let libdir = tempfile::tempdir().unwrap();
     write_mp4(&src.path().join("clip.mp4"), 30_000);
-    write_mp4(&src.path().join("clip-modificato.mov"), 20_000);
-    write_jpeg(&src.path().join("foto.jpg"), 200, 100);
+    write_mp4(&src.path().join("clip-edited.mov"), 20_000);
+    write_jpeg(&src.path().join("photo.jpg"), 200, 100);
     let lib = Library::open(libdir.path().join("T.photoapp")).unwrap();
     import::import_folder(&lib, src.path(), &AtomicBool::new(false), &mut |_| {}).unwrap();
     let all: Vec<_> = lib
@@ -1855,11 +1852,7 @@ fn edited_video_is_shown_and_played_as_a_video() {
         .map(|g| lib.asset(g.0).unwrap())
         .collect();
     let find = |n: &str| all.iter().find(|a| a.filename == n).unwrap().clone();
-    let (clip, edit, photo) = (
-        find("clip.mp4"),
-        find("clip-modificato.mov"),
-        find("foto.jpg"),
-    );
+    let (clip, edit, photo) = (find("clip.mp4"), find("clip-edited.mov"), find("photo.jpg"));
     // Like an Apple Photos render: the edited version of the video.
     lib.db().set_edited(clip.id, &edit.hash, "mov").unwrap();
     assert_eq!(
@@ -1920,12 +1913,12 @@ fn pending_deletes_never_remove_a_blob_the_catalog_knows() {
     // Catalog that does not respond: nothing is deleted, the request stays.
     lib.db().add_pending_delete(&a.hash).unwrap();
     lib.db()
-        .execute_raw("ALTER TABLE blobs RENAME TO blobs_altrove")
+        .execute_raw("ALTER TABLE blobs RENAME TO blobs_elsewhere")
         .unwrap();
     assert_eq!(lib.retry_pending_deletes(), 0);
     assert!(blob.exists(), "a catalog error is not an 'unknown blob'");
     lib.db()
-        .execute_raw("ALTER TABLE blobs_altrove RENAME TO blobs")
+        .execute_raw("ALTER TABLE blobs_elsewhere RENAME TO blobs")
         .unwrap();
     assert_eq!(
         lib.reader().pending_deletes().unwrap(),
@@ -1954,11 +1947,11 @@ fn hashes_from_the_catalog_never_delete_files_outside_the_store() {
     let src = tempfile::tempdir().unwrap();
     let (d, lib) = open_with(src.path(), &["a.jpg"]);
     let root = d.path().join("T.photoapp");
-    let victim = d.path().join("vittima.txt");
-    std::fs::write(&victim, b"da non toccare").unwrap();
+    let victim = d.path().join("victim.txt");
+    std::fs::write(&victim, b"do not touch").unwrap();
     // Without the hash check, `originals/<first 2>/<hash>` with this hash
     // would land right on the victim: the test would fail.
-    const TRAVERSAL: &str = "../vittima.txt";
+    const TRAVERSAL: &str = "../victim.txt";
     let unguarded = root.join("originals").join(&TRAVERSAL[..2]).join(TRAVERSAL);
     assert_eq!(
         unguarded.canonicalize().unwrap(),
@@ -1985,13 +1978,13 @@ fn hashes_from_the_catalog_never_delete_files_outside_the_store() {
     lib.db().execute_raw("PRAGMA foreign_keys = OFF").unwrap();
     lib.db()
         .execute_raw(&format!(
-            "UPDATE blobs SET hash = '../vittima.txt' WHERE hash = '{}'",
+            "UPDATE blobs SET hash = '../victim.txt' WHERE hash = '{}'",
             a.hash
         ))
         .unwrap();
     lib.db()
         .execute_raw(&format!(
-            "UPDATE assets SET hash = '../vittima.txt' WHERE id = {}",
+            "UPDATE assets SET hash = '../victim.txt' WHERE id = {}",
             a.id
         ))
         .unwrap();
@@ -2025,7 +2018,7 @@ fn import_check_never_deletes_on_a_disk_error_or_an_existing_item() {
     std::fs::remove_file(&blob).unwrap();
     std::fs::create_dir(&blob).unwrap();
     let mut p = Progress {
-        written: vec![written(true, src.path().join("sparito.jpg"))],
+        written: vec![written(true, src.path().join("gone.jpg"))],
         ..Default::default()
     };
     ImportGuard::begin(&lib, 1)
@@ -2046,7 +2039,7 @@ fn import_check_never_deletes_on_a_disk_error_or_an_existing_item() {
     bad[mid] ^= 0xff;
     std::fs::write(&blob, &bad).unwrap();
     let mut p = Progress {
-        written: vec![written(false, src.path().join("sparito.jpg"))],
+        written: vec![written(false, src.path().join("gone.jpg"))],
         ..Default::default()
     };
     ImportGuard::begin(&lib, 1)
@@ -2111,7 +2104,7 @@ fn removing_a_failed_import_that_cannot_be_deleted_is_retried() {
     let w = Written {
         hash: a.hash.clone(),
         codec,
-        source: src.path().join("sparito.jpg"),
+        source: src.path().join("gone.jpg"),
         ext: "jpg".into(),
         streaming: false,
         new_asset: true,
@@ -2182,7 +2175,7 @@ fn restore_waits_until_no_old_instance_is_alive() {
         .to_string_lossy()
         .into_owned();
     lib.db()
-        .create_album("Dopo il backup", None, false, 0, None)
+        .create_album("After the backup", None, false, 0, None)
         .unwrap();
     lib.db().trash(&[a.id], Some(1)).unwrap();
     // An open instance, but also a closed one still alive (e.g. maintenance
@@ -2201,7 +2194,7 @@ fn restore_waits_until_no_old_instance_is_alive() {
         .albums()
         .unwrap()
         .iter()
-        .all(|x| x.name != "Dopo il backup"));
+        .all(|x| x.name != "After the backup"));
     assert!(lib.store.path_for(&a.hash).exists());
     assert!(lib.asset(a.id).is_ok());
 }
@@ -2220,8 +2213,8 @@ fn restoring_over_an_unreadable_catalog_keeps_its_wal() {
         .to_string_lossy()
         .into_owned();
     drop(lib);
-    std::fs::write(root.join("library.db"), b"non un catalogo").unwrap();
-    std::fs::write(root.join("library.db-wal"), b"ultime modifiche").unwrap();
+    std::fs::write(root.join("library.db"), b"not a catalog").unwrap();
+    std::fs::write(root.join("library.db-wal"), b"latest changes").unwrap();
     Library::restore_backup(&root, &name).unwrap();
     let saved: Vec<String> = std::fs::read_dir(root.join("backups"))
         .unwrap()
@@ -2234,7 +2227,7 @@ fn restoring_over_an_unreadable_catalog_keeps_its_wal() {
         .unwrap_or_else(|| panic!("WAL kept: {saved:?}"));
     assert_eq!(
         std::fs::read(root.join("backups").join(wal)).unwrap(),
-        b"ultime modifiche"
+        b"latest changes"
     );
     Library::open(&root).unwrap();
 }
@@ -2247,9 +2240,7 @@ fn small_import_skip_needs_an_unchanged_catalog_and_a_past_backup() {
     let made = lib.auto_backup_if_due().unwrap().expect("automatic backup");
     assert!(lib.recent_auto_backup());
     // The catalog changed after the backup: the copy is made.
-    lib.db()
-        .create_album("Nuovo", None, false, 0, None)
-        .unwrap();
+    lib.db().create_album("New", None, false, 0, None).unwrap();
     assert!(!lib.recent_auto_backup());
     drop(ImportGuard::begin(&lib, 1).unwrap());
     assert_eq!(backups_labelled(&lib, BACKUP_BEFORE_IMPORT).len(), 1);
@@ -2368,7 +2359,7 @@ fn preflight_reports_progress_respects_cancel_and_can_be_skipped() {
     );
     // Huge estimated space: refused with a recognizable error, unless "Import anyway".
     let huge = vec![ImportItem {
-        path: src.path().join("enorme.jpg"),
+        path: src.path().join("huge.jpg"),
         size: Some(u64::MAX / 2),
         ..Default::default()
     }];
@@ -2465,17 +2456,17 @@ fn pending_deletes_are_retried_after_opening_on_every_system() {
     let gone = "ab".repeat(32);
     let file = lib.store.path_for(&gone);
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-    std::fs::write(&file, b"eliminato").unwrap();
+    std::fs::write(&file, b"deleted").unwrap();
     lib.db().add_pending_delete(&gone).unwrap();
     // One that cannot be deleted (there is a folder in its place): it stays
     // to retry, on every system.
     let stuck = "cd".repeat(32);
     let dir = lib.store.path_for(&stuck);
-    std::fs::create_dir_all(dir.join("dentro")).unwrap();
+    std::fs::create_dir_all(dir.join("inside")).unwrap();
     lib.db().add_pending_delete(&stuck).unwrap();
     assert_eq!(lib.after_open_maintenance(), 1);
     assert!(!file.exists());
-    assert!(dir.join("dentro").exists(), "a folder is not deleted");
+    assert!(dir.join("inside").exists(), "a folder is not deleted");
     assert_eq!(lib.reader().pending_deletes().unwrap(), vec![stuck]);
 }
 
@@ -2496,7 +2487,7 @@ fn restored_pending_deletes_never_remove_files_added_after_the_backup() {
     let lib = Library::open(&root).unwrap();
     let file = lib.store.path_for(&later);
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-    std::fs::write(&file, b"arrivato dopo").unwrap();
+    std::fs::write(&file, b"arrived later").unwrap();
     assert_eq!(lib.after_open_maintenance(), 0);
     assert!(file.exists(), "backup request discarded on restore");
     assert!(lib.reader().pending_deletes().unwrap().is_empty());
@@ -2536,7 +2527,7 @@ fn broken_backups_leave_the_catalog_and_its_sidecars_untouched() {
     let cases: [(&str, Vec<u8>); 3] = [
         (
             "library-20000101-000001-manuale.db",
-            b"non un catalogo".to_vec(),
+            b"not a catalog".to_vec(),
         ),
         (
             "library-20000101-000002-manuale.db",
@@ -2572,7 +2563,7 @@ fn folder_import_never_replaces_an_existing_live_pair() {
     let photo = first(&lib);
     // A video already linked (e.g. from Apple Photos) to this photo.
     let other_dir = tempfile::tempdir().unwrap();
-    write_mp4(&other_dir.path().join("altro.mov"), 2_000);
+    write_mp4(&other_dir.path().join("other.mov"), 2_000);
     import::import_folder(&lib, other_dir.path(), &AtomicBool::new(false), &mut |_| {}).unwrap();
     let other = lib
         .reader()
@@ -2612,7 +2603,7 @@ fn failed_import_never_removes_content_an_older_item_uses() {
         written: vec![Written {
             hash: a.hash.clone(),
             codec,
-            source: src.path().join("sparito.jpg"),
+            source: src.path().join("gone.jpg"),
             ext: "jpg".into(),
             streaming: false,
             new_asset: true,
@@ -2680,9 +2671,9 @@ fn a_repaired_original_counts_once() {
     let src = tempfile::tempdir().unwrap();
     let (_d, lib) = open_with(src.path(), &["a.jpg"]);
     let a = first(&lib);
-    std::fs::copy(src.path().join("a.jpg"), src.path().join("copia.jpg")).unwrap();
+    std::fs::copy(src.path().join("a.jpg"), src.path().join("copy.jpg")).unwrap();
     std::fs::remove_file(lib.store.path_for(&a.hash)).unwrap();
-    let items: Vec<ImportItem> = ["a.jpg", "copia.jpg", "a.jpg"]
+    let items: Vec<ImportItem> = ["a.jpg", "copy.jpg", "a.jpg"]
         .iter()
         .map(|n| ImportItem {
             path: src.path().join(n),
@@ -2750,7 +2741,7 @@ fn auto_enhance_many_items() {
     let libdir = tempfile::tempdir().unwrap();
     // Dark photos: the enhancement must brighten them.
     // Different contents, otherwise the import detects them as duplicates.
-    for (k, name) in ["scura1.jpg", "scura2.jpg"].iter().enumerate() {
+    for (k, name) in ["dark1.jpg", "dark2.jpg"].iter().enumerate() {
         let img = image::RgbImage::from_fn(320, 240, |x, y| {
             let v = ((x + y + k as u32 * 7) % 60) as u8 + 10;
             image::Rgb([v, v, v])
@@ -2846,7 +2837,7 @@ fn auto_enhance_many_items() {
     assert_eq!(lib.asset(photo).unwrap().adjustments, saved);
     lib.db().trash(&[photo], None).unwrap();
     // Unreadable saved adjustments: error, they are not overwritten.
-    lib.set_adjustments(photo, Some("non json")).unwrap();
+    lib.set_adjustments(photo, Some("not json")).unwrap();
     let rep = lib
         .auto_adjust_many(&[photo, 999_999], &AtomicBool::new(false), &mut |_, _| {})
         .unwrap();
@@ -2857,7 +2848,7 @@ fn auto_enhance_many_items() {
     );
     assert_eq!(
         lib.asset(photo).unwrap().adjustments.as_deref(),
-        Some("non json")
+        Some("not json")
     );
     // Conditional write: with an old version nothing is written.
     let db = lib.db();

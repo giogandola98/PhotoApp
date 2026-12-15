@@ -324,7 +324,7 @@ mod tests {
     fn wrong_identity_and_tampering_are_refused() {
         let (keys, id) = Keys::generate();
         let (_, other) = Keys::generate();
-        let mut e = enc(&keys, b"dati della foto");
+        let mut e = enc(&keys, b"photo data");
         assert!(dec(&e, &other).is_err());
         let last = e.len() - 1;
         e[last] ^= 1;
@@ -354,14 +354,14 @@ mod tests {
     #[test]
     fn password_protected_identity() {
         let (_, id) = Keys::generate();
-        assert!(protect_identity(&id, &pw("corta")).is_err());
-        let data = protect_identity(&id, &pw("una password lunga")).unwrap();
+        assert!(protect_identity(&id, &pw("short")).is_err());
+        let data = protect_identity(&id, &pw("a long password")).unwrap();
         assert!(scrypt_log_n(&data).is_some_and(|n| n >= SCRYPT_MIN_LOG_N));
-        let back = unlock_identity(&data, &pw("una password lunga")).unwrap();
+        let back = unlock_identity(&data, &pw("a long password")).unwrap();
         assert!(identity_matches(&back, &id.to_public().to_string()));
-        assert!(unlock_identity(&data, &pw("password sbagliata")).is_err());
+        assert!(unlock_identity(&data, &pw("wrong password")).is_err());
         // Weak parameters offered by a hostile destination.
-        let mut r = age::scrypt::Recipient::new(pw("una password lunga"));
+        let mut r = age::scrypt::Recipient::new(pw("a long password"));
         r.set_work_factor(10);
         let e =
             age::Encryptor::with_recipients(std::iter::once(&r as &dyn age::Recipient)).unwrap();
@@ -370,6 +370,6 @@ mod tests {
         w.write_all(id.to_string().expose_secret().as_bytes())
             .unwrap();
         w.finish().unwrap();
-        assert!(unlock_identity(&weak, &pw("una password lunga")).is_err());
+        assert!(unlock_identity(&weak, &pw("a long password")).is_err());
     }
 }
