@@ -2,24 +2,24 @@
 resolver = "2"
 members = ["crates/photocore", "crates/photobackup", "src-tauri"]
 
-# Unica fonte del numero di versione: Tauri lo legge dal Cargo.toml dell'app
-# (tauri.conf.json non ne ha uno), la CI controlla che package.json combaci.
+# Single source of the version number: Tauri reads it from the app's Cargo.toml
+# (tauri.conf.json has none), CI checks that package.json matches.
 [workspace.package]
-version = "0.1.9"
+version = "0.1.10"
 
 [profile.dev]
-# dipendenze ottimizzate anche in debug: decodifica immagini lenta altrimenti
+# dependencies optimized in debug too: image decoding is slow otherwise
 [profile.dev.package."*"]
 opt-level = 3
 debug = false
-# Il motore lavora su pixel e hash: anche in debug va ottimizzato, altrimenti
-# miniature, volti e verifiche sono decine di volte più lenti.
+# The engine works on pixels and hashes: it must be optimized in debug too,
+# otherwise thumbnails, faces and verification are tens of times slower.
 [profile.dev.package.photocore]
 opt-level = 3
 
 [profile.release]
-# LTO completo e un'unica unità: binario più piccolo e veloce. Gli unwind
-# restano (niente panic = "abort"): catch_unwind protegge import e protocollo media.
+# Full LTO and a single unit: smaller, faster binary. Unwinding stays
+# (no panic = "abort"): catch_unwind protects import and the media protocol.
 lto = "fat"
 codegen-units = 1
 strip = true

@@ -1,4 +1,4 @@
-//! Shell Tauri: espone il motore `photocore` all'interfaccia.
+//! Tauri shell: exposes the `photocore` engine to the UI.
 
 mod backup;
 mod editors;
@@ -14,6 +14,7 @@ use photocore::applephotos::{self, AppleImportReport};
 use photocore::db::{Album, AssetDetail, Db, Filter, MapPoint, Stats};
 use photocore::i18n::{self, Lang};
 use photocore::import::{self, Progress};
+use photocore::sync::{MutexExt, RwLockExt};
 use photocore::tr;
 use photocore::Library;
 use serde::{Deserialize, Serialize};
@@ -27,39 +28,38 @@ pub struct AppState {
     lib: RwLock<Option<Arc<Library>>>,
     cancel: Arc<AtomicBool>,
     importing: AtomicBool,
-    /// Apertura di una libreria o ripristino di un backup in corso: niente
-    /// import, verifiche o export finché la libreria cambia.
+    /// Opening a library or restoring a backup in progress: no imports,
+    /// verifications or exports while the library changes.
     switching: AtomicBool,
-    /// Annullamento dell'export in corso (uno per volta; `None` = nessuno).
+    /// Cancellation of the running export (one at a time; `None` = none).
     export_job: std::sync::Mutex<Option<Arc<AtomicBool>>>,
     faces_running: AtomicBool,
     faces_cancel: Arc<AtomicBool>,
     faces_models: std::sync::Mutex<Option<Arc<photocore::faces::FaceModels>>>,
     rebuilding: AtomicBool,
     rebuild_cancel: Arc<AtomicBool>,
-    /// Perché l'ultima libreria non si è aperta all'avvio (catalogo rovinato,
-    /// libreria in uso altrove…): l'interfaccia lo mostra così com'è, con il
-    /// tipo dell'errore se l'interfaccia lo tratta a parte (vedi
-    /// `photocore::error::ErrorKind`).
+    /// Why the last library did not open at startup (damaged catalog,
+    /// library in use elsewhere…): the UI shows it as is, with the error kind
+    /// if the UI handles it separately (see `photocore::error::ErrorKind`).
     open_error: std::sync::Mutex<Option<(String, Option<&'static str>)>>,
-    /// L'utente ha confermato l'uscita con un lavoro in corso.
+    /// The user confirmed quitting with a job running.
     quit_confirmed: AtomicBool,
-    /// Lavori in sottofondo senza flag proprio (vedi `jobs`).
+    /// Background jobs without a flag of their own (see `jobs`).
     jobs: jobs::JobRegistry,
-    /// Pianificazione della copia di sicurezza (vedi `backup`).
+    /// Backup scheduling (see `backup`).
     backup: backup::Scheduler,
 }
 
 pub(crate) type R<T> = Result<T, String>;
 
-/// Messaggio d'errore leggibile (con le cause, senza dettagli di debug).
+/// Readable error message (with causes, without debug details).
 pub(crate) fn e<E: std::fmt::Display>(err: E) -> String {
     format!("{err:#}")
 }
 
-/// Messaggio di un errore con il suo tipo davanti (`[no_space] …`, vedi
-/// `photocore::error::with_code`), se ne ha uno: l'interfaccia lo riconosce
-/// (es. per offrire "Importa comunque") e lo toglie prima di mostrarlo.
+/// Message of an error with its kind in front (`[no_space] …`, see
+/// `photocore::error::with_code`), if it has one: the UI recognizes it (e.g.
+/// to offer "Import anyway") and strips it before showing it.
 pub(crate) fn coded_err(err: anyhow::Error) -> String {
     match photocore::error::kind_of(&err) {
         Some(k) => photocore::error::with_code(k, &format!("{err:#}")),
@@ -67,7 +67,7 @@ pub(crate) fn coded_err(err: anyhow::Error) -> String {
     }
 }
 
-/// Esegue lavoro bloccante (disco, decodifica) fuori dal runtime async.
+/// Runs blocking work (disk, decoding) outside the async runtime.
 pub(crate) async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
 ) -> R<T> {
@@ -77,8 +77,8 @@ pub(crate) async fn blocking<T: Send + 'static>(
         .map_err(e)
 }
 
-/// Lavoro sulla connessione di scrittura, fuori dal runtime async: la
-/// connessione può essere occupata da un blocco di import per qualche secondo.
+/// Work on the write connection, outside the async runtime: the connection
+/// can be held by an import batch for a few seconds.
 pub(crate) async fn with_db<T: Send + 'static>(
     state: &State<'_, AppState>,
     f: impl FnOnce(&Db) -> anyhow::Result<T> + Send + 'static,
@@ -87,7 +87,7 @@ pub(crate) async fn with_db<T: Send + 'static>(
     blocking(move || f(&lib.db())).await
 }
 
-/// Lettura dal catalogo, fuori dal runtime async.
+/// Catalog read, outside the async runtime.
 pub(crate) async fn with_reader<T: Send + 'static>(
     state: &State<'_, AppState>,
     f: impl FnOnce(&Db) -> anyhow::Result<T> + Send + 'static,
@@ -96,15 +96,15 @@ pub(crate) async fn with_reader<T: Send + 'static>(
     blocking(move || f(&lib.reader())).await
 }
 
-/// Griglia in forma binaria (vedi `photocore::db::grid_bytes`).
+/// Grid in binary form (see `photocore::db::grid_bytes`).
 pub(crate) fn grid_response(
     items: anyhow::Result<Vec<photocore::db::GridItem>>,
 ) -> anyhow::Result<Response> {
     Ok(Response::new(photocore::db::grid_bytes(&items?)?))
 }
 
-/// Un flag di "operazione in corso" preso con `swap`: torna libero al drop,
-/// anche se il comando finisce con un errore.
+/// An "operation in progress" flag taken with `swap`: released on drop, even
+/// if the command ends with an error.
 struct Held<'a>(&'a AtomicBool);
 
 impl Drop for Held<'_> {
@@ -113,7 +113,7 @@ impl Drop for Held<'_> {
     }
 }
 
-/// Prende `flag` (errore `busy` se è già preso).
+/// Takes `flag` (error `busy` if already taken).
 fn hold<'a>(flag: &'a AtomicBool, busy: &str) -> R<Held<'a>> {
     if flag.swap(true, Ordering::SeqCst) {
         return Err(busy.to_string());
@@ -121,28 +121,25 @@ fn hold<'a>(flag: &'a AtomicBool, busy: &str) -> R<Held<'a>> {
     Ok(Held(flag))
 }
 
-/// Export in corso: libera il posto al drop.
+/// Running export: frees the slot on drop.
 struct ExportJob<'a>(&'a AppState);
 
 impl Drop for ExportJob<'_> {
     fn drop(&mut self) {
-        *self.0.export_job.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        *self.0.export_job.lock_ok() = None;
     }
 }
 
 impl AppState {
     fn exporting(&self) -> bool {
-        self.export_job
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .is_some()
+        self.export_job.lock_ok().is_some()
     }
 
-    /// Per aprire un'altra libreria o ripristinare un backup: nient'altro
-    /// deve lavorare sulla libreria attuale. Prima si prende il flag, poi si
-    /// controllano gli altri (che a loro volta controllano questo dopo aver
-    /// preso il proprio): niente finestre tra controllo e azione.
-    /// Come `begin_switch`, per chi tiene già il flag dell'import.
+    /// To open another library or restore a backup: nothing else must work
+    /// on the current library. The flag is taken first, then the others are
+    /// checked (which in turn check this one after taking their own): no
+    /// window between check and action.
+    /// Like `begin_switch`, for whoever already holds the import flag.
     fn begin_switch_during_import(&self) -> R<Held<'_>> {
         let held = hold(&self.switching, tr!(LibraryBusy))?;
         if self.rebuilding.load(Ordering::SeqCst) || self.exporting() {
@@ -162,10 +159,10 @@ impl AppState {
         Ok(held)
     }
 
-    /// Avvia un export con il suo annullamento (uno alla volta).
+    /// Starts an export with its cancellation (one at a time).
     fn begin_export(&self) -> R<(ExportJob<'_>, Arc<AtomicBool>)> {
         let cancel = {
-            let mut slot = self.export_job.lock().unwrap_or_else(|p| p.into_inner());
+            let mut slot = self.export_job.lock_ok();
             if slot.is_some() {
                 return Err(tr!(ExportRunning).into());
             }
@@ -180,7 +177,7 @@ impl AppState {
         Ok((job, cancel))
     }
 
-    /// Import, export, verifica o cambio di libreria in corso.
+    /// Import, export, verification or library switch in progress.
     fn job_running(&self) -> bool {
         self.importing.load(Ordering::SeqCst)
             || self.rebuilding.load(Ordering::SeqCst)
@@ -190,24 +187,24 @@ impl AppState {
     }
 
     fn lib_opt(&self) -> Option<Arc<Library>> {
-        self.lib.read().unwrap_or_else(|p| p.into_inner()).clone()
+        self.lib.read_ok().clone()
     }
     pub fn lib(&self) -> R<Arc<Library>> {
         self.lib_opt().ok_or_else(|| tr!(NoLibraryOpen).to_string())
     }
-    /// La libreria non si è potuta (ri)aprire: l'errore resta per la
-    /// schermata "libreria non apribile" (vedi `offline_library`) e
-    /// l'interfaccia ci passa (evento "library-offline").
+    /// The library could not be (re)opened: the error is kept for the
+    /// "library cannot be opened" screen (see `offline_library`) and the UI
+    /// switches to it ("library-offline" event).
     fn offline_after(&self, app: &AppHandle, err: &anyhow::Error) {
-        *self.open_error.lock().unwrap_or_else(|p| p.into_inner()) = Some(open_error_of(err));
+        *self.open_error.lock_ok() = Some(open_error_of(err));
         let _ = app.emit("library-offline", ());
     }
 
-    /// Apertura di `path` non riuscita: se è la libreria configurata e
-    /// nessuna è aperta (il pulsante "Riprova"), il motivo diventa quello
-    /// della schermata "libreria non apribile"; `None`: non raggiungibile.
-    /// Su ogni ramo d'errore, così non resta il motivo di un tentativo
-    /// precedente.
+    /// Opening `path` failed: if it is the configured library and none is
+    /// open (the "Retry" button), the reason becomes that of the "library
+    /// cannot be opened" screen; `None`: unreachable.
+    /// On every error branch, so the reason of a previous attempt does not
+    /// linger.
     fn note_open_failure(
         &self,
         app: &AppHandle,
@@ -219,32 +216,28 @@ impl AppState {
             load_config(app).library.as_deref(),
             path,
         ) {
-            *self.open_error.lock().unwrap_or_else(|p| p.into_inner()) = err.map(open_error_of);
+            *self.open_error.lock_ok() = err.map(open_error_of);
         }
     }
 
     fn set_lib(&self, lib: Library) {
-        // La libreria di prima non lavora più in background.
+        // The previous library no longer works in the background.
         let new_root = lib.root.clone();
-        let old = self
-            .lib
-            .write()
-            .unwrap_or_else(|p| p.into_inner())
-            .replace(Arc::new(lib));
+        let old = self.lib.write_ok().replace(Arc::new(lib));
         if let Some(old) = old {
             retire(&old, &new_root);
         }
-        *self.open_error.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        *self.open_error.lock_ok() = None;
     }
 
-    /// Toglie la libreria aperta e aspetta che nessun altro la usi più
-    /// (manutenzione in background, analisi dei volti, comandi in corso),
-    /// fino a `timeout`; poi la chiude (sessione chiusa nel catalogo). Prima
-    /// la segna come in chiusura: la manutenzione smette di eliminare e fare
-    /// backup. Bloccante. Se qualcuno la tiene ancora la si rimette al suo
-    /// posto (riaperta) e si restituisce falso.
+    /// Removes the open library and waits until nobody else uses it
+    /// (background maintenance, face analysis, running commands), up to
+    /// `timeout`; then closes it (session closed in the catalog). First it
+    /// marks it as closing: maintenance stops deleting and backing up.
+    /// Blocking. If someone still holds it, it is put back in place
+    /// (reopened) and false is returned.
     fn close_lib(&self, app: &AppHandle, timeout: std::time::Duration) -> bool {
-        let Some(old) = self.lib.write().unwrap_or_else(|p| p.into_inner()).take() else {
+        let Some(old) = self.lib.write_ok().take() else {
             return true;
         };
         old.close();
@@ -252,13 +245,13 @@ impl AppState {
         while Arc::strong_count(&old) > 1 {
             if started.elapsed() > timeout {
                 let root = old.root.clone();
-                // Chi la tiene ancora la chiuderà più tardi: non deve chiudere
-                // la sessione di quella che si apre al suo posto.
+                // Whoever still holds it will close it later: it must not close
+                // the session of the one opening in its place.
                 old.abandon();
                 drop(old);
-                // Un'istanza nuova sulla stessa cartella (il blocco è condiviso
-                // nello stesso processo): quella vecchia resta chiusa. La
-                // manutenzione (fermata con la vecchia) riparte.
+                // A new instance on the same folder (the lock is shared within
+                // the same process): the old one stays closed. Maintenance
+                // (stopped with the old one) restarts.
                 match Library::open(&root) {
                     Ok(lib) => {
                         self.set_lib(lib);
@@ -267,7 +260,7 @@ impl AppState {
                         }
                     }
                     Err(err) => {
-                        log::warn!("{}: libreria non riaperta: {err:#}", root.display());
+                        log::warn!("{}: library not reopened: {err:#}", root.display());
                         self.offline_after(app, &err);
                     }
                 }
@@ -280,8 +273,8 @@ impl AppState {
     }
 }
 
-/// Quanto aspettare che la manutenzione o un comando in corso lascino la
-/// libreria prima di sostituirne il catalogo.
+/// How long to wait for maintenance or a running command to release the
+/// library before replacing its catalog.
 const CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 #[derive(Serialize, Deserialize, Default)]
@@ -296,8 +289,8 @@ fn config_path(app: &AppHandle) -> Option<PathBuf> {
         .map(|d| d.join("config.json"))
 }
 
-/// Identificativo usato fino alla 0.1.1: la configurazione (ultima libreria
-/// aperta) viene ripresa da lì la prima volta.
+/// Identifier used up to 0.1.1: the configuration (last opened library) is
+/// taken from there the first time.
 const OLD_IDENTIFIER: &str = "io.github.photoapp";
 
 fn migrate_config(app: &AppHandle) {
@@ -331,12 +324,12 @@ fn save_config(app: &AppHandle, cfg: &Config) {
             .map_or(Ok(()), std::fs::create_dir_all)
             .and_then(|_| std::fs::write(&p, serde_json::to_vec_pretty(cfg).unwrap_or_default()));
         if let Err(err) = res {
-            log::warn!("impossibile salvare la configurazione: {err}");
+            log::warn!("cannot save the configuration: {err}");
         }
     }
 }
 
-/// Messaggio e tipo di un errore d'apertura, per `open_error`.
+/// Message and kind of an open error, for `open_error`.
 fn open_error_of(err: &anyhow::Error) -> (String, Option<&'static str>) {
     (
         format!("{err:#}"),
@@ -344,15 +337,15 @@ fn open_error_of(err: &anyhow::Error) -> (String, Option<&'static str>) {
     )
 }
 
-/// La libreria chiesta dall'interfaccia è quella configurata (l'ultima
-/// usata)? Solo per quella si offrono backup e ripristino da fuori.
+/// Is the library requested by the UI the configured one (the last used)?
+/// Only for that one are backups and restore offered from outside.
 fn is_configured(configured: Option<&std::path::Path>, requested: &str) -> bool {
     configured.is_some_and(|c| c == std::path::Path::new(requested))
 }
 
-/// Un'apertura non riuscita va ricordata per la schermata "libreria non
-/// apribile" solo se nessuna libreria è aperta e si trattava di quella
-/// configurata (il pulsante "Riprova"): il motivo e il ripristino restano.
+/// A failed opening is remembered for the "library cannot be opened" screen
+/// only if no library is open and it was the configured one (the "Retry"
+/// button): the reason and the restore stay.
 fn records_open_error(
     lib_open: bool,
     configured: Option<&std::path::Path>,
@@ -361,18 +354,14 @@ fn records_open_error(
     !lib_open && configured.is_some_and(|c| c == path)
 }
 
-pub(crate) fn now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64)
-}
+pub(crate) use photocore::now_secs as now;
 
 #[derive(Serialize)]
 struct LibraryInfo {
     path: String,
     stats: Stats,
-    /// Da aggiungere agli URL `media://`: cambia quando le immagini in cache
-    /// nel webview non valgono più (eliminazioni, ripristino, verifica).
+    /// To append to `media://` URLs: changes when the images cached in the
+    /// webview are no longer valid (deletions, restore, verification).
     cache_gen: i64,
 }
 
@@ -407,28 +396,23 @@ fn default_library_path(app: AppHandle) -> String {
 #[derive(Serialize)]
 struct OfflineLibrary {
     path: String,
-    /// Errore dell'apertura all'avvio; `None` se la libreria non è
-    /// raggiungibile (es. disco esterno scollegato).
+    /// Error of the opening at startup; `None` if the library is not
+    /// reachable (e.g. external disk unplugged).
     error: Option<String>,
-    /// Tipo dell'errore: "locked" (aperta altrove) o "too_new" (versione più
-    /// nuova di PhotoApp): lì ripristinare un backup non serve e non si offre.
+    /// Error kind: "locked" (open elsewhere) or "too_new" (newer PhotoApp
+    /// version): there, restoring a backup does not help and is not offered.
     kind: Option<&'static str>,
 }
 
-/// Ultima libreria usata, se non è aperta: non raggiungibile o non apribile
-/// (con il motivo).
+/// Last used library, if not open: unreachable or cannot be opened (with the
+/// reason).
 #[tauri::command]
 fn offline_library(app: AppHandle, state: State<'_, AppState>) -> Option<OfflineLibrary> {
     if state.lib_opt().is_some() {
         return None;
     }
     let path = load_config(&app).library?;
-    let (error, kind) = state
-        .open_error
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .clone()
-        .unzip();
+    let (error, kind) = state.open_error.lock_ok().clone().unzip();
     Some(OfflineLibrary {
         path: path.display().to_string(),
         error,
@@ -436,8 +420,8 @@ fn offline_library(app: AppHandle, state: State<'_, AppState>) -> Option<Offline
     })
 }
 
-/// L'interfaccia può chiedere backup e ripristino solo per la libreria
-/// configurata (quella che non si è aperta), mai per un percorso qualsiasi.
+/// The UI can request backups and restore only for the configured library
+/// (the one that did not open), never for an arbitrary path.
 fn configured_library(app: &AppHandle, path: &str) -> R<PathBuf> {
     match load_config(app).library {
         Some(lib) if is_configured(Some(&lib), path) => Ok(lib),
@@ -445,7 +429,7 @@ fn configured_library(app: &AppHandle, path: &str) -> R<PathBuf> {
     }
 }
 
-/// Backup del catalogo di una libreria che non si apre (vedi `offline_library`).
+/// Catalog backups of a library that does not open (see `offline_library`).
 #[tauri::command]
 async fn library_backups(app: AppHandle, path: String) -> R<Vec<BackupInfo>> {
     let root = configured_library(&app, &path)?;
@@ -458,8 +442,8 @@ async fn library_backups(app: AppHandle, path: String) -> R<Vec<BackupInfo>> {
     .await
 }
 
-/// Ripristina un backup del catalogo di una libreria che non si apre, poi
-/// la apre. Con una libreria aperta si usa `restore_backup`.
+/// Restores a catalog backup of a library that does not open, then opens
+/// it. With a library open, `restore_backup` is used.
 #[tauri::command]
 async fn restore_library_backup(
     app: AppHandle,
@@ -473,8 +457,8 @@ async fn restore_library_backup(
     let root = configured_library(&app, &path)?;
     let _import = hold(&state.importing, tr!(WaitImportRestore))?;
     let _switch = state.begin_switch_during_import()?;
-    // Nel frattempo (prima di prendere i flag) un'apertura potrebbe essere
-    // riuscita: mai un ripristino sotto una libreria aperta.
+    // Meanwhile (before taking the flags) an opening might have succeeded:
+    // never a restore under an open library.
     if state.lib_opt().is_some() {
         return Err(tr!(LibraryBusy).into());
     }
@@ -492,7 +476,7 @@ async fn restore_library_backup(
     let lib = match opened {
         Ok(l) => l,
         Err(err) => {
-            // Ripristinato ma non apribile: resta la schermata con il motivo.
+            // Restored but cannot be opened: the screen with the reason stays.
             state.offline_after(&app, &err);
             return Err(e(err));
         }
@@ -514,7 +498,7 @@ fn apple_library_path() -> Option<String> {
     applephotos::default_library().map(|p| p.display().to_string())
 }
 
-/// Apre (o crea) una libreria. Può stare ovunque, anche su un disco esterno.
+/// Opens (or creates) a library. It can be anywhere, even on an external disk.
 #[tauri::command]
 async fn open_library(
     app: AppHandle,
@@ -526,13 +510,13 @@ async fn open_library(
     if !p.join("library.db").exists() {
         if !create.unwrap_or(true) {
             let msg = tr!(NotALibrary, path = p.display());
-            // Cartella che non c'è (disco scollegato): non raggiungibile;
-            // altrimenti il motivo è che non è una libreria.
+            // Folder that does not exist (disk unplugged): unreachable;
+            // otherwise the reason is that it is not a library.
             let err = p.exists().then(|| anyhow::anyhow!(msg.clone()));
             state.note_open_failure(&app, &p, err.as_ref());
             return Err(msg);
         }
-        // Una cartella già piena (non vuota) non diventa una libreria: la si crea dentro.
+        // An already filled (non-empty) folder does not become a library: it is created inside.
         let non_empty = p.is_dir()
             && std::fs::read_dir(&p)
                 .map(|mut d| d.next().is_some())
@@ -543,7 +527,7 @@ async fn open_library(
             p.set_extension("photoapp");
         }
     }
-    // La stessa libreria già aperta: niente seconda istanza sullo stesso catalogo.
+    // The same library already open: no second instance on the same catalog.
     if let Some(cur) = state.lib_opt() {
         let same = matches!((cur.root.canonicalize(), p.canonicalize()), (Ok(a), Ok(b)) if a == b);
         if same {
@@ -555,11 +539,11 @@ async fn open_library(
         let p = p.clone();
         let app = app.clone();
         move || {
-            // Prima di aprire: la libreria da aprire può essere la copia di
-            // sicurezza su cui un giro sta scrivendo (aprirla la stacca e il
-            // giro sostituirebbe il catalogo sotto la nuova libreria).
-            // Se un lavoro non si ferma in tempo, la libreria non si apre:
-            // potrebbe ancora scrivere sulla cartella da aprire.
+            // Before opening: the library to open may be the backup a run is
+            // writing to (opening it detaches it and the run would replace
+            // the catalog under the new library).
+            // If a job does not stop in time, the library does not open: it
+            // might still be writing to the folder to open.
             anyhow::ensure!(stop_background(&app), tr!(BackgroundBusy));
             Library::open(&p)
         }
@@ -569,13 +553,13 @@ async fn open_library(
     let lib = match opened {
         Ok(l) => l,
         Err(err) => {
-            // La libreria che resta aperta riprende l'analisi dei volti,
-            // fermata prima di provare ad aprire l'altra.
+            // The library that stays open resumes the face analysis, stopped
+            // before trying to open the other one.
             if let Some(cur) = state.lib_opt() {
                 faces::start_scan(&app, cur);
             }
-            // "Riprova" sulla libreria che non si apre: il motivo vero (e il
-            // ripristino, se serve) per la schermata, non un messaggio a parte.
+            // "Retry" on the library that does not open: the real reason (and
+            // the restore, if needed) for the screen, not a separate message.
             state.note_open_failure(&app, &p, Some(&err));
             return Err(e(err));
         }
@@ -605,7 +589,7 @@ fn parse_filter(filter: &str, album: Option<i64>) -> Filter {
     }
 }
 
-/// Griglia: 16 byte per elemento (vedi `photocore::db::grid_bytes`).
+/// Grid: 16 bytes per item (see `photocore::db::grid_bytes`).
 #[tauri::command]
 async fn grid(state: State<'_, AppState>, filter: String, album: Option<i64>) -> R<Response> {
     let f = parse_filter(&filter, album);
@@ -617,8 +601,8 @@ async fn search(state: State<'_, AppState>, query: String) -> R<Response> {
     with_reader(&state, move |db| grid_response(db.search(&query))).await
 }
 
-/// Dati di scatto (letti dal file la prima volta, per le foto importate
-/// prima che PhotoApp li salvasse).
+/// Shooting data (read from the file the first time, for photos imported
+/// before PhotoApp stored it).
 #[tauri::command]
 async fn shot_info(state: State<'_, AppState>, id: i64) -> R<photocore::db::ShotInfo> {
     let lib = state.lib()?;
@@ -682,9 +666,9 @@ async fn backups(state: State<'_, AppState>) -> R<Vec<BackupInfo>> {
 #[tauri::command]
 async fn backup_now(state: State<'_, AppState>) -> R<String> {
     let lib = state.lib()?;
-    // Uno alla volta con gli altri backup (vedi `Library::backup_catalog`).
+    // One at a time with the other backups (see `Library::backup_catalog`).
     blocking(move || {
-        let p = lib.backup_catalog("manuale")?;
+        let p = lib.backup_catalog("manual")?;
         Ok(p.file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default())
@@ -692,11 +676,11 @@ async fn backup_now(state: State<'_, AppState>) -> R<String> {
     .await
 }
 
-/// Ripristina un backup del catalogo: chiude la libreria, sostituisce il
-/// catalogo (conservando quello attuale tra i backup) e la riapre. Prima
-/// aspetta che nessun altro usi la libreria (manutenzione, analisi dei
-/// volti, comandi in corso): mai un catalogo sostituito sotto chi ci sta
-/// ancora scrivendo.
+/// Restores a catalog backup: closes the library, replaces the catalog
+/// (keeping the current one among the backups) and reopens it. First it
+/// waits until nobody else uses the library (maintenance, face analysis,
+/// running commands): never a catalog replaced under someone still writing
+/// to it.
 #[tauri::command]
 async fn restore_backup(
     app: AppHandle,
@@ -704,14 +688,14 @@ async fn restore_backup(
     name: String,
 ) -> R<LibraryInfo> {
     let root = state.lib()?.root.clone();
-    // Nessun import può partire durante il ripristino (flag preso, non solo
-    // controllato), né verifiche o export.
+    // No import can start during the restore (flag taken, not just checked),
+    // nor verifications or exports.
     let _import = hold(&state.importing, tr!(WaitImportRestore))?;
     let _switch = state.begin_switch_during_import()?;
     let closed = blocking({
         let app = app.clone();
         move || {
-            // Chi non si ferma in tempo lo scopre `close_lib`, che aspetta.
+            // Whoever does not stop in time is caught by `close_lib`, which waits.
             let _ = stop_background(&app);
             Ok(app.state::<AppState>().close_lib(&app, CLOSE_TIMEOUT))
         }
@@ -725,8 +709,8 @@ async fn restore_backup(
         move || Library::restore_backup(&root, &name)
     })
     .await;
-    // Si riapre comunque, anche se il ripristino non è riuscito. Se non si
-    // apre, l'interfaccia passa alla schermata con il motivo e il ripristino.
+    // Reopen anyway, even if the restore failed. If it does not open, the UI
+    // switches to the screen with the reason and the restore.
     let opened = tauri::async_runtime::spawn_blocking(move || Library::open(&root))
         .await
         .map_err(e)?;
@@ -853,7 +837,7 @@ async fn trash(state: State<'_, AppState>, ids: Vec<i64>, restore: Option<bool>)
     with_db(&state, move |db| db.trash(&ids, when)).await
 }
 
-/// Elimina definitivamente (dal cestino): restituisce [elementi, byte liberati].
+/// Deletes permanently (from the trash): returns [items, bytes freed].
 #[tauri::command]
 async fn purge(state: State<'_, AppState>, ids: Vec<i64>) -> R<(usize, u64)> {
     let lib = state.lib()?;
@@ -866,21 +850,21 @@ async fn empty_trash(state: State<'_, AppState>) -> R<(usize, u64)> {
     blocking(move || lib.empty_trash(None)).await
 }
 
-/// Come Apple Foto: ciò che è nel cestino da più di 30 giorni se ne va.
+/// Like Apple Photos: whatever has been in the trash for more than 30 days goes.
 const TRASH_DAYS: i64 = 30;
 
-/// Ferma l'analisi dei volti e gli altri lavori in sottofondo e aspetta che
-/// finiscano (cambio di libreria), al massimo circa 12 secondi. Falso se un
-/// lavoro registrato è ancora in corso: il cambio di libreria non parte.
-/// Bloccante: va chiamata fuori dal runtime async. Se l'analisi non si
-/// ferma in tempo, sarà lei a ripartire sulla nuova libreria quando finisce
-/// (vedi `faces::start_scan`).
+/// Stops the face analysis and the other background jobs and waits for them
+/// to finish (library switch), at most about 12 seconds. False if a
+/// registered job is still running: the library switch does not start.
+/// Blocking: must be called outside the async runtime. If the analysis does
+/// not stop in time, it restarts on the new library itself when it finishes
+/// (see `faces::start_scan`).
 #[must_use]
 fn stop_background(app: &AppHandle) -> bool {
     let state = app.state::<AppState>();
     state.faces_cancel.store(true, Ordering::SeqCst);
-    // Anche gli altri lavori in sottofondo (copia di sicurezza, analisi):
-    // nessuno deve continuare sulla libreria che si sta lasciando.
+    // The other background jobs too (backup, analysis): none must continue
+    // on the library being left.
     state.jobs.cancel_all();
     for _ in 0..300 {
         if !state.faces_running.load(Ordering::SeqCst) {
@@ -890,24 +874,23 @@ fn stop_background(app: &AppHandle) -> bool {
     }
     let idle = state.jobs.wait_idle(std::time::Duration::from_secs(6));
     if !idle {
-        log::warn!("lavori in sottofondo non ancora fermi al cambio di libreria");
+        log::warn!("background jobs not stopped yet at library switch");
     }
     idle
 }
 
-/// Manutenzione all'apertura, in background: lavori rimandati dall'apertura
-/// (copie di lavoro spostate da `cache/edit`, originali eliminati rimasti sul
-/// disco), backup automatico del solo catalogo (se l'ultimo ha più di 24 ore
-/// e il catalogo è cambiato; si salta se un altro backup è in corso; mai
-/// originali né cache), file temporanei rimasti da operazioni interrotte,
-/// copie di lavoro degli editor non più usate, pulizia del cestino e della
-/// cache delle anteprime, poi l'analisi dei volti. Gli altri backup del
-/// catalogo: prima delle migrazioni del formato ("prima-della-vN"), prima di
-/// un import (non per un catalogo vuoto né per un import piccolo dopo un
-/// backup automatico recente), prima di un ripristino, e quelli manuali. La
-/// verifica degli originali è nella "Verifica libreria". Ogni passo si salta
-/// se la libreria nel frattempo è stata chiusa (ripristino, cambio di
-/// libreria).
+/// Maintenance on open, in the background: jobs deferred from the opening
+/// (working copies moved from `cache/edit`, deleted originals left on disk),
+/// automatic backup of the catalog only (if the last is older than 24 hours
+/// and the catalog has changed; skipped if another backup is running; never
+/// originals or cache), temporary files left by interrupted operations,
+/// editor working copies no longer used, trash and preview cache cleanup,
+/// then the face analysis. The other catalog backups: before format
+/// migrations ("before-vN"), before an import (not for an empty catalog
+/// nor for a small import after a recent automatic backup), before a
+/// restore, and the manual ones. Original verification is in "Verify
+/// library". Each step is skipped if the library has been closed in the
+/// meantime (restore, library switch).
 fn maintenance(app: &AppHandle, lib: Arc<Library>) {
     let app = app.clone();
     std::thread::spawn(move || {
@@ -915,17 +898,17 @@ fn maintenance(app: &AppHandle, lib: Arc<Library>) {
         if lib.is_closed() {
             return;
         }
-        // Prima della pulizia del cestino: se il backup automatico era dovuto
-        // (o ce n'è uno delle ultime 24 ore), il catalogo di prima della
-        // pulizia resta in un backup, finché la rotazione dei backup lo
-        // tiene. Il backup copre solo il catalogo: gli originali eliminati
-        // dalla pulizia non tornano ripristinandolo.
+        // Before the trash cleanup: if the automatic backup was due (or there
+        // is one from the last 24 hours), the catalog from before the cleanup
+        // stays in a backup, as long as backup rotation keeps it. The backup
+        // covers only the catalog: originals deleted by the cleanup do not
+        // come back by restoring it.
         match lib.auto_backup_if_due() {
-            Ok(Some(p)) => log::info!("backup automatico del catalogo: {}", p.display()),
+            Ok(Some(p)) => log::info!("automatic catalog backup: {}", p.display()),
             Ok(None) => {}
-            Err(err) => log::warn!("backup automatico del catalogo non riuscito: {err:#}"),
+            Err(err) => log::warn!("automatic catalog backup failed: {err:#}"),
         }
-        // Backup che falliscono da giorni: l'interfaccia avvisa.
+        // Backups failing for days: the UI warns.
         if let Some(w) = lib.auto_backup_warning() {
             let _ = app.emit("library-warning", w);
         }
@@ -934,7 +917,7 @@ fn maintenance(app: &AppHandle, lib: Arc<Library>) {
         }
         let (n, bytes) = lib.sweep_temps();
         if n > 0 {
-            log::info!("{n} file temporanei rimasti eliminati ({bytes} byte)");
+            log::info!("{n} leftover temporary files deleted ({bytes} bytes)");
         }
         let (n, bytes) = if lib.is_closed() {
             (0, 0)
@@ -942,17 +925,17 @@ fn maintenance(app: &AppHandle, lib: Arc<Library>) {
             lib.expire_edit_copies(photocore::library::EDIT_COPY_MAX_AGE)
         };
         if n > 0 {
-            log::info!("{n} copie di lavoro non più usate eliminate ({bytes} byte)");
+            log::info!("{n} unused working copies deleted ({bytes} bytes)");
         }
         if let Err(err) = lib.empty_trash(Some(TRASH_DAYS * 86_400)) {
-            log::warn!("pulizia del cestino non riuscita: {err:#}");
+            log::warn!("trash cleanup failed: {err:#}");
         }
         if lib.is_closed() {
             return;
         }
         lib.trim_previews(photocore::library::PREVIEW_CACHE_MAX);
-        // Subito prima: una chiusura arrivata durante la pulizia non deve
-        // trovarsi un'analisi dei volti appena partita.
+        // Right before: a close that arrived during the cleanup must not find
+        // a face analysis that has just started.
         if lib.is_closed() {
             return;
         }
@@ -967,6 +950,59 @@ async fn set_adjustments(state: State<'_, AppState>, id: i64, json: Option<Strin
     blocking(move || lib.set_adjustments(id, json.as_deref())).await
 }
 
+/// Automatic adjustments ("magic wand") for the editor: does not save, the
+/// values go into the sliders.
+#[tauri::command]
+async fn auto_adjust(
+    state: State<'_, AppState>,
+    id: i64,
+    geometry: Option<String>,
+) -> R<photocore::auto::Auto> {
+    let lib = state.lib()?;
+    // The editor's current geometry (even if not saved yet): only the part
+    // of the photo that stays visible is measured.
+    let geometry = match geometry.as_deref() {
+        None => None,
+        Some(j) => Some(
+            photocore::edits::Adjustments::parse(j)
+                .ok_or_else(|| tr!(AdjustmentsUnreadable).to_string())?,
+        ),
+    };
+    blocking(move || lib.auto_adjust(id, geometry.as_ref())).await
+}
+
+/// Auto-enhance of several items, saved for each; progress as the
+/// "auto-progress" event ([done, total]).
+#[tauri::command]
+async fn auto_adjust_many(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    ids: Vec<i64>,
+) -> R<photocore::library::AutoReport> {
+    let lib = state.lib()?;
+    let Some(job) = state.jobs.start(jobs::JobKind::Enhance) else {
+        return Err(tr!(EnhanceBusy).into());
+    };
+    blocking(move || {
+        let cancel = job.cancel_flag();
+        let mut last: Option<std::time::Instant> = None;
+        lib.auto_adjust_many(&ids, &cancel, &mut |done, total| {
+            if done == total
+                || last.is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(200))
+            {
+                last = Some(std::time::Instant::now());
+                let _ = app.emit("auto-progress", (done, total));
+            }
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+fn cancel_auto_adjust(state: State<'_, AppState>) {
+    state.jobs.cancel(jobs::JobKind::Enhance);
+}
+
 #[tauri::command]
 async fn set_location(
     state: State<'_, AppState>,
@@ -977,9 +1013,9 @@ async fn set_location(
     with_db(&state, move |db| db.set_location(&ids, lat, lon)).await
 }
 
-/// Esegue un import (cartella, Apple Foto, recupero degli orfani): uno alla
-/// volta, mai durante un cambio di libreria; l'avanzamento arriva come
-/// evento "import-progress"; alla fine riparte l'analisi dei volti.
+/// Runs an import (folder, Apple Photos, orphan recovery): one at a time,
+/// never during a library switch; progress arrives as the "import-progress"
+/// event; at the end the face analysis restarts.
 async fn run_import<T: Send + 'static>(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -995,8 +1031,8 @@ async fn run_import<T: Send + 'static>(
     state.cancel.store(false, Ordering::SeqCst);
     let cancel = state.cancel.clone();
     let emitter = app.clone();
-    // Errori con il loro tipo (es. spazio insufficiente: l'interfaccia
-    // offre "Importa comunque").
+    // Errors with their kind (e.g. not enough space: the UI offers "Import
+    // anyway").
     let res = tauri::async_runtime::spawn_blocking({
         let lib = lib.clone();
         move || {
@@ -1008,14 +1044,14 @@ async fn run_import<T: Send + 'static>(
     .await
     .map_err(e)
     .and_then(|r| r.map_err(coded_err));
-    // Le foto nuove vanno subito nella copia di sicurezza.
+    // New photos go into the backup right away.
     state.backup.soon();
     faces::start_scan(&app, lib);
     res
 }
 
-/// `force`: importa anche se la stima dello spazio libero dice che non
-/// basta (l'utente ha confermato "Importa comunque").
+/// `force`: imports even if the free space estimate says it is not enough
+/// (the user confirmed "Import anyway").
 #[tauri::command]
 async fn import_folder(
     app: AppHandle,
@@ -1052,8 +1088,8 @@ async fn import_apple(
     .await
 }
 
-/// Avvisi da mostrare per la libreria aperta: file system senza blocchi,
-/// backup automatici che falliscono da giorni.
+/// Warnings to show for the open library: file system without locks,
+/// automatic backups failing for days.
 #[tauri::command]
 async fn library_warnings(state: State<'_, AppState>) -> R<Vec<String>> {
     let Some(lib) = state.lib_opt() else {
@@ -1069,7 +1105,7 @@ async fn library_warnings(state: State<'_, AppState>) -> R<Vec<String>> {
     .await
 }
 
-/// Originali su disco che il catalogo non conosce: [quanti, byte].
+/// Originals on disk unknown to the catalog: [count, bytes].
 #[tauri::command]
 async fn orphans(state: State<'_, AppState>) -> R<(usize, u64)> {
     let lib = state.lib()?;
@@ -1080,7 +1116,7 @@ async fn orphans(state: State<'_, AppState>) -> R<(usize, u64)> {
     .await
 }
 
-/// Riporta gli orfani nella libreria (come un import, con avanzamento).
+/// Brings orphans back into the library (like an import, with progress).
 #[tauri::command]
 async fn recover_orphans(app: AppHandle, state: State<'_, AppState>) -> R<Progress> {
     run_import(app, state, |lib, cancel, on| {
@@ -1092,13 +1128,13 @@ async fn recover_orphans(app: AppHandle, state: State<'_, AppState>) -> R<Progre
 #[tauri::command]
 async fn delete_orphans(state: State<'_, AppState>) -> R<(usize, u64)> {
     let lib = state.lib()?;
-    // Nessun import parte mentre si eliminano gli orfani.
+    // No import starts while orphans are being deleted.
     let _import = hold(&state.importing, tr!(WaitImport))?;
     blocking(move || lib.delete_orphans()).await
 }
 
-/// Mostra un file nel Finder / Esplora risorse / gestore file. Solo file
-/// dentro la libreria aperta (es. registri degli import).
+/// Shows a file in Finder / File Explorer / file manager. Only files inside
+/// the open library (e.g. import logs).
 #[tauri::command]
 async fn reveal(state: State<'_, AppState>, path: String) -> R<()> {
     let lib = state.lib()?;
@@ -1113,9 +1149,9 @@ async fn reveal(state: State<'_, AppState>, path: String) -> R<()> {
         .arg("-R")
         .arg(&canon)
         .spawn();
-    // `raw_arg`: Esplora risorse vuole `/select,"percorso"` così com'è; con
-    // `arg` le virgolette di Rust attorno a tutto l'argomento (percorsi con
-    // spazi) non le capisce.
+    // `raw_arg`: File Explorer wants `/select,"path"` as is; with `arg` it
+    // does not understand Rust's quotes around the whole argument (paths
+    // with spaces).
     #[cfg(target_os = "windows")]
     let r = {
         use std::os::windows::process::CommandExt;
@@ -1130,9 +1166,9 @@ async fn reveal(state: State<'_, AppState>, path: String) -> R<()> {
     r.map(|_| ()).map_err(e)
 }
 
-/// Percorso per Esplora risorse: `canonicalize` su Windows restituisce
-/// percorsi estesi (`\\?\C:\…`, `\\?\UNC\server\…`) che `explorer /select,`
-/// non capisce (apre la cartella Documenti).
+/// Path for File Explorer: `canonicalize` on Windows returns extended paths
+/// (`\\?\C:\…`, `\\?\UNC\server\…`) that `explorer /select,` does not
+/// understand (it opens the Documents folder).
 #[cfg_attr(not(windows), allow(dead_code))]
 fn explorer_path(p: &std::path::Path) -> String {
     let s = p.display().to_string();
@@ -1145,15 +1181,15 @@ fn explorer_path(p: &std::path::Path) -> String {
     }
 }
 
-/// Argomento `/select,"percorso"` per Esplora risorse (le virgolette non
-/// possono stare in un nome di file su Windows).
+/// `/select,"path"` argument for File Explorer (quotes cannot appear in a
+/// file name on Windows).
 #[cfg_attr(not(windows), allow(dead_code))]
 fn explorer_select_arg(p: &std::path::Path) -> String {
     format!("/select,\"{}\"", explorer_path(p))
 }
 
-/// Apre un indirizzo web nel browser di sistema (mai dentro l'app). Solo
-/// http e https: niente file locali né altri protocolli.
+/// Opens a web address in the system browser (never inside the app). Only
+/// http and https: no local files or other protocols.
 #[tauri::command]
 fn open_external(url: String) -> R<()> {
     if !is_web_url(&url) {
@@ -1170,8 +1206,8 @@ fn open_external(url: String) -> R<()> {
     r.map(|_| ()).map_err(e)
 }
 
-/// Indirizzo http(s) senza spazi né caratteri di controllo (non può
-/// diventare un'opzione o un altro comando).
+/// http(s) address without spaces or control characters (it cannot become
+/// an option or another command).
 fn is_web_url(url: &str) -> bool {
     let lower = url.to_ascii_lowercase();
     (lower.starts_with("https://") || lower.starts_with("http://"))
@@ -1181,15 +1217,15 @@ fn is_web_url(url: &str) -> bool {
             .any(|c| c.is_whitespace() || c.is_control() || c == '"')
 }
 
-/// L'utente ha confermato l'uscita con un lavoro in corso.
+/// The user confirmed quitting with a job running.
 #[tauri::command]
 fn quit_app(app: AppHandle, state: State<'_, AppState>) {
     state.quit_confirmed.store(true, Ordering::SeqCst);
     app.exit(0);
 }
 
-/// Richiesta di uscita (voce di menu "Esci" o Cmd+Q): con un lavoro in
-/// corso si chiede prima conferma all'interfaccia, altrimenti si esce.
+/// Quit request ("Quit" menu item or Cmd+Q): with a job running, the UI is
+/// asked for confirmation first, otherwise the app quits.
 fn request_quit(app: &AppHandle) {
     let state = app.state::<AppState>();
     if state.job_running() && !state.quit_confirmed.load(Ordering::SeqCst) {
@@ -1205,17 +1241,17 @@ struct UpdateInfo {
     notes: Option<String>,
 }
 
-/// Tempo massimo del controllo degli aggiornamenti.
+/// Maximum time for the update check.
 const UPDATE_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-/// Tempo massimo per stabilire la connessione del download.
+/// Maximum time to establish the download connection.
 const UPDATE_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-/// Download fermo (nessun byte ricevuto) da più di così: si rinuncia.
+/// Download stalled (no bytes received) for longer than this: give up.
 const UPDATE_STALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
-/// Tempo massimo del download intero: largo, un file grande su una linea
-/// lenta non va interrotto.
+/// Maximum time for the whole download: generous, a large file on a slow
+/// line must not be interrupted.
 const UPDATE_DOWNLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2 * 3600);
 
-/// Controlla se su GitHub c'è una versione più recente (firmata).
+/// Checks whether GitHub has a newer (signed) version.
 #[tauri::command]
 async fn check_update(app: AppHandle) -> R<Option<UpdateInfo>> {
     use tauri_plugin_updater::UpdaterExt;
@@ -1233,19 +1269,19 @@ async fn check_update(app: AppHandle) -> R<Option<UpdateInfo>> {
     }))
 }
 
-/// Scarica e installa l'aggiornamento `version` (quello approvato
-/// dall'utente: se nel frattempo ne è uscito un altro si rifiuta), poi
-/// riavvia l'app. Controllo e download (con un tempo massimo di connessione
-/// e uno largo per tutto il file) non bloccano nulla; dopo si prende il flag
-/// del cambio di libreria (nessun import, export o verifica può partire) e
-/// si ricontrollano i lavori in corso. Prima di installare la libreria si
-/// toglie dallo stato e si chiude, con la sessione, aspettando chi la usa
-/// ancora (su Windows l'installatore può terminare il processo); se
-/// l'installazione non riesce si riapre.
+/// Downloads and installs the update `version` (the one approved by the
+/// user: if another one came out in the meantime, it refuses), then restarts
+/// the app. Check and download (with a connection timeout and a generous one
+/// for the whole file) block nothing; afterwards the library switch flag is
+/// taken (no import, export or verification can start) and running jobs are
+/// checked again. Before installing, the library is removed from the state
+/// and closed, with its session, waiting for whoever still uses it (on
+/// Windows the installer can terminate the process); if the installation
+/// fails it is reopened.
 #[tauri::command]
 async fn install_update(app: AppHandle, state: State<'_, AppState>, version: String) -> R<()> {
     use tauri_plugin_updater::UpdaterExt;
-    // Il riavvio interromperebbe un import o un export a metà.
+    // The restart would interrupt an import or an export midway.
     if state.job_running() {
         return Err(tr!(UpdateBusy).into());
     }
@@ -1264,12 +1300,12 @@ async fn install_update(app: AppHandle, state: State<'_, AppState>, version: Str
     else {
         return Err(tr!(NoUpdate).into());
     };
-    // Solo la versione che l'utente ha visto e approvato.
+    // Only the version the user saw and approved.
     if up.version != version {
         return Err(tr!(UpdateChanged, version = up.version));
     }
-    // Il download: tempo massimo largo (connessione e blocchi fermi hanno
-    // i loro, vedi `configure_client`).
+    // The download: generous timeout (connection and stalled chunks have
+    // their own, see `configure_client`).
     up.timeout = Some(UPDATE_DOWNLOAD_TIMEOUT);
     let a = app.clone();
     let mut got = 0u64;
@@ -1290,9 +1326,9 @@ async fn install_update(app: AppHandle, state: State<'_, AppState>, version: Str
     {
         return Err(tr!(UpdateBusy).into());
     }
-    // Il riavvio (o l'installatore) può terminare il processo senza `Drop`:
-    // analisi dei volti fermata, libreria tolta dallo stato e chiusa con la
-    // sessione dopo che tutti l'hanno lasciata.
+    // The restart (or the installer) can terminate the process without
+    // `Drop`: face analysis stopped, library removed from the state and
+    // closed with its session after everyone has released it.
     state.faces_cancel.store(true, Ordering::SeqCst);
     state.jobs.cancel_all();
     let root = state.lib_opt().map(|l| l.root.clone());
@@ -1303,12 +1339,12 @@ async fn install_update(app: AppHandle, state: State<'_, AppState>, version: Str
     .await
     .map_err(e)?;
     if !closed {
-        // Qualcuno la usa ancora: `close_lib` l'ha già riaperta al suo posto.
+        // Someone still uses it: `close_lib` has already reopened it in place.
         return Err(tr!(UpdateBusy).into());
     }
     if let Err(err) = up.install(bytes) {
-        // Niente aggiornamento: la libreria torna aperta come prima, con la
-        // sua manutenzione.
+        // No update: the library is open again as before, with its
+        // maintenance.
         if let Some(root) = root {
             let reopened = tauri::async_runtime::spawn_blocking(move || Library::open(&root))
                 .await
@@ -1333,8 +1369,8 @@ fn cancel_import(state: State<'_, AppState>) {
     state.cancel.store(true, Ordering::SeqCst);
 }
 
-/// Esegue un export (uno alla volta, ognuno con il suo annullamento);
-/// l'avanzamento arriva come evento "export-progress".
+/// Runs an export (one at a time, each with its own cancellation); progress
+/// arrives as the "export-progress" event.
 async fn run_export(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -1356,7 +1392,7 @@ async fn run_export(
     .await
 }
 
-/// Export degli elementi scelti, con opzioni.
+/// Export of the selected items, with options.
 #[tauri::command]
 async fn export(
     app: AppHandle,
@@ -1371,9 +1407,9 @@ async fn export(
     .await
 }
 
-/// Esporta tutta la libreria (tranne il cestino, nascosti compresi):
-/// originali identici in cartelle anno/mese, con XMP, data dei file, video
-/// delle Live Photo e (con `edited`, predefinito) le versioni modificate.
+/// Exports the whole library (except the trash, hidden included): identical
+/// originals in year/month folders, with XMP, file dates, Live Photo videos
+/// and (with `edited`, the default) the edited versions.
 #[tauri::command]
 async fn export_library(
     app: AppHandle,
@@ -1390,39 +1426,34 @@ async fn export_library(
 
 #[tauri::command]
 fn cancel_export(state: State<'_, AppState>) {
-    if let Some(c) = state
-        .export_job
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .as_ref()
-    {
+    if let Some(c) = state.export_job.lock_ok().as_ref() {
         c.store(true, Ordering::SeqCst);
     }
 }
 
 #[derive(Serialize)]
 struct RebuildReport {
-    /// Originali controllati.
+    /// Originals checked.
     checked: usize,
-    /// Nomi dei file degli originali rovinati (al massimo `REPORT_NAMES`).
+    /// File names of the damaged originals (at most `REPORT_NAMES`).
     bad: Vec<String>,
-    /// Quanti sono in tutto.
+    /// How many in total.
     bad_count: usize,
-    /// Nomi dei file degli originali che non si sono potuti leggere (al
-    /// massimo `REPORT_NAMES`).
+    /// File names of the originals that could not be read (at most
+    /// `REPORT_NAMES`).
     unreadable: Vec<String>,
-    /// Quanti sono in tutto.
+    /// How many in total.
     unreadable_count: usize,
-    /// Registro completo della verifica (`None` se non si è potuto scrivere).
+    /// Full verification log (`None` if it could not be written).
     log_file: Option<String>,
-    /// Il catalogo non si è potuto aggiornare con l'esito (messaggio).
+    /// The catalog could not be updated with the outcome (message).
     mark_error: Option<String>,
-    /// Il registro della verifica non si è potuto scrivere (messaggio).
+    /// The verification log could not be written (message).
     log_error: Option<String>,
     cancelled: bool,
 }
 
-/// Nomi mandati all'interfaccia per tipo: l'elenco completo è nel registro.
+/// Names sent to the UI per kind: the full list is in the log.
 const REPORT_NAMES: usize = 500;
 
 #[derive(Serialize, Clone)]
@@ -1433,10 +1464,10 @@ struct RebuildProgress {
     total: usize,
 }
 
-/// Verifica completa: rilegge tutti gli originali e, con `regenerate`,
-/// rigenera tutte le cache (miniature, anteprime, copie di lavoro) senza
-/// svuotarle prima. Avanzamento con l'evento "rebuild-progress"; si ferma
-/// con `cancel_rebuild`. Il registro completo va in `logs/`.
+/// Full verification: rereads all originals and, with `regenerate`,
+/// regenerates all caches (thumbnails, previews, working copies) without
+/// emptying them first. Progress via the "rebuild-progress" event; stopped
+/// with `cancel_rebuild`. The full log goes into `logs/`.
 #[tauri::command]
 async fn rebuild_library(
     app: AppHandle,
@@ -1452,26 +1483,27 @@ async fn rebuild_library(
     let cancel = state.rebuild_cancel.clone();
     cancel.store(false, Ordering::SeqCst);
     blocking(move || {
-        let last =
-            std::sync::Mutex::new(std::time::Instant::now() - std::time::Duration::from_secs(1));
+        // `None`: the first event goes out at once. (Subtracting from
+        // `Instant::now()` can panic on a freshly booted machine.)
+        let last = std::sync::Mutex::new(None::<std::time::Instant>);
         let emit = |phase: photocore::library::RebuildPhase, done: usize, total: usize| {
-            // Al massimo un evento ogni 100 ms (più l'ultimo di ogni fase).
-            let mut l = last.lock().unwrap_or_else(|p| p.into_inner());
-            if done < total && done > 0 && l.elapsed().as_millis() < 100 {
+            // At most one event every 100 ms (plus the last of each phase).
+            let mut l = last.lock_ok();
+            if done < total && done > 0 && l.is_some_and(|l| l.elapsed().as_millis() < 100) {
                 return;
             }
-            *l = std::time::Instant::now();
+            *l = Some(std::time::Instant::now());
             let phase = match phase {
                 photocore::library::RebuildPhase::Verify => "verify",
                 photocore::library::RebuildPhase::Caches => "caches",
             };
             let _ = app.emit("rebuild-progress", RebuildProgress { phase, done, total });
         };
-        // La verifica ha già scritto il registro.
+        // The verification has already written the log.
         let rep = lib.rebuild(&cancel, regenerate, &emit)?;
-        // Nomi dei file, non codici: è quello che l'utente può riconoscere.
-        // Se il catalogo non dà il nome, l'inizio dell'hash: il resoconto
-        // non si perde per questo.
+        // File names, not codes: that is what the user can recognize. If the
+        // catalog does not give the name, the start of the hash: the report
+        // is not lost because of it.
         let db = lib.reader();
         let name = |h: &str| {
             db.name_for_hash(h)
@@ -1520,15 +1552,15 @@ async fn open_in_editor(state: State<'_, AppState>, id: i64, editor: String) -> 
     blocking(move || editors::open(&lib, id, &editor)).await
 }
 
-/// Lingua dell'interfaccia, dalle preferenze del sistema: la prima lingua
-/// preferita che PhotoApp supporta (come fa macOS per le parti dell'app
-/// fornite dal sistema), altrimenti l'inglese. Su macOS vale anche la lingua
-/// scelta per la singola app nelle Impostazioni di Sistema.
+/// UI language, from the system preferences: the first preferred language
+/// PhotoApp supports (as macOS does for the parts of the app provided by the
+/// system), otherwise English. On macOS the language chosen for the single
+/// app in System Settings applies too.
 fn detect_lang() -> Lang {
     Lang::pick(sys_locale::get_locales())
 }
 
-/// Codice della lingua dell'interfaccia: "en", "it", "fr", "de", "es", "pt", "uk" o "ru".
+/// UI language code: "en", "it", "fr", "de", "es", "pt", "uk" or "ru".
 #[tauri::command]
 fn app_lang() -> &'static str {
     i18n::lang().code()
@@ -1538,14 +1570,11 @@ fn app_lang() -> &'static str {
 pub fn run() {
     photocore::logging::init();
     i18n::set_lang(detect_lang());
-    // TLS per i download (aggiornamenti e modelli dei volti): lo stesso
-    // fornitore che usa il plugin degli aggiornamenti.
-    #[allow(deprecated)]
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    // TLS for downloads (updates and face models) and S3 backups.
+    photobackup::s3::install_crypto();
     let builder = tauri::Builder::default();
-    // Barra dei menu nativa con le voci nella lingua dell'interfaccia (quella
-    // predefinita di Tauri è solo in inglese). Le voci dell'app arrivano
-    // all'interfaccia come "menu-action" con il loro id.
+    // Native menu bar with items in the UI language (Tauri's default one is
+    // English only). App items reach the UI as "menu-action" with their id.
     let builder = builder.menu(menu::build).on_menu_event(|app, event| {
         let id = event.id().as_ref();
         if id == menu::QUIT {
@@ -1555,8 +1584,9 @@ pub fn run() {
         }
     });
     builder
-        // Una sola istanza: due finestre sulla stessa libreria si darebbero
-        // fastidio. Riaprendo l'app si porta in primo piano quella già aperta.
+        // Single instance: two windows on the same library would get in each
+        // other's way. Reopening the app brings the already open one to the
+        // front.
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             if let Some(w) = app.get_webview_window("main") {
@@ -1584,20 +1614,20 @@ pub fn run() {
         })
         .register_asynchronous_uri_scheme_protocol("media", |ctx, req, responder| {
             let app = ctx.app_handle().clone();
-            // Le richieste più recenti per prime (vedi media::submit).
+            // Most recent requests first (see media::submit).
             media::submit(move || responder.respond(media::handle(&app, &req)));
         })
         .setup(|app| {
-            // Registro anche su file (ruota da solo), per capire i problemi
-            // di chi non avvia l'app da un terminale.
+            // Log to file too (rotates by itself), to understand problems of
+            // users who do not start the app from a terminal.
             if let Ok(dir) = app.path().app_log_dir() {
                 if let Err(err) = photocore::logging::log_to_dir(&dir) {
-                    log::warn!("registro su file non disponibile: {err}");
+                    log::warn!("file log not available: {err}");
                 }
             }
             migrate_config(app.handle());
             backup::start(app.handle());
-            // Riapre l'ultima libreria usata, se raggiungibile (es. disco esterno collegato).
+            // Reopens the last used library, if reachable (e.g. external disk plugged in).
             if let Some(path) = load_config(app.handle()).library {
                 if path.join("library.db").exists() {
                     let state = app.state::<AppState>();
@@ -1608,20 +1638,19 @@ pub fn run() {
                                 maintenance(app.handle(), l);
                             }
                         }
-                        // Il motivo vero (catalogo rovinato, in uso altrove…),
-                        // non un generico "non raggiungibile".
+                        // The real reason (damaged catalog, in use elsewhere…),
+                        // not a generic "unreachable".
                         Err(err) => {
-                            log::warn!("{}: libreria non aperta: {err:#}", path.display());
-                            *state.open_error.lock().unwrap_or_else(|p| p.into_inner()) =
-                                Some(open_error_of(&err));
+                            log::warn!("{}: library not opened: {err:#}", path.display());
+                            *state.open_error.lock_ok() = Some(open_error_of(&err));
                         }
                     }
                 }
             }
             Ok(())
         })
-        // Uscita (finestra chiusa o Esci) durante un import, un export o una
-        // verifica: prima si chiede conferma all'interfaccia.
+        // Quit (window closed or Quit) during an import, an export or a
+        // verification: the UI is asked for confirmation first.
         .on_window_event(|w, ev| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = ev {
                 let state = w.state::<AppState>();
@@ -1673,6 +1702,9 @@ pub fn run() {
             purge,
             empty_trash,
             set_adjustments,
+            auto_adjust,
+            auto_adjust_many,
+            cancel_auto_adjust,
             set_location,
             import_folder,
             import_apple,
@@ -1716,9 +1748,9 @@ pub fn run() {
             geocode::geocode
         ])
         .build(tauri::generate_context!())
-        .expect("errore all'avvio di PhotoApp")
+        .expect("error while starting PhotoApp")
         .run(|app, ev| match ev {
-            // Ultima finestra chiusa con un lavoro in corso: come sopra.
+            // Last window closed with a job running: as above.
             tauri::RunEvent::ExitRequested {
                 api, code: None, ..
             } => {
@@ -1728,13 +1760,13 @@ pub fn run() {
                     let _ = app.emit("quit-requested", ());
                 }
             }
-            // All'uscita il processo può terminare senza `Drop` della
-            // libreria: la sessione si chiude qui (altrimenti alla prossima
-            // apertura risulterebbe interrotta, con un backup in più).
+            // On quit the process can terminate without the library's
+            // `Drop`: the session is closed here (otherwise at the next
+            // opening it would appear interrupted, with an extra backup).
             tauri::RunEvent::Exit => {
                 let state = app.state::<AppState>();
-                // Prima si ferma l'analisi dei volti: non deve scrivere dopo
-                // la chiusura della sessione.
+                // Stop the face analysis first: it must not write after the
+                // session is closed.
                 state.faces_cancel.store(true, Ordering::SeqCst);
                 state.jobs.cancel_all();
                 if let Some(l) = state.lib_opt() {
@@ -1746,11 +1778,11 @@ pub fn run() {
         });
 }
 
-/// Chiude l'istanza sostituita da una nuova aperta su `new_root`. Se è la
-/// stessa cartella (riapertura dal benvenuto, "Riprova" dopo un disco
-/// scollegato, riapertura dopo un aggiornamento) la si lascia andare: chi
-/// la tiene ancora non deve chiudere, alla fine, la sessione del catalogo
-/// che ora è di quella nuova.
+/// Closes the instance replaced by a new one opened on `new_root`. If it is
+/// the same folder (reopening from the welcome screen, "Retry" after an
+/// unplugged disk, reopening after an update) it is let go: whoever still
+/// holds it must not, in the end, close the catalog session that now belongs
+/// to the new one.
 fn retire(old: &Library, new_root: &std::path::Path) {
     if same_folder(&old.root, new_root) {
         old.abandon();
@@ -1759,7 +1791,7 @@ fn retire(old: &Library, new_root: &std::path::Path) {
     }
 }
 
-/// Stessa cartella, anche scritta in modo diverso (collegamenti, `..`).
+/// Same folder, even if written differently (links, `..`).
 fn same_folder(a: &std::path::Path, b: &std::path::Path) -> bool {
     a == b
         || matches!(
@@ -1772,9 +1804,8 @@ fn same_folder(a: &std::path::Path, b: &std::path::Path) -> bool {
 mod tests {
     use super::*;
 
-    /// Una libreria sostituita da una nuova istanza sulla stessa cartella,
-    /// chiusa più tardi da chi la teneva ancora, non chiude la sessione
-    /// della nuova.
+    /// A library replaced by a new instance on the same folder, closed later
+    /// by whoever still held it, does not close the new one's session.
     #[test]
     fn replaced_instance_on_the_same_root_leaves_the_session_alone() {
         let dir = tempfile::tempdir().unwrap();
@@ -1787,10 +1818,10 @@ mod tests {
         assert_eq!(
             new.reader().meta_get("session_open").unwrap().as_deref(),
             Some("1"),
-            "la sessione resta aperta"
+            "the session stays open"
         );
-        // Un'altra cartella: la vecchia si chiude soltanto (e alla fine
-        // chiude la sua sessione).
+        // Another folder: the old one is just closed (and in the end closes
+        // its own session).
         let other_root = dir.path().join("M.photoapp");
         let other = Library::open(&other_root).unwrap();
         retire(&other, &new.root);
@@ -1800,19 +1831,19 @@ mod tests {
         assert_eq!(
             db.meta_get("session_open").unwrap().as_deref(),
             Some("0"),
-            "sessione chiusa bene"
+            "session closed cleanly"
         );
     }
 
     #[test]
     fn explorer_gets_plain_paths() {
         assert_eq!(
-            explorer_path(std::path::Path::new(r"\\?\C:\Foto\L.photoapp\logs\a.txt")),
-            r"C:\Foto\L.photoapp\logs\a.txt"
+            explorer_path(std::path::Path::new(r"\\?\C:\Photos\L.photoapp\logs\a.txt")),
+            r"C:\Photos\L.photoapp\logs\a.txt"
         );
         assert_eq!(
-            explorer_path(std::path::Path::new(r"\\?\UNC\nas\foto\a.txt")),
-            r"\\nas\foto\a.txt"
+            explorer_path(std::path::Path::new(r"\\?\UNC\nas\photos\a.txt")),
+            r"\\nas\photos\a.txt"
         );
         assert_eq!(
             explorer_path(std::path::Path::new("/Users/a/b.txt")),
@@ -1824,33 +1855,33 @@ mod tests {
     fn explorer_selects_paths_with_spaces() {
         assert_eq!(
             explorer_select_arg(std::path::Path::new(
-                r"\\?\C:\Le mie foto\L.photoapp\logs\a b.txt"
+                r"\\?\C:\My Photos\L.photoapp\logs\a b.txt"
             )),
-            r#"/select,"C:\Le mie foto\L.photoapp\logs\a b.txt""#
+            r#"/select,"C:\My Photos\L.photoapp\logs\a b.txt""#
         );
     }
 
     #[test]
     fn restore_and_open_errors_only_for_the_configured_library() {
-        let cfg = std::path::Path::new("/Foto/L.photoapp");
-        assert!(is_configured(Some(cfg), "/Foto/L.photoapp"));
-        assert!(!is_configured(Some(cfg), "/Foto/Altra.photoapp"));
-        assert!(!is_configured(None, "/Foto/L.photoapp"));
-        // "Riprova" sulla libreria che non si apre: il motivo resta.
+        let cfg = std::path::Path::new("/Photos/L.photoapp");
+        assert!(is_configured(Some(cfg), "/Photos/L.photoapp"));
+        assert!(!is_configured(Some(cfg), "/Photos/Other.photoapp"));
+        assert!(!is_configured(None, "/Photos/L.photoapp"));
+        // "Retry" on the library that does not open: the reason stays.
         assert!(records_open_error(false, Some(cfg), cfg));
-        // Una libreria aperta, o un'altra cartella: nessun ricordo.
+        // A library open, or another folder: nothing remembered.
         assert!(!records_open_error(true, Some(cfg), cfg));
         assert!(!records_open_error(
             false,
             Some(cfg),
-            std::path::Path::new("/Altrove")
+            std::path::Path::new("/Elsewhere")
         ));
         assert!(!records_open_error(false, None, cfg));
         let (msg, kind) = open_error_of(&photocore::error::coded(
             photocore::error::ErrorKind::Locked,
-            "in uso",
+            "in use",
         ));
-        assert_eq!((msg.as_str(), kind), ("in uso", Some("locked")));
+        assert_eq!((msg.as_str(), kind), ("in use", Some("locked")));
     }
 
     #[test]

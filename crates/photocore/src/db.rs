@@ -1,6 +1,7 @@
-//! Catalogo SQLite: metadati, album (solo riferimenti), mappatura sorgenti.
+//! SQLite catalog: metadata, albums (references only), source mapping.
 
 use crate::store::{is_valid_hash, Codec, Damage, KnownBlob};
+use crate::sync::MutexExt;
 use crate::tr;
 use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -31,8 +32,8 @@ CREATE TABLE IF NOT EXISTS assets (
     width         INTEGER,
     height        INTEGER,
     orientation   INTEGER,
-    taken_at      INTEGER NOT NULL,           -- secondi, ora locale "naive"
-    tz_offset     INTEGER,                    -- secondi rispetto a UTC, se noto
+    taken_at      INTEGER NOT NULL,           -- seconds, "naive" local time
+    tz_offset     INTEGER,                    -- seconds from UTC, if known
     lat           REAL,
     lon           REAL,
     make          TEXT,
@@ -45,11 +46,11 @@ CREATE TABLE IF NOT EXISTS assets (
     imported_at   INTEGER NOT NULL,
     title         TEXT,
     caption       TEXT,
-    live_video_id INTEGER REFERENCES assets(id),   -- Live Photo: foto -> clip
-    is_component  INTEGER NOT NULL DEFAULT 0,      -- clip di Live Photo, non in griglia
-    edited_hash   TEXT REFERENCES blobs(hash),     -- versione modificata importata
+    live_video_id INTEGER REFERENCES assets(id),   -- Live Photo: photo -> clip
+    is_component  INTEGER NOT NULL DEFAULT 0,      -- Live Photo clip, not in the grid
+    edited_hash   TEXT REFERENCES blobs(hash),     -- imported edited version
     edited_ext    TEXT,
-    adjustments   TEXT                             -- modifiche non distruttive (JSON)
+    adjustments   TEXT                             -- non-destructive edits (JSON)
 );
 CREATE INDEX IF NOT EXISTS assets_taken ON assets(taken_at DESC);
 CREATE INDEX IF NOT EXISTS assets_geo ON assets(lat, lon) WHERE lat IS NOT NULL;
@@ -72,7 +73,7 @@ CREATE TABLE IF NOT EXISTS album_assets (
 );
 CREATE INDEX IF NOT EXISTS album_assets_asset ON album_assets(asset_id);
 
--- Elementi di Apple Foto eliminati definitivamente: un nuovo import non li riporta.
+-- Apple Photos items deleted permanently: a new import does not bring them back.
 CREATE TABLE IF NOT EXISTS tombstones (
     source    TEXT NOT NULL,
     source_id TEXT NOT NULL,
@@ -86,27 +87,27 @@ CREATE TABLE IF NOT EXISTS source_map (
     PRIMARY KEY (source, source_id)
 );
 
--- Originali che l'ultima verifica ha trovato rovinati ('corrupt': il
--- contenuto non torna) o illeggibili ('unreadable': errore del disco, disco
--- scollegato): un nuovo import dalla sorgente li ricontrolla e, se serve, li
--- riscrive. (Tabelle aggiunte senza cambiare versione: le versioni
--- precedenti le ignorano.) Nessun vincolo sui valori di `kind`: una versione
--- futura potrebbe aggiungerne; quelli sconosciuti si leggono come
--- illeggibili (vedi `Damage::parse`).
+-- Originals the last verification found damaged ('corrupt': the content
+-- does not match) or unreadable ('unreadable': disk error, disk
+-- disconnected): a new import from the source checks them again and, if
+-- needed, rewrites them. (Tables added without changing the version: older
+-- versions ignore them.) No constraint on the values of `kind`: a future
+-- version may add some; unknown ones are read as unreadable (see
+-- `Damage::parse_or_unreadable`).
 CREATE TABLE IF NOT EXISTS damaged (
     hash     TEXT PRIMARY KEY,
     kind     TEXT NOT NULL DEFAULT 'corrupt',
     found_at INTEGER NOT NULL
 ) WITHOUT ROWID;
 
--- Originali eliminati dal catalogo il cui file non si è potuto cancellare
--- (Windows: file aperto da un altro programma): si riprova all'apertura.
+-- Originals removed from the catalog whose file could not be deleted
+-- (Windows: file open in another program): retried on opening.
 CREATE TABLE IF NOT EXISTS pending_deletes (
     hash TEXT PRIMARY KEY
 ) WITHOUT ROWID;
 "#;
 
-/// Dati di un nuovo asset da inserire.
+/// Data for a new asset to insert.
 #[derive(Debug, Clone, Default)]
 pub struct NewAsset {
     pub hash: String,
@@ -135,7 +136,7 @@ pub struct NewAsset {
     pub screenshot: bool,
 }
 
-/// Dati di scatto letti dal file (anche a posteriori, per i cataloghi vecchi).
+/// Shooting data read from the file (also after the fact, for old catalogs).
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct ShotInfo {
     pub iso: Option<u32>,
@@ -144,7 +145,7 @@ pub struct ShotInfo {
     pub focal: Option<f64>,
 }
 
-/// Riga compatta per la griglia (serializzata come array per leggerezza).
+/// Compact row for the grid (serialized as an array to keep it light).
 #[derive(Debug, Clone, Serialize)]
 pub struct GridItem(
     pub i64,          // id
@@ -154,18 +155,18 @@ pub struct GridItem(
     pub &'static str, // kind
     pub bool,         // favorite
     pub bool,         // live photo
-    pub u32,          // versione delle regolazioni (per invalidare le miniature)
+    pub u32,          // adjustments version (to invalidate thumbnails)
 );
 
-/// Byte per elemento nella forma binaria della griglia (vedi [`grid_bytes`]).
+/// Bytes per item in the binary form of the grid (see [`grid_bytes`]).
 pub const GRID_RECORD: usize = 16;
 
-/// Griglia in forma binaria per l'interfaccia: 16 byte per elemento,
-/// little-endian, senza intestazione. 0: f64 data di scatto (secondi);
-/// 8: u32 id; 12: u16 versione delle regolazioni; 14: u8 flag (bit 0-1
-/// tipo: 0 foto, 1 RAW, 2 video; bit 2 preferito; bit 3 Live Photo); 15: 0.
-/// Decine di migliaia di elementi passano così in pochi centinaia di KB,
-/// senza JSON da costruire e da leggere.
+/// Grid in binary form for the UI: 16 bytes per item,
+/// little-endian, no header. 0: f64 capture date (seconds);
+/// 8: u32 id; 12: u16 adjustments version; 14: u8 flags (bits 0-1
+/// kind: 0 photo, 1 RAW, 2 video; bit 2 favorite; bit 3 Live Photo); 15: 0.
+/// Tens of thousands of items thus fit in a few hundred KB,
+/// with no JSON to build and parse.
 pub fn grid_bytes(items: &[GridItem]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(items.len() * GRID_RECORD);
     for g in items {
@@ -179,12 +180,23 @@ pub fn grid_bytes(items: &[GridItem]) -> Result<Vec<u8>> {
         let flags = kind | (u8::from(g.5) << 2) | (u8::from(g.6) << 3);
         out.extend_from_slice(&(g.1 as f64).to_le_bytes());
         out.extend_from_slice(&id.to_le_bytes());
-        // La versione serve solo a invalidare la cache: basta che cambi.
+        // The version only serves to invalidate the cache: changing is enough.
         out.extend_from_slice(&(g.7 as u16).to_le_bytes());
         out.push(flags);
         out.push(0);
     }
     Ok(out)
+}
+
+/// Saved adjustments of an item with their version, for a write that
+/// succeeds only if nobody changed them in the meantime.
+#[derive(Debug, Clone)]
+pub struct AdjState {
+    /// The editor's JSON, `None` if there are none.
+    pub json: Option<String>,
+    /// `adj_ver`: grows at every change of the adjustments.
+    pub ver: i64,
+    pub trashed: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -221,9 +233,9 @@ pub struct AssetDetail {
     pub hidden: bool,
     pub screenshot: bool,
     pub shot: ShotInfo,
-    /// I dati di scatto sono già stati letti dal file.
+    /// Shooting data has already been read from the file.
     pub exif_read: bool,
-    /// Esiste una versione modificata in Apple Foto (anche se ora si mostra l'originale).
+    /// An edited version exists in Apple Photos (even if the original is shown now).
     pub has_apple_edit: bool,
 }
 
@@ -238,14 +250,14 @@ pub struct Album {
     pub sort: AlbumSort,
 }
 
-/// Ordine delle foto in un album.
+/// Order of the photos in an album.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AlbumSort {
-    /// Più recenti in cima, come il resto dell'app.
+    /// Most recent first, like the rest of the app.
     Newest,
     Oldest,
-    /// Ordine scelto dall'utente (o quello di Apple Foto all'import).
+    /// Order chosen by the user (or Apple Photos' order at import).
     Manual,
 }
 
@@ -277,7 +289,7 @@ pub struct Stats {
     pub geotagged: i64,
 }
 
-/// Filtro per la griglia.
+/// Filter for the grid.
 #[derive(Debug, Clone, Copy)]
 pub enum Filter {
     All,
@@ -291,41 +303,41 @@ pub enum Filter {
     Person(i64),
 }
 
-/// Una persona riconosciuta (con o senza nome).
+/// A recognized person (with or without a name).
 #[derive(Debug, Clone, Serialize)]
 pub struct Person {
     pub id: i64,
     pub name: Option<String>,
-    /// Foto in cui compare (visibili).
+    /// Photos they appear in (visible).
     pub count: i64,
-    /// Volto da usare come immagine.
+    /// Face to use as the image.
     pub face: i64,
 }
 
-/// Un volto in una foto, per il visualizzatore.
+/// A face in a photo, for the viewer.
 #[derive(Debug, Clone, Serialize)]
 pub struct FaceInfo {
     pub id: i64,
-    /// x, y, larghezza, altezza in frazioni dell'immagine.
+    /// x, y, width, height as fractions of the image.
     pub rect: [f64; 4],
     pub person_id: Option<i64>,
     pub name: Option<String>,
 }
 
-/// Volto da raggruppare: (id, persona, scelta manuale, vettore).
+/// Face to cluster: (id, person, manual choice, vector).
 #[cfg(test)]
 pub type FaceVec = (i64, Option<i64>, bool, Vec<f32>);
 
 pub struct Db {
     pub(crate) conn: Connection,
-    /// Modifiche fatte dall'utente a persone e volti da questa connessione
-    /// (nomi, unioni, correzioni): l'analisi dei volti rifà il raggruppamento
-    /// completo solo se nel frattempo ne è avvenuta qualcuna.
+    /// Changes made by the user to people and faces from this connection
+    /// (names, merges, corrections): face analysis redoes the full clustering
+    /// only if any of them happened in the meantime.
     person_edits: std::cell::Cell<u64>,
 }
 
-/// Riga della griglia (colonne nell'ordine di `GRID_COLS`), senza allocare
-/// una stringa per il tipo a ogni riga.
+/// Grid row (columns in the order of `GRID_COLS`), without allocating
+/// a string for the kind on every row.
 fn grid_row(r: &rusqlite::Row) -> rusqlite::Result<GridItem> {
     let kind = crate::meta::Kind::parse(r.get_ref(4)?.as_str().unwrap_or("image")).as_str();
     Ok(GridItem(
@@ -340,46 +352,46 @@ fn grid_row(r: &rusqlite::Row) -> rusqlite::Result<GridItem> {
     ))
 }
 
-/// Colonne lette da [`grid_row`].
+/// Columns read by [`grid_row`].
 const GRID_COLS: &str = "a.id, a.taken_at, COALESCE(a.width,0), COALESCE(a.height,0), a.kind,
                          a.favorite, a.live_video_id IS NOT NULL, a.adj_ver";
 
-/// Blob liberato da un purge: (hash, byte occupati sul disco).
+/// Blob freed by a purge: (hash, bytes used on disk).
 pub type FreedBlob = (String, u64);
 
-/// Esito di un'eliminazione definitiva nel catalogo: i file collegati vanno
-/// poi cancellati dal chiamante.
+/// Outcome of a permanent deletion in the catalog: the linked files must
+/// then be deleted by the caller.
 #[derive(Debug, Default)]
 pub struct Purged {
-    /// Elementi scelti ed eliminati (non le parti collegate).
+    /// Items chosen and deleted (not the linked parts).
     pub ids: Vec<i64>,
-    /// Blob non più usati da nessuno.
+    /// Blobs no longer used by anyone.
     pub freed: Vec<FreedBlob>,
-    /// Volti eliminati con gli elementi, con il loro vettore (ritagli in
-    /// cache da cancellare, raggruppamento in memoria da aggiornare).
+    /// Faces deleted with the items, with their vector (cached crops to
+    /// delete, in-memory clustering to update).
     pub faces: Vec<RemovedFace>,
 }
 
-/// Fotografia del catalogo per ricostruire il raggruppamento dei volti
-/// (vedi [`Db::face_cluster_snapshot`]).
+/// Snapshot of the catalog to rebuild the face clustering
+/// (see [`Db::face_cluster_snapshot`]).
 pub struct FaceClusterSnapshot {
     pub sums: Vec<(i64, Vec<f32>)>,
     pub unassigned: Vec<(i64, Vec<f32>)>,
-    /// Volti contati in `sums` o in `unassigned`.
+    /// Faces counted in `sums` or in `unassigned`.
     pub ids: std::collections::HashSet<i64>,
 }
 
-/// Volto tolto dal catalogo.
+/// Face removed from the catalog.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RemovedFace {
     pub id: i64,
-    /// Persona a cui apparteneva: il suo vettore esce dal centro di quella
-    /// persona nel raggruppamento in memoria.
+    /// Person it belonged to: its vector leaves that person's center
+    /// in the in-memory clustering.
     pub person: Option<i64>,
     pub embedding: Vec<f32>,
 }
 
-/// Legge un volto eliminato da una riga `id, embedding, person_id`.
+/// Reads a deleted face from an `id, embedding, person_id` row.
 fn removed_face(r: &rusqlite::Row) -> rusqlite::Result<RemovedFace> {
     Ok(RemovedFace {
         id: r.get(0)?,
@@ -388,26 +400,26 @@ fn removed_face(r: &rusqlite::Row) -> rusqlite::Result<RemovedFace> {
     })
 }
 
-/// Chiave in `meta` del contatore delle cache dell'interfaccia.
+/// Key in `meta` of the UI cache counter.
 const CACHE_GEN: &str = "cache_gen";
 
-/// Memoria mappata per le letture del catalogo (solo sul disco di sistema).
+/// Memory-mapped I/O for catalog reads (only on the system disk).
 const MMAP_SIZE: i64 = 268_435_456;
 
-/// Cache delle pagine per connessione, in KiB (valore negativo di SQLite):
-/// 32 MB in generale (sul disco di sistema c'è anche la memoria mappata) e
-/// per ognuno dei lettori; 128 MB solo per la connessione di scrittura fuori
-/// dal disco di sistema, dove ogni pagina non in cache è una lettura dal
-/// disco (con tre lettori, 128 MB ciascuno sarebbe mezzo GB).
+/// Page cache per connection, in KiB (negative SQLite value):
+/// 32 MB in general (on the system disk there is also the memory map) and
+/// for each reader; 128 MB only for the write connection off the
+/// system disk, where every page not in cache is a disk read (with three
+/// readers, 128 MB each would be half a GB).
 const CACHE_KIB_BOOT: i64 = 32_768;
 const CACHE_KIB_OTHER: i64 = 131_072;
 const CACHE_KIB_READER: i64 = 32_768;
 
-/// Versione del formato del catalogo che questa build sa gestire.
+/// Catalog format version this build can handle.
 pub const SCHEMA_VERSION: i64 = 5;
 
-/// Nomi di file tipici degli screenshot (macOS, iOS, Windows, Android, in
-/// varie lingue). Confronto senza maiuscole.
+/// Typical screenshot file names (macOS, iOS, Windows, Android, in
+/// various languages). Case-insensitive comparison.
 pub const SCREENSHOT_PREFIXES: &[&str] = &[
     "screenshot",
     "screen shot",
@@ -420,7 +432,7 @@ pub const SCREENSHOT_PREFIXES: &[&str] = &[
     "skärmavbild",
 ];
 
-/// Riconoscimento degli screenshot da nome, formato e assenza di fotocamera.
+/// Screenshot detection from name, format and absence of a camera.
 pub fn looks_like_screenshot(
     filename: &str,
     ext: &str,
@@ -433,10 +445,10 @@ pub fn looks_like_screenshot(
         || (ext == "png" && make.is_none())
 }
 
-/// Aggiornamenti del catalogo, uno per versione: l'indice `i` porta dalla
-/// versione `i + 1` alla `i + 2`. Si aggiungono solo in fondo, mai modificati.
+/// Catalog upgrades, one per version: index `i` goes from
+/// version `i + 1` to `i + 2`. Only appended at the end, never modified.
 const MIGRATIONS: &[&str] = &[
-    // v2: dati di scatto, screenshot, ricerca a testo libero.
+    // v2: shooting data, screenshots, free-text search.
     r#"
     ALTER TABLE assets ADD COLUMN iso INTEGER;
     ALTER TABLE assets ADD COLUMN exposure REAL;
@@ -478,7 +490,7 @@ const MIGRATIONS: &[&str] = &[
     END;
     CREATE INDEX IF NOT EXISTS assets_screenshot ON assets(taken_at DESC) WHERE screenshot = 1;
     "#,
-    // v3: volti e persone.
+    // v3: faces and people.
     r#"
     CREATE TABLE persons (
         id         INTEGER PRIMARY KEY,
@@ -487,48 +499,49 @@ const MIGRATIONS: &[&str] = &[
         created_at INTEGER NOT NULL
     );
     CREATE TABLE faces (
-        -- AUTOINCREMENT: gli id non si riusano (i ritagli in cache sono per id).
+        -- AUTOINCREMENT: ids are not reused (cached crops are keyed by id).
         id        INTEGER PRIMARY KEY AUTOINCREMENT,
         asset_id  INTEGER NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
         x REAL NOT NULL, y REAL NOT NULL, w REAL NOT NULL, h REAL NOT NULL,
         score     REAL NOT NULL,
         embedding BLOB NOT NULL,
         person_id INTEGER REFERENCES persons(id) ON DELETE SET NULL,
-        -- 1 = scelta fatta dall'utente: il raggruppamento automatico non la tocca.
+        -- 1 = choice made by the user: automatic grouping does not touch it.
         manual    INTEGER NOT NULL DEFAULT 0
     );
     CREATE INDEX faces_asset ON faces(asset_id);
     CREATE INDEX faces_person ON faces(person_id);
     ALTER TABLE assets ADD COLUMN faces_ver INTEGER NOT NULL DEFAULT 0;
     "#,
-    // v4: indici per le operazioni lente su librerie grandi.
+    // v4: indexes for slow operations on large libraries.
     r#"
-    -- Eliminazione definitiva: ricerca delle parti collegate e delle sorgenti
-    -- (senza indice: ~400 ms per elemento, con: frazioni di millisecondo).
+    -- Permanent deletion: lookup of linked parts and of sources
+    -- (without an index each lookup scans the whole table).
     CREATE INDEX assets_live ON assets(live_video_id) WHERE live_video_id IS NOT NULL;
     CREATE INDEX assets_edited ON assets(edited_hash) WHERE edited_hash IS NOT NULL;
-    -- Foto da analizzare per i volti: stesso predicato di faces_pending/faces_progress.
-    -- (Per SQLite un indice parziale "copre" una query solo se anche le
-    -- colonne del suo filtro sono tra quelle dell'indice: vale per tutti.)
+    -- Photos to scan for faces: same predicate as faces_pending/faces_progress.
+    -- (SQLite uses a partial index only for queries whose WHERE implies
+    -- the index WHERE; the filter columns are also index columns, so the
+    -- queries are answered from the index alone.)
     CREATE INDEX assets_faces_todo ON assets(faces_ver, taken_at DESC, kind, trashed_at, is_component, screenshot)
         WHERE kind != 'video' AND is_component = 0 AND trashed_at IS NULL AND screenshot = 0;
-    -- Persone: elenco, conteggi e volto di copertina senza leggere i vettori.
+    -- People: list, counts and cover face without reading the vectors.
     DROP INDEX IF EXISTS faces_person;
     CREATE INDEX faces_person_cov ON faces(person_id, asset_id, manual, score, w);
-    -- Viste filtrate: RAW, nascosti, cestino.
+    -- Filtered views: RAW, hidden, trash.
     CREATE INDEX assets_raw ON assets(taken_at DESC, id DESC, trashed_at, hidden) WHERE kind = 'raw';
     CREATE INDEX assets_hidden ON assets(taken_at DESC, id DESC) WHERE hidden = 1;
     CREATE INDEX assets_trash ON assets(trashed_at DESC) WHERE trashed_at IS NOT NULL;
-    -- Mappa: indice "coprente" con lo stesso filtro della query dei punti.
+    -- Map: "covering" index with the same filter as the points query.
     DROP INDEX IF EXISTS assets_geo;
     CREATE INDEX assets_geo ON assets(lat, lon, trashed_at, hidden, is_component)
         WHERE lat IS NOT NULL AND trashed_at IS NULL AND hidden = 0 AND is_component = 0;
-    -- Griglia principale: con trashed_at l'indice diventa davvero coprente.
+    -- Main grid: with trashed_at the index becomes truly covering.
     DROP INDEX IF EXISTS assets_grid;
     CREATE INDEX assets_grid ON assets(taken_at DESC, id DESC, width, height, kind,
         favorite, live_video_id, adj_ver, trashed_at, hidden, is_component) WHERE trashed_at IS NULL AND hidden=0 AND is_component=0;
-    -- Sorgenti ed eliminazioni ricordate: la chiave è già la riga, senza
-    -- rowid i testi (percorsi, UUID) non sono salvati due volte.
+    -- Sources and remembered deletions: the key is already the row; without
+    -- rowid the texts (paths, UUIDs) are not stored twice.
     CREATE TABLE tombstones_new (
         source    TEXT NOT NULL,
         source_id TEXT NOT NULL,
@@ -548,29 +561,29 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE source_map_new RENAME TO source_map;
     CREATE INDEX source_map_asset ON source_map(asset_id);
     "#,
-    // v5: struttura unica per tutte le funzioni della 0.1.6 (stelline e
-    // parole chiave, doppioni, album smart, annulla, ricordi e luoghi).
-    // Congelata dalla pubblicazione della 0.1.6: da lì le correzioni vanno
-    // in una v6, mai qui.
+    // v5: single schema for all 0.1.6 features (star ratings and
+    // keywords, duplicates, smart albums, undo, memories and places).
+    // Frozen since the 0.1.6 release: from then on fixes go
+    // into a v6, never here.
     r#"
-    -- Stelline (0 = nessuna, 1..5).
+    -- Stars (0 = none, 1..5).
     ALTER TABLE assets ADD COLUMN rating INTEGER NOT NULL DEFAULT 0 CHECK (rating BETWEEN 0 AND 5);
-    -- Impronte percettive a 64 bit (pHash e dHash) per i doppioni.
+    -- 64-bit perceptual fingerprints (pHash and dHash) for duplicates.
     ALTER TABLE assets ADD COLUMN phash INTEGER;
     ALTER TABLE assets ADD COLUMN dhash INTEGER;
-    -- Versione dell'analisi comune (pHash, luogo, ...) già fatta sulla foto.
+    -- Version of the common analysis (pHash, place, ...) already done on the photo.
     ALTER TABLE assets ADD COLUMN analysis_ver INTEGER NOT NULL DEFAULT 0;
-    -- Luogo dal gazetteer offline (id GeoNames) e paese (ISO 3166-1 alfa-2).
+    -- Place from the offline gazetteer (GeoNames id) and country (ISO 3166-1 alpha-2).
     ALTER TABLE assets ADD COLUMN place_id INTEGER;
     ALTER TABLE assets ADD COLUMN country TEXT;
-    -- Album smart: regole in JSON; NULL = album normale.
+    -- Smart albums: rules in JSON; NULL = regular album.
     ALTER TABLE albums ADD COLUMN rules TEXT CHECK (rules IS NULL OR json_valid(rules));
 
-    -- Parole chiave ad albero (come in Lightroom: "Luoghi|Italia|Roma"), al
-    -- massimo 8 livelli. A una foto si collegano solo le parole scelte: gli
-    -- antenati entrano da soli nella ricerca (vedi `keyword_chain`).
-    -- `name_key` è il nome in minuscolo calcolato dall'app (anche per lettere
-    -- non ASCII, che NOCASE non confronta): due fratelli non hanno lo stesso.
+    -- Hierarchical keywords (as in Lightroom: "Places|Italy|Rome"), at most
+    -- 8 levels. Only the chosen keywords are linked to a photo: the
+    -- ancestors enter the search by themselves (see `keyword_chain`).
+    -- `name_key` is the lowercase name computed by the app (also for non-ASCII
+    -- letters, which NOCASE does not compare): two siblings never share it.
     CREATE TABLE keywords (
         id         INTEGER PRIMARY KEY,
         name       TEXT NOT NULL,
@@ -589,7 +602,7 @@ const MIGRATIONS: &[&str] = &[
     ) WITHOUT ROWID;
     CREATE INDEX asset_keywords_kw ON asset_keywords(keyword_id, asset_id);
 
-    -- Coppie che l'utente ha detto non essere doppioni (a < b).
+    -- Pairs the user said are not duplicates (a < b).
     CREATE TABLE dup_ignored (
         a INTEGER NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
         b INTEGER NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
@@ -598,11 +611,11 @@ const MIGRATIONS: &[&str] = &[
     ) WITHOUT ROWID;
     CREATE INDEX dup_ignored_b ON dup_ignored(b);
 
-    -- Operazioni annullabili sul catalogo (modifiche di più foto insieme):
-    -- payload JSON compresso con zstd; `undone` = 1 se annullata (si può
-    -- ripetere). Se ne tengono poche, le più recenti.
-    -- `kind` dice che operazione è, `fmt` la versione del formato del
-    -- payload: una versione futura riconosce (o rifiuta) quelli vecchi.
+    -- Undoable operations on the catalog (edits of several photos at once):
+    -- JSON payload compressed with zstd; `undone` = 1 if undone (it can be
+    -- redone). Reserved: not written yet (multi-photo editing, 0.1.13).
+    -- `kind` says which operation it is, `fmt` the version of the payload
+    -- format: a future version recognizes (or rejects) old ones.
     CREATE TABLE undo_log (
         id         INTEGER PRIMARY KEY AUTOINCREMENT,
         created_at INTEGER NOT NULL,
@@ -613,9 +626,9 @@ const MIGRATIONS: &[&str] = &[
         undone     INTEGER NOT NULL DEFAULT 0
     );
 
-    -- Ricordi e viaggi. `key` (tipo, giorno di inizio, luogo) resta uguale
-    -- quando si ricalcolano, così le scelte dell'utente (titolo, copertina,
-    -- nascosto) sopravvivono.
+    -- Memories and trips. `key` (kind, start day, place) stays the same when
+    -- they are recomputed, so the user's choices (title, cover, hidden)
+    -- survive.
     CREATE TABLE memories (
         id         INTEGER PRIMARY KEY,
         kind       TEXT NOT NULL,
@@ -639,15 +652,14 @@ const MIGRATIONS: &[&str] = &[
     ) WITHOUT ROWID;
     CREATE INDEX memory_assets_asset ON memory_assets(asset_id);
 
-    -- Indice parziale: le query devono contenere `rating > 0` per usarlo.
+    -- Partial index: queries must contain `rating > 0` to use it.
     CREATE INDEX assets_rating ON assets(rating, taken_at DESC) WHERE rating > 0;
     CREATE INDEX assets_place ON assets(place_id) WHERE place_id IS NOT NULL;
     CREATE INDEX assets_analysis ON assets(analysis_ver);
 
-    -- Parola chiave con i suoi antenati (a1 = genitore, fino a 8 livelli
-    -- sopra) e il testo per la ricerca (nomi di tutto il percorso, al
-    -- massimo 8). `a8` serve solo a riconoscere un nono livello. Senza CTE:
-    -- nei trigger SQLite non le ammette.
+    -- Keyword with its ancestors (a1 = parent, up to 8 levels above) and the
+    -- search text (names of the whole path, at most 8). `a8` only serves to
+    -- detect a ninth level. No CTE: SQLite does not allow them in triggers.
     CREATE VIEW keyword_chain(id, a1, a2, a3, a4, a5, a6, a7, a8, text) AS
         SELECT k0.id, k1.id, k2.id, k3.id, k4.id, k5.id, k6.id, k7.id, k8.id,
                trim(k0.name || ' ' || COALESCE(k1.name,'') || ' ' || COALESCE(k2.name,'') || ' ' ||
@@ -662,8 +674,8 @@ const MIGRATIONS: &[&str] = &[
         LEFT JOIN keywords k6 ON k6.id = k5.parent_id
         LEFT JOIN keywords k7 ON k7.id = k6.parent_id
         LEFT JOIN keywords k8 ON k8.id = k7.parent_id;
-    -- Niente cicli e niente oltre gli 8 livelli, nemmeno spostando un ramo
-    -- con i suoi discendenti.
+    -- No cycles and nothing beyond 8 levels, not even when moving a branch
+    -- with its descendants.
     CREATE TRIGGER keywords_depth_ins BEFORE INSERT ON keywords
     WHEN new.parent_id IS NOT NULL BEGIN
         SELECT RAISE(ABORT, 'keyword too deep')
@@ -677,8 +689,8 @@ const MIGRATIONS: &[&str] = &[
         SELECT RAISE(ABORT, 'keyword too deep')
         WHERE (SELECT a7 FROM keyword_chain WHERE id = new.parent_id) IS NOT NULL;
     END;
-    -- Dopo lo spostamento: un discendente finito al nono livello annulla
-    -- tutto (prima nessuno ci arrivava, quindi viene dal ramo spostato).
+    -- After the move: a descendant that ended up on the ninth level aborts
+    -- everything (before, none was there, so it comes from the moved branch).
     CREATE TRIGGER keywords_depth_upd AFTER UPDATE OF parent_id ON keywords
     WHEN new.parent_id IS NOT NULL AND new.parent_id IS NOT old.parent_id BEGIN
         SELECT RAISE(ABORT, 'keyword too deep')
@@ -686,9 +698,9 @@ const MIGRATIONS: &[&str] = &[
             AND new.id IN (c.id, c.a1, c.a2, c.a3, c.a4, c.a5, c.a6, c.a7));
     END;
 
-    -- Ricerca a testo libero con le parole chiave (tutti i livelli del
-    -- percorso, separati da spazi). `extra`: testo aggiunto da funzioni
-    -- future (luoghi, persone) senza ricostruire la tabella.
+    -- Free-text search with keywords (all levels of the path, separated by
+    -- spaces). `extra`: text added by future features (places, people)
+    -- without rebuilding the table.
     DROP TRIGGER IF EXISTS assets_fts_ins;
     DROP TRIGGER IF EXISTS assets_fts_del;
     DROP TRIGGER IF EXISTS assets_fts_upd;
@@ -715,10 +727,10 @@ const MIGRATIONS: &[&str] = &[
             camera = trim(COALESCE(new.make,'') || ' ' || COALESCE(new.model,'') || ' ' || COALESCE(new.lens,''))
         WHERE rowid = new.id;
     END;
-    -- Testo delle parole chiave di una foto (con gli antenati), ricalcolato
-    -- quando cambiano i collegamenti, il nome o la posizione di una parola
-    -- chiave. Le modifiche in blocco conviene farle per foto, in una sola
-    -- transazione: ogni collegamento riscrive la riga FTS della foto.
+    -- Keyword text of a photo (with the ancestors), recomputed when the links,
+    -- the name or the position of a keyword change. Bulk edits are best done
+    -- per photo, in a single transaction: each link rewrites the photo's FTS
+    -- row.
     CREATE TRIGGER asset_keywords_fts_ins AFTER INSERT ON asset_keywords BEGIN
         UPDATE assets_fts SET keywords = COALESCE((SELECT group_concat(c.text, ' ')
             FROM asset_keywords ak JOIN keyword_chain c ON c.id = ak.keyword_id
@@ -738,9 +750,9 @@ const MIGRATIONS: &[&str] = &[
             WHERE ak.asset_id = assets_fts.rowid), '')
         WHERE rowid IN (old.asset_id, new.asset_id);
     END;
-    -- Rinomina o spostamento: cambiano anche le foto dei discendenti.
-    -- Prima le parole chiave toccate (poche righe), poi le loro foto con
-    -- l'indice `asset_keywords_kw`: mai una lettura di tutti i collegamenti.
+    -- Rename or move: the photos of the descendants change too.
+    -- First the keywords touched (few rows), then their photos through the
+    -- `asset_keywords_kw` index: never a read of all the links.
     CREATE TRIGGER keywords_fts_upd AFTER UPDATE OF name, parent_id ON keywords
     WHEN old.name IS NOT new.name OR old.parent_id IS NOT new.parent_id BEGIN
         UPDATE assets_fts SET keywords = COALESCE((SELECT group_concat(c.text, ' ')
@@ -753,17 +765,17 @@ const MIGRATIONS: &[&str] = &[
     "#,
 ];
 
-/// Indice della migrazione (in [`MIGRATIONS`]) dopo la quale i vettori dei
-/// volti passano da f32 a f16 (v4).
+/// Index of the migration (in [`MIGRATIONS`]) after which face
+/// vectors go from f32 to f16 (v4).
 const MIGRATION_F16: usize = 2;
 
 impl Db {
     pub fn open(path: &Path) -> Result<Self> {
         let conn = Connection::open(path)?;
         Self::tune(&conn, path, true)?;
-        // Un catalogo creato da una versione più nuova di PhotoApp potrebbe
-        // avere strutture che questa non conosce: va rifiutato prima di
-        // toccarlo (nemmeno le tabelle di base o la modalità del journal).
+        // A catalog created by a newer version of PhotoApp could
+        // have structures this one doesn't know: it must be refused before
+        // touching it (not even the base tables or the journal mode).
         let has_meta = conn
             .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'")?
             .exists([])?;
@@ -790,8 +802,8 @@ impl Db {
             "INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', '1')",
             [],
         )?;
-        // La versione deve essere un numero intero da 1 in su: altrimenti il
-        // catalogo è rovinato (o manomesso) e le migrazioni non si fanno.
+        // The version must be an integer from 1 up: otherwise the
+        // catalog is damaged (or tampered with) and no migrations are run.
         let raw: rusqlite::types::Value = conn.query_row(
             "SELECT value FROM meta WHERE key='schema_version'",
             [],
@@ -804,7 +816,7 @@ impl Db {
                 tr!(LibraryTooNew),
             ));
         }
-        // Colonna aggiunta nella 0.1.0 prima che esistessero le migrazioni.
+        // Column added in 0.1.0 before migrations existed.
         let has_col = |c: &str| -> bool {
             conn.prepare("SELECT 1 FROM pragma_table_info('assets') WHERE name=?1")
                 .and_then(|mut st| st.exists([c]))
@@ -814,22 +826,22 @@ impl Db {
             conn.execute_batch("ALTER TABLE assets ADD COLUMN adj_ver INTEGER NOT NULL DEFAULT 0")?;
         }
         if version < SCHEMA_VERSION {
-            // Copia di sicurezza prima di toccare la struttura (non serve per
-            // un catalogo appena creato, che è vuoto). Basta lo spazio per la
-            // copia e poco più: su un disco quasi pieno la libreria deve
-            // potersi aprire lo stesso (vedi `BackupKind::Migration`).
+            // Safety copy before touching the structure (not needed for
+            // a freshly created catalog, which is empty). Space for the copy
+            // plus a little is enough: on an almost full disk the library must
+            // still be able to open (see `BackupKind::Migration`).
             if !fresh {
                 backup_to_with(
                     &conn,
                     &backup_dir(path),
-                    &format!("prima-della-v{SCHEMA_VERSION}"),
+                    &format!("{BEFORE_MIGRATION_PREFIX}{SCHEMA_VERSION}"),
                     BackupKind::Migration,
                 )?;
             }
             let db = Self::wrap(conn);
-            // Tabelle temporanee e ordinamenti delle migrazioni (e della
-            // compattazione) su file: su cataloghi grandi in memoria
-            // occuperebbero centinaia di MB.
+            // Temporary tables and sorts of the migrations (and of
+            // compaction) on file: on large catalogs in memory they
+            // would take hundreds of MB.
             {
                 let _disk = db.temp_on_disk()?;
                 db.atomic(|| {
@@ -845,22 +857,22 @@ impl Db {
                     }
                     Ok(())
                 })?;
-                // La migrazione riscrive molte righe (vettori dei volti più
-                // corti, tabelle ricreate): le pagine restano mezze vuote senza
-                // finire tra quelle libere. Una compattazione le recupera (~20%).
-                // Facoltativa: su un disco quasi pieno può non riuscire, e la
-                // migrazione è già confermata; il catalogo resta solo un po'
-                // più grande.
+                // The migration rewrites many rows (shorter face vectors,
+                // recreated tables): pages stay half empty without ending
+                // up among the free ones. A compaction recovers them (~20%).
+                // Optional: on an almost full disk it may fail, and the
+                // migration is already committed; the catalog just stays a bit
+                // larger.
                 if !fresh {
-                    // Il VACUUM in WAL passa tutto il catalogo nel WAL: si
-                    // riporta subito nel file e il WAL torna vuoto.
-                    // Separati: anche se il VACUUM non riesce (disco pieno), il
-                    // WAL della migrazione torna nel file.
+                    // VACUUM in WAL mode passes the whole catalog through the WAL: it
+                    // is brought back into the file right away and the WAL is emptied.
+                    // Separate: even if VACUUM fails (disk full), the
+                    // migration's WAL goes back into the file.
                     if let Err(e) = db.conn.execute_batch("VACUUM;") {
-                        log::warn!("compattazione dopo la migrazione non riuscita: {e}");
+                        log::warn!("compaction after the migration failed: {e}");
                     }
                     if let Err(e) = db.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);") {
-                        log::warn!("WAL dopo la migrazione non svuotato: {e}");
+                        log::warn!("WAL not emptied after the migration: {e}");
                     }
                 }
             }
@@ -872,9 +884,9 @@ impl Db {
         Ok(db)
     }
 
-    /// Identificativo stabile della libreria (UUID v4 casuale), creato alla
-    /// prima apertura: la copia di sicurezza lo usa per non scrivere mai
-    /// nella destinazione di un'altra libreria.
+    /// Stable library identifier (random UUID v4), created on the
+    /// first open: the backup uses it to never write into another
+    /// library's destination.
     fn ensure_library_id(&self) -> Result<()> {
         self.conn.execute(
             "INSERT OR IGNORE INTO meta(key, value) SELECT 'library_id',
@@ -886,11 +898,11 @@ impl Db {
         Ok(())
     }
 
-    /// Nuovo identificativo della libreria: per una copia di sicurezza
-    /// aperta come libreria, che da quel momento è una libreria a sé e la
-    /// copia di sicurezza dell'originale non ci scrive più.
+    /// New library identifier: for a backup copy opened as a
+    /// library, which from then on is a library of its own, and the
+    /// original's backup no longer writes into it.
     pub fn reset_library_id(&self) -> Result<String> {
-        // In una transazione: mai un catalogo rimasto senza identificativo.
+        // In a transaction: never a catalog left without an identifier.
         let tx = self.conn.unchecked_transaction()?;
         tx.execute("DELETE FROM meta WHERE key='library_id'", [])?;
         self.ensure_library_id()?;
@@ -898,17 +910,17 @@ impl Db {
         self.library_id()
     }
 
-    /// Identificativo della libreria (vedi [`Db::ensure_library_id`]).
+    /// Library identifier (see [`Db::ensure_library_id`]).
     pub fn library_id(&self) -> Result<String> {
         self.meta_get("library_id")?
-            .ok_or_else(|| anyhow::anyhow!("library_id mancante"))
+            .ok_or_else(|| anyhow::anyhow!("library_id missing"))
     }
 
     fn wrap(conn: Connection) -> Self {
-        // macOS: i checkpoint del WAL (che rendono durevole il catalogo)
-        // usano F_FULLFSYNC, che svuota anche la cache del disco (un fsync
-        // semplice lì non lo fa). Se il disco non lo supporta (alcuni dischi
-        // esterni o di rete) SQLite ripiega da solo su fsync.
+        // macOS: WAL checkpoints (which make the catalog durable)
+        // use F_FULLFSYNC, which also flushes the disk cache (a plain
+        // fsync doesn't there). If the disk doesn't support it (some external
+        // or network disks) SQLite falls back to fsync on its own.
         #[cfg(target_os = "macos")]
         if let Err(e) = conn.execute_batch("PRAGMA checkpoint_fullfsync = ON;") {
             log::warn!("checkpoint_fullfsync: {e}");
@@ -919,8 +931,8 @@ impl Db {
         }
     }
 
-    /// v4: vettori dei volti da f32 a f16 (metà spazio; la somiglianza
-    /// cambia di millesimi, molto sotto la soglia del raggruppamento).
+    /// v4: face vectors from f32 to f16 (half the space; similarity
+    /// changes by thousandths, well below the clustering threshold).
     fn faces_to_f16(&self) -> Result<()> {
         let rows: Vec<(i64, Vec<u8>)> = {
             let mut st = self.conn.prepare("SELECT id, embedding FROM faces")?;
@@ -944,10 +956,10 @@ impl Db {
         Ok(())
     }
 
-    /// Rende durevole tutto ciò che è stato confermato finora (fine di un
-    /// import, prima di cancellare file dopo un'eliminazione definitiva): con
-    /// `synchronous = NORMAL` i commit nel WAL non arrivano subito al disco.
-    /// Checkpoint completo; se un lettore lo blocca, si sincronizza il WAL.
+    /// Makes everything committed so far durable (end of an
+    /// import, before deleting files after a permanent deletion): with
+    /// `synchronous = NORMAL` WAL commits don't reach the disk right away.
+    /// Full checkpoint; if a reader blocks it, the WAL is synced.
     pub fn make_durable(&self, db_path: &Path) -> Result<()> {
         let busy: i64 = self
             .conn
@@ -967,9 +979,9 @@ impl Db {
         Ok(())
     }
 
-    /// Compatta il catalogo se più di un quinto delle pagine è libero (dopo
-    /// grandi eliminazioni o migrazioni). Da chiamare all'apertura, prima di
-    /// ogni altra attività. Restituisce vero se ha compattato.
+    /// Compacts the catalog if more than a fifth of the pages are free (after
+    /// large deletions or migrations). To be called on open, before
+    /// any other activity. Returns true if it compacted.
     pub fn vacuum_if_fragmented(&self) -> Result<bool> {
         let pages: i64 = self.conn.query_row("PRAGMA page_count", [], |r| r.get(0))?;
         let free: i64 = self
@@ -984,15 +996,15 @@ impl Db {
         Ok(true)
     }
 
-    /// Dati temporanei di SQLite su file finché il valore restituito vive,
-    /// poi di nuovo in memoria (vedi [`TempOnDisk`]).
+    /// SQLite temporary data on file while the returned value lives,
+    /// then back in memory (see [`TempOnDisk`]).
     fn temp_on_disk(&self) -> Result<TempOnDisk<'_>> {
         self.conn.execute_batch("PRAGMA temp_store = FILE;")?;
         Ok(TempOnDisk(&self.conn))
     }
 
-    /// Riporta tutto il WAL nel file principale e lo svuota; errore se un
-    /// lettore lo impedisce (il file da solo non sarebbe completo).
+    /// Brings the whole WAL back into the main file and empties it; error if a
+    /// reader prevents it (the file alone would not be complete).
     pub fn checkpoint_truncate(&self) -> Result<()> {
         let busy: i64 = self
             .conn
@@ -1001,8 +1013,8 @@ impl Db {
         Ok(())
     }
 
-    /// Contatore usato dall'interfaccia per invalidare le immagini in cache
-    /// (aggiunto agli URL `media://`).
+    /// Counter used by the UI to invalidate cached images
+    /// (appended to `media://` URLs).
     pub fn cache_gen(&self) -> Result<i64> {
         Ok(self
             .meta_get(CACHE_GEN)?
@@ -1010,22 +1022,22 @@ impl Db {
             .unwrap_or(0))
     }
 
-    /// Fa cambiare il contatore delle cache (eliminazioni definitive,
-    /// ripristino di un backup, ricostruzione): almeno `at_least`.
+    /// Makes the cache counter change (permanent deletions,
+    /// backup restore, rebuild): to at least `at_least`.
     pub fn bump_cache_gen(&self, at_least: i64) -> Result<i64> {
         let v = self.cache_gen()?.max(at_least) + 1;
         self.meta_set(CACHE_GEN, &v.to_string())?;
         Ok(v)
     }
 
-    /// Esegue un comando SQL qualsiasi (solo per i test e la diagnostica).
+    /// Runs any SQL command (only for tests and diagnostics).
     #[doc(hidden)]
     pub fn execute_raw(&self, sql: &str) -> Result<usize> {
         Ok(self.conn.execute(sql, [])?)
     }
 
-    /// Copia compatta e coerente del catalogo in `dest` (che non deve
-    /// esistere). Funziona anche da una connessione di sola lettura.
+    /// Compact, consistent copy of the catalog into `dest` (which must not
+    /// exist). Works from a read-only connection too.
     pub fn vacuum_into(&self, dest: &Path) -> Result<()> {
         self.conn
             .execute("VACUUM INTO ?1", [dest.to_string_lossy()])?;
@@ -1033,14 +1045,14 @@ impl Db {
         Ok(())
     }
 
-    /// Copia coerente del catalogo nella cartella dei backup (funziona anche
-    /// da una connessione di sola lettura, mentre l'app lavora).
+    /// Consistent copy of the catalog into the backups folder (works even
+    /// from a read-only connection, while the app is working).
     pub fn backup(&self, db_path: &Path, label: &str) -> Result<std::path::PathBuf> {
         backup_to(&self.conn, &backup_dir(db_path), label)
     }
 
-    /// Connessione di sola lettura (WAL permette letture in parallelo alla
-    /// scrittura): griglia, dettagli e miniature non aspettano gli import.
+    /// Read-only connection (WAL allows reads in parallel with
+    /// writing): grid, details and thumbnails don't wait for imports.
     pub fn open_reader(path: &Path) -> Result<Self> {
         let conn = Connection::open_with_flags(
             path,
@@ -1050,13 +1062,13 @@ impl Db {
         Ok(Self::wrap(conn))
     }
 
-    /// Impostazioni di ogni connessione. La lettura via mmap è più veloce, ma
-    /// se il disco viene scollegato mentre l'app lavora un accesso alla
-    /// memoria mappata uccide il processo (SIGBUS): solo sul disco di sistema.
-    /// Sugli altri volumi una cache delle pagine più grande compensa. Nota:
-    /// anche senza mmap del catalogo SQLite mappa comunque il file `-shm`
-    /// dell'indice del WAL (piccolo), quindi il rischio si riduce ma non
-    /// sparisce del tutto. `writer`: la connessione di scrittura (vedi
+    /// Settings for every connection. Reading via mmap is faster, but
+    /// if the disk is unplugged while the app is working an access to the
+    /// mapped memory kills the process (SIGBUS): only on the system disk.
+    /// On other volumes a larger page cache compensates. Note:
+    /// even without mmap of the catalog SQLite still maps the `-shm` file
+    /// of the WAL index (small), so the risk shrinks but doesn't
+    /// disappear entirely. `writer`: the write connection (see
     /// [`CACHE_KIB_OTHER`]).
     fn tune(conn: &Connection, path: &Path, writer: bool) -> Result<()> {
         conn.busy_timeout(std::time::Duration::from_secs(10))?;
@@ -1072,7 +1084,7 @@ impl Db {
         Ok(())
     }
 
-    /// Versione del formato scritta nel catalogo (`None` se non c'è).
+    /// Format version written in the catalog (`None` if there is none).
     pub fn schema_version(&self) -> Result<Option<i64>> {
         let has_meta = self
             .conn
@@ -1091,9 +1103,9 @@ impl Db {
             .optional()?)
     }
 
-    /// Registra un blob. `written`: il file è appena stato scritto (anche al
-    /// posto di uno mancante o rovinato): codec e dimensione su disco del
-    /// catalogo vanno aggiornati, altrimenti si tiene la riga esistente.
+    /// Registers a blob. `written`: the file has just been written (also in
+    /// place of a missing or damaged one): the catalog's codec and on-disk
+    /// size must be updated, otherwise the existing row is kept.
     pub fn insert_blob(
         &self,
         hash: &str,
@@ -1115,7 +1127,7 @@ impl Db {
             stored as i64
         ])?;
         if written {
-            // Appena scritto (e verificato dopo): non è più rovinato.
+            // Just written (and verified afterwards): no longer damaged.
             self.conn
                 .prepare_cached("DELETE FROM damaged WHERE hash=?1")?
                 .execute([hash])?;
@@ -1123,7 +1135,7 @@ impl Db {
         Ok(())
     }
 
-    /// Codec con cui il catalogo dice che il blob è salvato.
+    /// Codec the catalog says the blob is stored with.
     pub fn blob_codec(&self, hash: &str) -> Result<Option<Codec>> {
         let c: Option<String> = self
             .conn
@@ -1133,8 +1145,8 @@ impl Db {
         c.map(|c| Codec::parse(&c)).transpose()
     }
 
-    /// Codec e dimensione su disco di un blob, `None` se il catalogo non lo
-    /// conosce più.
+    /// Codec and on-disk size of a blob, `None` if the catalog no longer
+    /// knows it.
     pub fn blob_live(&self, hash: &str) -> Result<Option<(Codec, u64)>> {
         let r: Option<(String, i64)> = self
             .conn
@@ -1145,18 +1157,9 @@ impl Db {
             .transpose()
     }
 
-    /// Il catalogo conosce questo blob? A differenza di `blob_codec` non
-    /// legge il codec: un errore del catalogo resta un errore.
-    pub fn blob_exists(&self, hash: &str) -> Result<bool> {
-        Ok(self
-            .conn
-            .prepare_cached("SELECT EXISTS (SELECT 1 FROM blobs WHERE hash=?1)")?
-            .query_row([hash], |r| r.get(0))?)
-    }
-
-    /// Il catalogo usa ancora questo contenuto: una riga in `blobs`, o un
-    /// elemento che lo ha come originale o come modifica. Un file in
-    /// `originals/` si cancella solo se è falso (vedi
+    /// The catalog still uses this content: a row in `blobs`, or an
+    /// item that has it as original or as edit. A file in
+    /// `originals/` is deleted only if this is false (see
     /// `Library::delete_blob_if_unreferenced`).
     pub fn blob_referenced(&self, hash: &str) -> Result<bool> {
         Ok(self
@@ -1169,8 +1172,8 @@ impl Db {
             .query_row([hash], |r| r.get(0))?)
     }
 
-    /// Quanto il catalogo sa di un blob: codec, dimensione su disco e se
-    /// l'ultima verifica l'ha trovato rovinato (vedi [`KnownBlob`]).
+    /// What the catalog knows about a blob: codec, on-disk size and whether
+    /// the last verification found it damaged (see [`KnownBlob`]).
     pub fn blob_known(&self, hash: &str) -> Result<Option<KnownBlob>> {
         let row: Option<(String, i64, Option<String>)> = self
             .conn
@@ -1189,12 +1192,12 @@ impl Db {
         .transpose()
     }
 
-    /// Esito di una verifica: `bad` rovinati o illeggibili (da ricontrollare
-    /// al prossimo import), `ok` verificati integri. Un blob nel frattempo
-    /// uscito dal catalogo (eliminazione definitiva o import annullato
-    /// durante la verifica) non si segna: restituisce questi hash, da
-    /// togliere dal resoconto. Un originale già segnato rovinato resta
-    /// rovinato anche se stavolta risulta solo illeggibile.
+    /// Outcome of a verification: `bad` damaged or unreadable (to recheck
+    /// at the next import), `ok` verified intact. A blob that meanwhile
+    /// left the catalog (permanent deletion or import cancelled
+    /// during verification) is not marked: returns these hashes, to
+    /// remove from the report. An original already marked damaged stays
+    /// damaged even if this time it is only unreadable.
     pub fn record_verify(
         &self,
         bad: &[(String, Damage)],
@@ -1202,8 +1205,8 @@ impl Db {
         now: i64,
     ) -> Result<Vec<String>> {
         self.atomic(|| {
-            // Una sola istruzione per tutti gli integri (possono essere
-            // centinaia di migliaia).
+            // A single statement for all the intact ones (there can be
+            // hundreds of thousands).
             self.conn.execute(
                 "DELETE FROM damaged WHERE hash IN (SELECT value FROM json_each(?1))",
                 [serde_json::to_string(ok)?],
@@ -1225,11 +1228,11 @@ impl Db {
         })
     }
 
-    /// Originali segnati dall'ultima verifica, con il tipo di danno (solo
-    /// hash validi: vedi [`is_valid_hash`]).
+    /// Originals marked by the last verification, with the damage kind (only
+    /// valid hashes: see [`is_valid_hash`]).
     pub fn damaged_hashes(&self) -> Result<Vec<(String, Damage)>> {
-        // Solo i blob ancora nel catalogo: un segno rimasto di un blob tolto
-        // non conta.
+        // Only blobs still in the catalog: a leftover mark of a removed blob
+        // doesn't count.
         let mut st = self.conn.prepare(
             "SELECT d.hash, d.kind FROM damaged d JOIN blobs b ON b.hash = d.hash ORDER BY d.hash",
         )?;
@@ -1242,7 +1245,7 @@ impl Db {
             .collect())
     }
 
-    /// Ricorda un originale da eliminare il cui file non si è potuto cancellare.
+    /// Remembers an original to delete whose file could not be deleted.
     pub fn add_pending_delete(&self, hash: &str) -> Result<()> {
         self.conn
             .prepare_cached("INSERT OR IGNORE INTO pending_deletes(hash) VALUES (?1)")?
@@ -1250,9 +1253,9 @@ impl Db {
         Ok(())
     }
 
-    /// Originali ancora da cancellare dal disco. Le righe con un hash non
-    /// valido (catalogo manomesso o rovinato) si ignorano: mai un percorso
-    /// fuori dall'archivio.
+    /// Originals still to delete from disk. Rows with an invalid hash
+    /// (tampered or damaged catalog) are ignored: never a path
+    /// outside the archive.
     pub fn pending_deletes(&self) -> Result<Vec<String>> {
         let mut st = self.conn.prepare("SELECT hash FROM pending_deletes")?;
         let v: Vec<String> = st
@@ -1268,16 +1271,16 @@ impl Db {
         Ok(())
     }
 
-    /// Dopo il ripristino di un backup: le eliminazioni da riprovare
-    /// registrate nel backup non valgono per il catalogo di adesso.
+    /// After restoring a backup: the deletions to retry recorded
+    /// in the backup don't apply to the current catalog.
     pub fn clear_pending_deletes(&self) -> Result<()> {
         self.conn.execute("DELETE FROM pending_deletes", [])?;
         Ok(())
     }
 
-    /// Dopo il ripristino di un backup: tutto ciò che è nel cestino riparte
-    /// da adesso, così la pulizia automatica (30 giorni) non elimina subito gli
-    /// originali di elementi cestinati molto prima della data del backup.
+    /// After restoring a backup: everything in the trash starts again
+    /// from now, so the automatic cleanup (30 days) doesn't immediately delete the
+    /// originals of items trashed long before the backup date.
     pub fn refresh_trash_dates(&self, now: i64) -> Result<usize> {
         Ok(self.conn.execute(
             "UPDATE assets SET trashed_at=?1 WHERE trashed_at IS NOT NULL",
@@ -1285,7 +1288,7 @@ impl Db {
         )?)
     }
 
-    /// Hash dell'originale di un elemento.
+    /// Hash of an item's original.
     pub fn asset_hash(&self, id: i64) -> Result<Option<String>> {
         Ok(self
             .conn
@@ -1294,8 +1297,8 @@ impl Db {
             .optional()?)
     }
 
-    /// Toglie dal cestino un elemento che si sta reimportando (altrimenti la
-    /// pulizia automatica lo eliminerebbe). Vero se era nel cestino.
+    /// Takes out of the trash an item that is being re-imported (otherwise the
+    /// automatic cleanup would delete it). True if it was in the trash.
     pub fn restore_from_trash(&self, id: i64) -> Result<bool> {
         Ok(self
             .conn
@@ -1306,9 +1309,9 @@ impl Db {
             > 0)
     }
 
-    /// Render modificata di Apple Foto: diventa una parte della foto (fuori
-    /// dalla griglia) solo se nessun'altra sorgente l'ha importata come
-    /// elemento a sé (es. lo stesso JPEG importato prima da una cartella).
+    /// Apple Photos edited render: becomes a part of the photo (outside
+    /// the grid) only if no other source imported it as an item of its
+    /// own (e.g. the same JPEG imported earlier from a folder).
     pub fn mark_render_component(&self, id: i64) -> Result<bool> {
         let standalone: bool = self.conn.query_row(
             "SELECT EXISTS (SELECT 1 FROM source_map WHERE asset_id=?1
@@ -1324,8 +1327,8 @@ impl Db {
         Ok(true)
     }
 
-    /// Id più alto mai assegnato a un elemento (anche se poi eliminato):
-    /// gli elementi creati dopo averlo letto hanno tutti un id maggiore.
+    /// Highest id ever assigned to an item (even if later deleted):
+    /// items created after reading it all have a greater id.
     pub fn last_asset_id(&self) -> Result<i64> {
         Ok(self.conn.query_row(
             "SELECT MAX(COALESCE((SELECT MAX(id) FROM assets), 0),
@@ -1335,29 +1338,29 @@ impl Db {
         )?)
     }
 
-    /// Dimentica un elemento appena importato il cui originale non ha
-    /// superato la verifica e non si è potuto riscrivere: elemento, sorgente
-    /// (così un nuovo import lo riprova), blob, segni di danno e riferimenti,
-    /// tutto insieme.
+    /// Forgets a just-imported item whose original did not pass
+    /// verification and could not be rewritten: item, source
+    /// (so a new import retries it), blob, damage marks and references,
+    /// all together.
     ///
-    /// Le sue parti (render modificata, clip Live della foto e della render,
-    /// nello stesso ordine di `purge`) create da questo stesso import (id
-    /// maggiore di `created_after`, letto con [`last_asset_id`](Self::last_asset_id)
-    /// all'inizio dell'import) si tolgono anch'esse (le loro sorgenti con
-    /// loro, così un nuovo import le riprende): senza l'elemento resterebbero
-    /// invisibili per sempre. I loro file diventano orfani, recuperabili. Una
-    /// parte che esisteva già prima (es. un video importato per conto suo e
-    /// poi abbinato come Live) non si elimina: perde il legame con l'elemento
-    /// tolto e torna un elemento a sé, se nessun altro la usa ancora come
-    /// parte (clip Live o modifica). Si toccano solo le righe nate con questo
-    /// import: se un elemento che c'era già usa lo stesso contenuto (come
-    /// originale o come modifica), lui, il suo legame e il blob restano.
-    /// Restituisce i volti eliminati con il loro vettore (ritagli e
-    /// raggruppamento in memoria da aggiornare).
+    /// Its parts (edited render, Live clip of the photo and of the render,
+    /// in the same order as `purge`) created by this same import (id
+    /// greater than `created_after`, read with [`last_asset_id`](Self::last_asset_id)
+    /// at the start of the import) are removed too (their sources with
+    /// them, so a new import picks them up again): without the item they
+    /// would stay invisible forever. Their files become orphans, recoverable. A
+    /// part that already existed before (e.g. a video imported on its own and
+    /// then paired as Live) is not deleted: it loses the link with the removed
+    /// item and becomes an item of its own again, if nobody else still uses it as
+    /// a part (Live clip or edit). Only rows born with this
+    /// import are touched: if a pre-existing item uses the same content (as
+    /// original or as edit), it, its link and the blob stay.
+    /// Returns the deleted faces with their vector (crops and
+    /// in-memory clustering to update).
     pub fn forget_failed_import(&self, hash: &str, created_after: i64) -> Result<Vec<RemovedFace>> {
         self.atomic(|| {
             let c = &self.conn;
-            // Gli id non si riusano (come per l'eliminazione definitiva).
+            // Ids are not reused (as with permanent deletion).
             c.execute_batch(
                 "INSERT INTO meta(key, value)
                    SELECT 'last_asset_id', MAX(COALESCE((SELECT MAX(id) FROM assets), 0),
@@ -1390,7 +1393,7 @@ impl Db {
                 v
             };
             c.execute("DELETE FROM forget_parts", [])?;
-            // Volti dell'elemento e delle parti nuove (tolti con loro).
+            // Faces of the item and of the new parts (removed with them).
             let mut faces: Vec<RemovedFace> = {
                 let mut st = c.prepare(
                     "SELECT id, embedding, person_id FROM faces
@@ -1401,15 +1404,15 @@ impl Db {
                     .collect::<rusqlite::Result<_>>()?;
                 v
             };
-            // Solo le righe nate con questo import (id oltre `created_after`):
-            // un elemento che c'era già e usa lo stesso contenuto (come
-            // originale o come modifica) resta com'è, legame compreso.
+            // Only rows born with this import (id beyond `created_after`):
+            // a pre-existing item using the same content (as
+            // original or as edit) stays as it is, link included.
             c.execute("UPDATE assets SET live_video_id=NULL WHERE live_video_id IN (SELECT id FROM assets WHERE hash=?1 AND id > ?2)", params![hash, created_after])?;
             c.execute("UPDATE assets SET edited_hash=NULL, edited_ext=NULL WHERE edited_hash=?1 AND id > ?2", params![hash, created_after])?;
             c.execute("DELETE FROM assets WHERE hash=?1 AND id > ?2", params![hash, created_after])?;
-            // Blob e segno di danno si tolgono solo se nessun elemento rimasto
-            // usa ancora quel contenuto: altrimenti il blob resta registrato
-            // (e il suo file non si elimina, vedi `Library::delete_blob_if_unreferenced`).
+            // Blob and damage mark are removed only if no remaining item
+            // still uses that content: otherwise the blob stays registered
+            // (and its file is not deleted, see `Library::delete_blob_if_unreferenced`).
             let used: bool = c
                 .prepare_cached("SELECT 1 FROM assets WHERE hash=?1 OR edited_hash=?1")?
                 .exists([hash])?;
@@ -1417,10 +1420,10 @@ impl Db {
                 c.execute("DELETE FROM blobs WHERE hash=?1", [hash])?;
                 c.execute("DELETE FROM damaged WHERE hash=?1", [hash])?;
             }
-            // Prima si tolgono tutte le parti nuove, poi si rivedono quelle
-            // che esistevano già: una parte già presente usata da una parte
-            // nuova (es. il video Live di un render nuovo) torna visibile
-            // solo dopo che quella è stata tolta, qualunque sia l'ordine.
+            // First all the new parts are removed, then the pre-existing ones
+            // are reviewed: a pre-existing part used by a new
+            // part (e.g. the Live video of a new render) becomes visible again
+            // only after that one has been removed, whatever the order.
             let (old_parts, new_parts): (Vec<_>, Vec<_>) =
                 parts.into_iter().partition(|(id, _)| *id <= created_after);
             for (id, h) in new_parts {
@@ -1438,10 +1441,10 @@ impl Db {
                 }
             }
             for (id, h) in old_parts {
-                // Esisteva già: resta, con i suoi legami con altri elementi
-                // già presenti (es. il video Live di una foto usata come
-                // modifica). Torna visibile solo se nessun altro la usa come
-                // parte.
+                // Already existed: it stays, with its links to other items
+                // already present (e.g. the Live video of a photo used as an
+                // edit). It becomes visible again only if nobody else uses it as a
+                // part.
                 c.execute(
                     "UPDATE assets SET is_component=0 WHERE id=?1
                        AND NOT EXISTS (SELECT 1 FROM assets WHERE live_video_id=?1)
@@ -1460,13 +1463,13 @@ impl Db {
             .optional()?)
     }
 
-    /// Inserisce l'asset; se lo stesso contenuto esiste già restituisce l'id esistente.
+    /// Inserts the asset; if the same content already exists returns the existing id.
     pub fn insert_asset(&self, a: &NewAsset, now: i64) -> Result<(i64, bool)> {
         if let Some(id) = self.asset_id_by_hash(&a.hash)? {
             return Ok((id, false));
         }
-        // Gli id non vanno mai riusati dopo un'eliminazione definitiva: URL
-        // delle miniature (in cache per sempre) e copie di lavoro sono per id.
+        // Ids must never be reused after a permanent deletion: thumbnail
+        // URLs (cached forever) and working copies are per id.
         self.conn.execute(
             "INSERT INTO assets(id, hash, kind, filename, ext, width, height, orientation, taken_at,
                tz_offset, lat, lon, make, model, lens, duration_ms, favorite, hidden,
@@ -1485,11 +1488,11 @@ impl Db {
         Ok((self.conn.last_insert_rowid(), true))
     }
 
-    /// Nome del file di un elemento che usa questo blob (originale o
-    /// modifica), da mostrare all'utente; l'inizio dell'hash se nessuno lo usa.
+    /// File name of an item using this blob (original or
+    /// edit), to show to the user; the start of the hash if nobody uses it.
     pub fn name_for_hash(&self, hash: &str) -> Result<String> {
-        // Per caratteri: un hash non valido (catalogo rovinato) può non
-        // essere ASCII.
+        // By characters: an invalid hash (damaged catalog) may not
+        // be ASCII.
         let name: Option<String> = self
             .conn
             .prepare_cached("SELECT filename FROM assets WHERE hash=?1 OR edited_hash=?1 ORDER BY is_component LIMIT 1")?
@@ -1498,7 +1501,7 @@ impl Db {
         Ok(name.unwrap_or_else(|| hash.chars().take(12).collect()))
     }
 
-    /// Nomi degli album (non cartelle) che contengono l'elemento.
+    /// Names of the albums (not folders) containing the item.
     pub fn albums_of(&self, id: i64) -> Result<Vec<String>> {
         let mut st = self.conn.prepare_cached(
             "SELECT al.name FROM album_assets aa JOIN albums al ON al.id = aa.album_id
@@ -1510,7 +1513,7 @@ impl Db {
         Ok(v)
     }
 
-    /// Durata di un video, se nota.
+    /// Duration of a video, if known.
     pub fn duration_ms(&self, id: i64) -> Result<Option<u64>> {
         Ok(self
             .conn
@@ -1522,7 +1525,7 @@ impl Db {
             .map(|d| d.max(0) as u64))
     }
 
-    /// Clip Live collegata a un elemento, se c'è.
+    /// Live clip linked to an item, if any.
     pub fn live_video_id(&self, id: i64) -> Result<Option<i64>> {
         Ok(self
             .conn
@@ -1532,7 +1535,7 @@ impl Db {
             .flatten())
     }
 
-    /// Data di scatto registrata nel catalogo.
+    /// Capture date recorded in the catalog.
     pub fn taken_at(&self, id: i64) -> Result<Option<i64>> {
         Ok(self
             .conn
@@ -1555,7 +1558,7 @@ impl Db {
         })
     }
 
-    /// Elementi scelti per id (es. un gruppo sulla mappa), dal più recente.
+    /// Items chosen by id (e.g. a group on the map), most recent first.
     pub fn grid_ids(&self, ids: &[i64]) -> Result<Vec<GridItem>> {
         let json = serde_json::to_string(ids)?;
         let mut stmt = self.conn.prepare_cached(&format!(
@@ -1568,9 +1571,9 @@ impl Db {
         Ok(rows)
     }
 
-    /// Tutti i blob con il loro codec (per la verifica di integrità). Solo
-    /// hash validi (vedi [`is_valid_hash`]): gli altri si segnalano nel
-    /// registro e non diventano mai percorsi.
+    /// All blobs with their codec (for the integrity check). Only
+    /// valid hashes (see [`is_valid_hash`]): the others are reported in the
+    /// log and never become paths.
     pub fn blobs(&self) -> Result<Vec<(String, String)>> {
         let mut stmt = self.conn.prepare("SELECT hash, codec FROM blobs")?;
         let rows: Vec<(String, String)> = stmt
@@ -1595,7 +1598,7 @@ impl Db {
         Ok(())
     }
 
-    /// Vero se l'elemento di quella sorgente è stato eliminato definitivamente.
+    /// True if the item from that source was permanently deleted.
     pub fn is_tombstoned(&self, source: &str, source_id: &str) -> Result<bool> {
         Ok(self
             .conn
@@ -1603,7 +1606,7 @@ impl Db {
             .exists(params![source, source_id])?)
     }
 
-    /// Elementi nel cestino (tutti, o solo quelli eliminati prima di `before`).
+    /// Items in the trash (all, or only those deleted before `before`).
     pub fn trashed_ids(&self, before: Option<i64>) -> Result<Vec<i64>> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT id FROM assets WHERE trashed_at IS NOT NULL AND (?1 IS NULL OR trashed_at < ?1)",
@@ -1614,11 +1617,11 @@ impl Db {
         Ok(rows)
     }
 
-    /// Elimina definitivamente dal catalogo gli elementi indicati **che sono
-    /// nel cestino** (gli altri vengono ignorati), con le loro parti (video
-    /// Live, versione modificata importata). Restituisce gli id eliminati, i
-    /// blob rimasti senza riferimenti (con la dimensione su disco) e i volti
-    /// eliminati: i file vanno poi cancellati dal chiamante.
+    /// Permanently deletes from the catalog the given items **that are
+    /// in the trash** (the others are ignored), with their parts (Live
+    /// video, imported edited version). Returns the deleted ids, the
+    /// blobs left without references (with their on-disk size) and the deleted
+    /// faces: the files must then be deleted by the caller.
     pub fn purge(&self, ids: &[i64]) -> Result<Purged> {
         self.atomic(|| {
             let ids_json = serde_json::to_string(ids)?;
@@ -1634,8 +1637,8 @@ impl Db {
                 let v = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
                 v
             };
-            // Parti collegate: render modificate, poi le clip Live di tutto
-            // (anche quella di una render, il video Live modificato).
+            // Linked parts: edited renders, then the Live clips of everything
+            // (including that of a render, the edited Live video).
             c.execute_batch(
                 "INSERT OR IGNORE INTO purge_ids
                    SELECT r.id FROM assets r JOIN assets a ON r.hash = a.edited_hash
@@ -1667,7 +1670,7 @@ impl Db {
                  DELETE FROM assets WHERE id IN (SELECT id FROM purge_ids);
                  DELETE FROM purge_ids;",
             )?;
-            // Blob non più usati da nessun elemento (né come originale né come modifica).
+            // Blobs no longer used by any item (neither as original nor as edit).
             let mut freed = Vec::new();
             for h in hashes {
                 let used: bool = c
@@ -1734,10 +1737,10 @@ impl Db {
         Ok(rows)
     }
 
-    /// Ricerca libera. Ogni parola deve corrispondere (AND): un anno ("2023"),
-    /// un mese ("agosto"), un tipo ("video", "raw", "screenshot", "preferiti"),
-    /// oppure testo cercato all'inizio delle parole di nome file, titolo,
-    /// didascalia, fotocamera/obiettivo e nome degli album.
+    /// Free search. Every word must match (AND): a year ("2023"),
+    /// a month ("agosto"), a kind ("video", "raw", "screenshot", "preferiti"),
+    /// or text searched at the start of the words of file name, title,
+    /// caption, camera/lens and album name.
     pub fn search(&self, query: &str) -> Result<Vec<GridItem>> {
         let mut sql = format!(
             "SELECT {GRID_COLS} FROM assets a
@@ -1781,7 +1784,7 @@ impl Db {
                 sql.push_str(k);
                 continue;
             }
-            // Prefisso FTS (la parola tra virgolette: niente sintassi FTS dall'utente).
+            // FTS prefix (the word in quotes: no FTS syntax from the user).
             sql.push_str(
                 " AND (a.id IN (SELECT rowid FROM assets_fts WHERE assets_fts MATCH ?)
                    OR a.id IN (SELECT aa.asset_id FROM album_assets aa JOIN albums al ON al.id = aa.album_id
@@ -1871,8 +1874,8 @@ impl Db {
                         has_apple_edit: false,
                     })
                     .map(|mut d: AssetDetail| {
-                        // Versione modificata in Apple Foto messa da parte: per
-                        // tutto il resto dell'app si vede l'originale.
+                        // Edited version in Apple Photos set aside: for
+                        // the whole rest of the app the original is shown.
                         d.has_apple_edit = d.edited_hash.is_some();
                         if r.get::<_, bool>(33).unwrap_or(false) {
                             d.edited_hash = None;
@@ -1886,9 +1889,9 @@ impl Db {
         Ok(d)
     }
 
-    /// Esegue `f` in modo atomico: tutto o niente. Usa un SAVEPOINT, quindi
-    /// funziona anche dentro un'altra transazione, e in caso di errore annulla
-    /// senza lasciare la connessione condivisa a metà di una transazione.
+    /// Runs `f` atomically: all or nothing. Uses a SAVEPOINT, so it
+    /// works inside another transaction too, and on error rolls back
+    /// without leaving the shared connection halfway through a transaction.
     pub fn atomic<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
         self.conn.execute_batch("SAVEPOINT atomic")?;
         match f() {
@@ -1901,7 +1904,7 @@ impl Db {
                     .conn
                     .execute_batch("ROLLBACK TO atomic; RELEASE atomic")
                 {
-                    log::warn!("annullamento della transazione non riuscito: {rb} (dopo: {e:#})");
+                    log::warn!("transaction rollback failed: {rb} (after: {e:#})");
                 }
                 Err(e)
             }
@@ -1953,9 +1956,39 @@ impl Db {
         Ok(())
     }
 
+    /// Saved adjustments, their version and whether the item is in the trash;
+    /// `None` if the item doesn't exist.
+    pub fn adjustments_state(&self, id: i64) -> Result<Option<AdjState>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT adjustments, adj_ver, trashed_at IS NOT NULL FROM assets WHERE id=?1",
+                [id],
+                |r| {
+                    Ok(AdjState {
+                        json: r.get(0)?,
+                        ver: r.get(1)?,
+                        trashed: r.get(2)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Saves the adjustments only if nobody changed them in the meantime
+    /// (same version `ver`) and the item is not in the Trash; false otherwise.
+    pub fn set_adjustments_if(&self, id: i64, json: &str, ver: i64) -> Result<bool> {
+        let n = self.conn.execute(
+            "UPDATE assets SET adjustments=?2, adj_ver=adj_ver+1 \
+             WHERE id=?1 AND adj_ver=?3 AND trashed_at IS NULL",
+            params![id, json, ver],
+        )?;
+        Ok(n == 1)
+    }
+
     pub fn set_location(&self, ids: &[i64], lat: Option<f64>, lon: Option<f64>) -> Result<()> {
-        // Entrambe le coordinate o nessuna, e solo valori veri sulla Terra:
-        // una mezza posizione o un NaN non devono finire nel catalogo.
+        // Both coordinates or neither, and only real values on Earth:
+        // half a position or a NaN must not end up in the catalog.
         let valid = match (lat, lon) {
             (None, None) => true,
             (Some(la), Some(lo)) => (-90.0..=90.0).contains(&la) && (-180.0..=180.0).contains(&lo),
@@ -1971,7 +2004,7 @@ impl Db {
         )
     }
 
-    /// Titolo e didascalia (vuoti = nessuno).
+    /// Title and caption (empty = none).
     pub fn set_text(&self, id: i64, title: Option<&str>, caption: Option<&str>) -> Result<()> {
         let clean = |s: Option<&str>| {
             s.map(str::trim)
@@ -1985,8 +2018,8 @@ impl Db {
         Ok(())
     }
 
-    /// Sposta la data di scatto: a un valore preciso (un elemento) oppure di
-    /// `shift` secondi (più elementi, es. fotocamera con l'ora sbagliata).
+    /// Moves the capture date: to an exact value (one item) or by
+    /// `shift` seconds (several items, e.g. a camera with the wrong time).
     pub fn set_taken_at(&self, ids: &[i64], at: Option<i64>, shift: i64) -> Result<()> {
         match at {
             Some(t) => self.update_each(
@@ -2010,7 +2043,7 @@ impl Db {
         )
     }
 
-    /// Salva i dati di scatto letti a posteriori dal file.
+    /// Saves shooting data read from the file after the fact.
     pub fn set_shot_info(&self, id: i64, s: &ShotInfo) -> Result<()> {
         self.conn.execute(
             "UPDATE assets SET iso=?2, exposure=?3, fnumber=?4, focal=?5, exif_read=1 WHERE id=?1",
@@ -2019,7 +2052,7 @@ impl Db {
         Ok(())
     }
 
-    // ---- Album ----
+    // ---- Albums ----
 
     pub fn create_album(
         &self,
@@ -2054,8 +2087,8 @@ impl Db {
     }
 
     pub fn delete_album(&self, id: i64) -> Result<()> {
-        // Elimina solo l'album: le foto restano nella libreria. Il contenuto
-        // di una cartella sale di un livello invece di sparire con lei.
+        // Deletes only the album: the photos stay in the library. The contents
+        // of a folder move up one level instead of disappearing with it.
         self.atomic(|| {
             self.conn.execute(
                 "UPDATE albums SET parent_id=(SELECT parent_id FROM albums WHERE id=?1) WHERE parent_id=?1",
@@ -2066,10 +2099,10 @@ impl Db {
         })
     }
 
-    /// Sposta un album o una cartella dentro una cartella (`None` = primo livello).
+    /// Moves an album or a folder into a folder (`None` = top level).
     pub fn move_album(&self, id: i64, parent: Option<i64>) -> Result<()> {
         if let Some(p) = parent {
-            // La destinazione deve essere una cartella e non stare dentro l'album stesso.
+            // The destination must be a folder and not be inside the album itself.
             let ok: bool = self.conn.query_row(
                 "WITH RECURSIVE up(id) AS (SELECT ?2 UNION SELECT al.parent_id FROM albums al JOIN up ON al.id = up.id WHERE al.parent_id IS NOT NULL)
                  SELECT (SELECT is_folder FROM albums WHERE id=?2) = 1 AND NOT EXISTS (SELECT 1 FROM up WHERE id = ?1)",
@@ -2101,8 +2134,8 @@ impl Db {
         Ok(())
     }
 
-    /// Ordine personalizzato: sposta gli elementi (nell'ordine dato) prima di
-    /// `before`, o in fondo se `None`. Passa l'album all'ordine personalizzato.
+    /// Custom order: moves the items (in the given order) before
+    /// `before`, or to the end if `None`. Switches the album to custom order.
     pub fn reorder_album(&self, album: i64, ids: &[i64], before: Option<i64>) -> Result<()> {
         self.atomic(|| {
             let mut cur: Vec<i64> = {
@@ -2115,7 +2148,7 @@ impl Db {
                     .collect::<rusqlite::Result<Vec<i64>>>()?;
                 v
             };
-            // Se l'album era ordinato per data, si parte dall'ordine che l'utente vede.
+            // If the album was sorted by date, start from the order the user sees.
             let sort = self.album_sort(album)?;
             if sort != AlbumSort::Manual {
                 let shown: Vec<i64> = self
@@ -2155,7 +2188,7 @@ impl Db {
         Ok(())
     }
 
-    /// Mostra l'originale invece della versione modificata in Apple Foto (o viceversa).
+    /// Shows the original instead of the version edited in Apple Photos (or vice versa).
     pub fn set_use_original(&self, id: i64, value: bool) -> Result<()> {
         self.conn.execute(
             "UPDATE assets SET use_original=?2, adj_ver=adj_ver+1 WHERE id=?1",
@@ -2221,11 +2254,11 @@ impl Db {
         Ok(rows)
     }
 
-    // ---- Volti e persone ----
+    // ---- Faces and people ----
 
-    /// Prossimi elementi da analizzare per i volti (foto, non video né screenshot).
-    /// Una versione alla volta (di solito c'è solo la 0): con l'uguaglianza
-    /// l'indice `assets_faces_todo` dà già l'ordine, senza ordinare tutto.
+    /// Next items to analyze for faces (photos, not videos or screenshots).
+    /// One version at a time (usually there is only 0): with equality
+    /// the `assets_faces_todo` index already gives the order, without sorting everything.
     pub fn faces_pending(&self, version: i64, limit: usize) -> Result<Vec<i64>> {
         let mut st = self.conn.prepare_cached(
             "SELECT id FROM assets WHERE faces_ver = ?1 AND kind != 'video' AND is_component = 0
@@ -2244,7 +2277,7 @@ impl Db {
         Ok(out)
     }
 
-    /// Avanzamento dell'analisi: (analizzate, totale).
+    /// Analysis progress: (analyzed, total).
     pub fn faces_progress(&self, version: i64) -> Result<(i64, i64)> {
         Ok(self.conn.query_row(
             "SELECT COALESCE(SUM(faces_ver >= ?1), 0), COUNT(*) FROM assets
@@ -2254,7 +2287,7 @@ impl Db {
         )?)
     }
 
-    /// Segna una foto come analizzata senza volti (es. file illeggibile).
+    /// Marks a photo as analyzed with no faces (e.g. unreadable file).
     pub fn mark_faces_done(&self, asset: i64, version: i64) -> Result<()> {
         self.conn.execute(
             "UPDATE assets SET faces_ver=?2 WHERE id=?1",
@@ -2263,10 +2296,10 @@ impl Db {
         Ok(())
     }
 
-    /// Salva i volti trovati in una foto (al posto di quelli automatici di
-    /// un'analisi precedente). Restituisce gli id dei nuovi volti e quelli
-    /// eliminati con il loro vettore (i ritagli in cache vanno cancellati,
-    /// il raggruppamento in memoria aggiornato).
+    /// Saves the faces found in a photo (replacing the automatic ones of
+    /// a previous analysis). Returns the ids of the new faces and those
+    /// deleted with their vector (cached crops must be deleted,
+    /// the in-memory clustering updated).
     pub fn save_faces(
         &self,
         asset: i64,
@@ -2293,8 +2326,8 @@ impl Db {
         })
     }
 
-    /// Volti ancora senza persona (e non tolti a mano), con il loro vettore:
-    /// gli unici da raggruppare.
+    /// Faces still without a person (and not removed by hand), with their vector:
+    /// the only ones to cluster.
     pub fn unassigned_faces(&self) -> Result<Vec<(i64, Vec<f32>)>> {
         let mut st = self.conn.prepare(
             "SELECT id, embedding FROM faces WHERE person_id IS NULL AND manual = 0 ORDER BY id",
@@ -2310,13 +2343,13 @@ impl Db {
         Ok(v)
     }
 
-    /// Tutto ciò che serve per ricostruire il raggruppamento dei volti, letto
-    /// in un'unica transazione (una sola fotografia coerente del catalogo):
-    /// somme per persona (vedi [`person_sums`](Self::person_sums)), volti
-    /// in attesa (vedi [`unassigned_faces`](Self::unassigned_faces)) e gli id
-    /// di tutti i volti contati nell'una o negli altri. Un volto eliminato
-    /// che non è tra questi id non va tolto dal raggruppamento ricostruito:
-    /// la fotografia lo esclude già.
+    /// Everything needed to rebuild the face clustering, read
+    /// in a single transaction (one consistent snapshot of the catalog):
+    /// sums per person (see [`person_sums`](Self::person_sums)), pending
+    /// faces (see [`unassigned_faces`](Self::unassigned_faces)) and the ids
+    /// of all faces counted in either. A deleted face
+    /// that is not among these ids must not be removed from the rebuilt clustering:
+    /// the snapshot already excludes it.
     pub fn face_cluster_snapshot(&self) -> Result<FaceClusterSnapshot> {
         self.atomic(|| {
             let sums = self.person_sums()?;
@@ -2339,8 +2372,8 @@ impl Db {
         })
     }
 
-    /// Somma dei vettori dei volti di ogni persona (il centro, da
-    /// normalizzare): letta in streaming, senza tenere in memoria i vettori.
+    /// Sum of the face vectors of each person (the center, to be
+    /// normalized): read as a stream, without keeping the vectors in memory.
     pub fn person_sums(&self) -> Result<Vec<(i64, Vec<f32>)>> {
         let mut st = self.conn.prepare(
             "SELECT person_id, embedding FROM faces WHERE person_id IS NOT NULL ORDER BY person_id",
@@ -2361,11 +2394,11 @@ impl Db {
         Ok(out)
     }
 
-    /// Applica un raggruppamento: `assign` = (volto, persona); `new_groups` =
-    /// gruppi di volti che diventano nuove persone senza nome. Restituisce
-    /// gli id delle nuove persone, nell'ordine dei gruppi. Le assegnazioni a
-    /// una persona che nel frattempo non esiste più (unita a un'altra) e ai
-    /// volti già sistemati dall'utente vengono ignorate.
+    /// Applies a clustering: `assign` = (face, person); `new_groups` =
+    /// groups of faces that become new unnamed people. Returns
+    /// the ids of the new people, in the order of the groups. Assignments to
+    /// a person that meanwhile no longer exists (merged into another) and to
+    /// faces already sorted out by the user are ignored.
     pub fn apply_clusters(
         &self,
         assign: &[(i64, i64)],
@@ -2395,9 +2428,9 @@ impl Db {
         })
     }
 
-    /// "Non è questa persona" per più foto insieme: i volti di `person` in
-    /// quelle foto restano senza persona e il raggruppamento non li riassegna.
-    /// Restituisce quanti volti sono stati staccati.
+    /// "Not this person" for several photos at once: the faces of `person` in
+    /// those photos stay without a person and clustering doesn't reassign them.
+    /// Returns how many faces were detached.
     pub fn remove_from_person(&self, person: i64, assets: &[i64]) -> Result<usize> {
         self.person_edited();
         let json = serde_json::to_string(assets)?;
@@ -2416,12 +2449,12 @@ impl Db {
         self.person_edits.set(self.person_edits.get() + 1);
     }
 
-    /// Numero di modifiche dell'utente a persone e volti (vedi `person_edits`).
+    /// Number of user changes to people and faces (see `person_edits`).
     pub fn person_edits(&self) -> u64 {
         self.person_edits.get()
     }
 
-    /// Elimina le persone senza nome rimaste senza volti.
+    /// Deletes unnamed people left without faces.
     fn drop_empty_persons(&self) -> Result<()> {
         self.conn.execute(
             "DELETE FROM persons WHERE name IS NULL AND id NOT IN (SELECT person_id FROM faces WHERE person_id IS NOT NULL)",
@@ -2430,8 +2463,8 @@ impl Db {
         Ok(())
     }
 
-    /// Persone da mostrare: prima quelle con un nome, poi le altre per numero
-    /// di foto (solo se compaiono in almeno `min_unnamed` foto).
+    /// People to show: first those with a name, then the others by number
+    /// of photos (only if they appear in at least `min_unnamed` photos).
     pub fn persons(&self, min_unnamed: i64) -> Result<Vec<Person>> {
         let mut st = self.conn.prepare_cached(
             "SELECT p.id, p.name, COUNT(DISTINCT a.id),
@@ -2458,8 +2491,8 @@ impl Db {
         Ok(v)
     }
 
-    /// Dà un nome a una persona. Se un'altra persona ha già quel nome, le due
-    /// vengono unite: restituisce l'id di quella che resta.
+    /// Gives a name to a person. If another person already has that name, the two
+    /// are merged: returns the id of the one that remains.
     pub fn name_person(&self, id: i64, name: Option<&str>) -> Result<i64> {
         self.person_edited();
         let name = name.map(str::trim).filter(|n| !n.is_empty());
@@ -2482,7 +2515,7 @@ impl Db {
         Ok(id)
     }
 
-    /// Sposta tutti i volti di `from` in `into` ed elimina `from`.
+    /// Moves all faces of `from` into `into` and deletes `from`.
     pub fn merge_persons(&self, from: i64, into: i64) -> Result<()> {
         self.person_edited();
         if from == into {
@@ -2499,7 +2532,7 @@ impl Db {
         })
     }
 
-    /// Nasconde (o rimostra) una persona dall'elenco.
+    /// Hides (or shows again) a person in the list.
     pub fn set_person_hidden(&self, id: i64, hidden: bool) -> Result<()> {
         self.conn.execute(
             "UPDATE persons SET hidden=?2 WHERE id=?1",
@@ -2508,8 +2541,8 @@ impl Db {
         Ok(())
     }
 
-    /// Assegna un volto a una persona. `None` = "non è questa persona": il
-    /// volto resta senza persona e il raggruppamento automatico non lo riassegna.
+    /// Assigns a face to a person. `None` = "not this person": the
+    /// face stays without a person and automatic clustering doesn't reassign it.
     pub fn set_face_person(&self, face: i64, person: Option<i64>) -> Result<()> {
         self.person_edited();
         self.atomic(|| {
@@ -2521,7 +2554,7 @@ impl Db {
         })
     }
 
-    /// Persona con quel nome (creata se non esiste).
+    /// Person with that name (created if it doesn't exist).
     pub fn person_by_name(&self, name: &str, now: i64) -> Result<i64> {
         let name = name.trim();
         anyhow::ensure!(!name.is_empty(), tr!(EmptyName));
@@ -2543,7 +2576,7 @@ impl Db {
         Ok(self.conn.last_insert_rowid())
     }
 
-    /// Volti di una foto, con il nome della persona se nota.
+    /// Faces of a photo, with the person's name if known.
     pub fn asset_faces(&self, asset: i64) -> Result<Vec<FaceInfo>> {
         let mut st = self.conn.prepare_cached(
             "SELECT f.id, f.x, f.y, f.w, f.h, f.person_id, p.name FROM faces f
@@ -2562,7 +2595,7 @@ impl Db {
         Ok(v)
     }
 
-    /// Foto e riquadro di un volto (per ritagliarne l'immagine).
+    /// Photo and box of a face (to crop its image).
     pub fn face_rect(&self, face: i64) -> Result<Option<(i64, [f64; 4])>> {
         Ok(self
             .conn
@@ -2574,7 +2607,7 @@ impl Db {
             .optional()?)
     }
 
-    /// Vero se il catalogo non ha ancora nessun elemento.
+    /// True if the catalog has no items yet.
     pub fn is_empty(&self) -> Result<bool> {
         Ok(!self
             .conn
@@ -2582,8 +2615,8 @@ impl Db {
             .exists([])?)
     }
 
-    /// Tutto ciò che un export della libreria comprende: elementi non nel
-    /// cestino (anche nascosti), senza le parti collegate (escono con la foto).
+    /// Everything a library export includes: items not in the
+    /// trash (hidden ones too), without the linked parts (they go out with the photo).
     pub fn library_ids(&self) -> Result<Vec<i64>> {
         let mut st = self.conn.prepare("SELECT id FROM assets WHERE trashed_at IS NULL AND is_component = 0 ORDER BY taken_at, id")?;
         let v = st
@@ -2592,7 +2625,7 @@ impl Db {
         Ok(v)
     }
 
-    /// Elementi che hanno miniature e anteprime (tutti tranne le parti collegate).
+    /// Items that have thumbnails and previews (all except the linked parts).
     pub fn display_ids(&self) -> Result<Vec<i64>> {
         let mut st = self.conn.prepare(
             "SELECT id FROM assets WHERE is_component = 0 ORDER BY taken_at DESC, id DESC",
@@ -2603,15 +2636,15 @@ impl Db {
         Ok(v)
     }
 
-    /// Aggiorna le statistiche usate dal pianificatore di SQLite (dopo import,
-    /// analisi dei volti, alla chiusura): costa poco e tiene buoni gli indici.
+    /// Updates the statistics used by the SQLite query planner (after imports,
+    /// face analysis, on close): cheap, and keeps the indexes effective.
     pub fn optimize(&self) {
         if let Err(e) = self.conn.execute_batch("PRAGMA optimize;") {
             log::warn!("PRAGMA optimize: {e}");
         }
     }
 
-    /// Righe scritte da questa connessione da quando è aperta.
+    /// Rows written by this connection since it was opened.
     pub fn total_changes(&self) -> u64 {
         self.conn.total_changes()
     }
@@ -2632,8 +2665,8 @@ impl Db {
     }
 
     pub fn stats(&self) -> Result<Stats> {
-        // Ogni conteggio legge solo un indice "coprente" (griglia, RAW, mappa),
-        // mai le righe complete: istantaneo anche con centinaia di migliaia di foto.
+        // Each count reads only a "covering" index (grid, RAW, map),
+        // never the full rows: instant even with hundreds of thousands of photos.
         Ok(self.conn.query_row(
             "SELECT g.n, g.photos, g.videos,
                (SELECT COUNT(*) FROM assets WHERE kind='raw' AND trashed_at IS NULL AND hidden=0),
@@ -2658,10 +2691,10 @@ impl Db {
     }
 }
 
-/// Mese da un nome in una delle lingue dell'interfaccia, qualunque sia quella
-/// attiva ("agosto", "August", "août"/"aout", "серпень"/"серпня", "августа"…).
-/// Le abbreviazioni di 3 lettere ("ago", "aug") valgono solo per italiano e
-/// inglese: in altre lingue coinciderebbero con parole comuni (portoghese "out").
+/// Month from a name in one of the UI languages, whichever is
+/// active ("agosto", "August", "août"/"aout", "серпень"/"серпня", "августа"…).
+/// 3-letter abbreviations ("ago", "aug") apply only to Italian and
+/// English: in other languages they would clash with common words (Portuguese "out").
 fn month_number(w: &str) -> Option<u32> {
     const IT: [&str; 12] = [
         "gennaio",
@@ -2691,7 +2724,7 @@ fn month_number(w: &str) -> Option<u32> {
         "november",
         "december",
     ];
-    // Senza accenti (si confronta con la parola privata degli accenti).
+    // Without accents (compared with the word stripped of accents).
     const OTHER: [[&str; 12]; 8] = [
         [
             "janvier",
@@ -2749,7 +2782,7 @@ fn month_number(w: &str) -> Option<u32> {
             "novembro",
             "dezembro",
         ],
-        // Ucraino e russo: nominativo e genitivo («12 серпня», «12 августа»).
+        // Ukrainian and Russian: nominative and genitive («12 серпня», «12 августа»).
         [
             "січень",
             "лютий",
@@ -2807,7 +2840,7 @@ fn month_number(w: &str) -> Option<u32> {
             "декабря",
         ],
     ];
-    // Nome intero oppure abbreviazione di 3 lettere ("ago", "dic").
+    // Full name or 3-letter abbreviation ("ago", "dic").
     let find = |names: &[&str; 12]| {
         names
             .iter()
@@ -2829,7 +2862,7 @@ fn month_number(w: &str) -> Option<u32> {
         .map(|i| i as u32 + 1)
 }
 
-/// Lettere latine accentate ridotte alla base ("août" → "aout", "märz" → "marz").
+/// Accented Latin letters reduced to the base ("août" → "aout", "märz" → "marz").
 fn strip_accents(w: &str) -> String {
     w.chars()
         .map(|c| match c {
@@ -2844,7 +2877,7 @@ fn strip_accents(w: &str) -> String {
         .collect()
 }
 
-/// Tiene solo le righe con un hash valido; le altre finiscono nel registro.
+/// Keeps only rows with a valid hash; the others end up in the log.
 fn valid_only<T>(rows: Vec<T>, table: &str, hash: impl Fn(&T) -> &String) -> Vec<T> {
     let before = rows.len();
     let v: Vec<T> = rows
@@ -2853,21 +2886,25 @@ fn valid_only<T>(rows: Vec<T>, table: &str, hash: impl Fn(&T) -> &String) -> Vec
         .collect();
     if v.len() < before {
         log::warn!(
-            "{table}: {} righe con un hash non valido ignorate",
+            "{table}: {} rows with an invalid hash ignored",
             before - v.len()
         );
     }
     v
 }
 
-/// Cartella dei backup del catalogo, accanto a `library.db`.
-/// Controllo di integrità completo di un catalogo su disco (aperto in sola
-/// lettura, senza toccarlo). Errore se SQLite trova problemi.
+/// Folder of the catalog backups, next to `library.db`.
+/// Full integrity check of a catalog on disk (opened read-only,
+/// without touching it). Error if SQLite finds problems.
 pub fn check_integrity(path: &Path, quick: bool) -> Result<()> {
     let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    // `quick_check` salta il confronto tra tabelle e indici: molto più
-    // veloce su cataloghi grandi, abbastanza per una copia appena fatta.
-    let pragma = if quick { "PRAGMA quick_check(1)" } else { "PRAGMA integrity_check(1)" };
+    // `quick_check` skips the comparison between tables and indexes: much
+    // faster on large catalogs, enough for a freshly made copy.
+    let pragma = if quick {
+        "PRAGMA quick_check(1)"
+    } else {
+        "PRAGMA integrity_check(1)"
+    };
     let res: String = conn.query_row(pragma, [], |r| r.get(0))?;
     anyhow::ensure!(res == "ok", "{}: {res}", tr!(CatalogDamaged));
     Ok(())
@@ -2877,21 +2914,26 @@ pub fn backup_dir(db_path: &Path) -> std::path::PathBuf {
     db_path.parent().unwrap_or(Path::new(".")).join("backups")
 }
 
-/// Backup di sicurezza tenuti per ogni tipo (prima di un import, prima di un
-/// ripristino, catalogo danneggiato, prima delle migrazioni): i 2 più
-/// recenti, i più vecchi vengono eliminati. Per quelli periodici vale
-/// [`AUTO_BACKUPS_KEPT`]; quelli manuali non si eliminano mai da soli.
+/// Safety backups kept for each kind (before an import, before a
+/// restore, damaged catalog, before migrations): the 2 most
+/// recent, older ones are deleted. For periodic ones
+/// [`AUTO_BACKUPS_KEPT`] applies; manual ones are never deleted automatically.
 pub const BACKUPS_KEPT_PER_LABEL: usize = 2;
 
-/// Etichetta dei backup periodici fatti all'apertura (nome dei file su
-/// disco: non va cambiata).
-pub const AUTO_BACKUP_LABEL: &str = "automatico";
+/// Label of the periodic backups made on open (part of the file name on
+/// disk). Up to 0.1.9 the labels were Italian: `backup_family` still reads
+/// those names, so old backups keep their retention.
+pub const AUTO_BACKUP_LABEL: &str = "auto";
 
-/// Backup periodici tenuti (al massimo uno ogni 24 ore, solo se il catalogo
-/// è cambiato e se un altro backup non è già in corso).
+/// Label of the backups made before a catalog migration, followed by the
+/// new schema version (`before-v6`).
+pub const BEFORE_MIGRATION_PREFIX: &str = "before-v";
+
+/// Periodic backups kept (at most one every 24 hours, only if the catalog
+/// changed and another backup isn't already running).
 pub const AUTO_BACKUPS_KEPT: usize = 3;
 
-/// Quanti backup tenere per un tipo.
+/// How many backups to keep for a kind.
 fn kept_for(family: &str) -> usize {
     if family == AUTO_BACKUP_LABEL {
         AUTO_BACKUPS_KEPT
@@ -2900,41 +2942,57 @@ fn kept_for(family: &str) -> usize {
     }
 }
 
-/// Famiglia di un backup fatto dall'app, dal nome del file
-/// (`library-AAAAMMGG-HHMMSS-<etichetta>.db`): i backup della stessa famiglia
-/// si contano insieme per la pulizia (vedi `kept_for`). `None` per quelli da
-/// non toccare mai (manuali o sconosciuti). I backup prima delle migrazioni
-/// (`prima-della-vN`) sono una famiglia sola, qualunque sia la versione.
-/// `giornaliero` è l'etichetta usata dalle versioni precedenti per i backup
-/// periodici (ora `automatico`): conta nella stessa famiglia, così i
-/// vecchi escono man mano che se ne fanno di nuovi.
+/// Family of a backup made by the app, from the file name
+/// (`library-YYYYMMDD-HHMMSS-<label>.db`): backups of the same family
+/// are counted together for cleanup (see `kept_for`). `None` for those
+/// never to touch (manual or unknown). Backups before migrations
+/// (`before-vN`) are a single family, whatever the version.
+/// The Italian labels written up to 0.1.9 count in the same family as
+/// their English names (`giornaliero` is the even older name of the
+/// periodic ones), so the old backups go away as new ones are made.
 fn backup_family(name: &str) -> Option<&'static str> {
     let label = name
         .strip_prefix("library-")?
         .strip_suffix(".db")?
         .get(16..)?;
     match label {
-        "prima-dell-import" => Some("prima-dell-import"),
-        "prima-del-ripristino" => Some("prima-del-ripristino"),
-        "danneggiato" => Some("danneggiato"),
-        // Legacy: backup periodici delle versioni precedenti.
-        "giornaliero" | "automatico" => Some(AUTO_BACKUP_LABEL),
-        l if l.starts_with("prima-della-v") => Some("prima-della-v"),
+        "before-import" | "prima-dell-import" => Some("before-import"),
+        "before-restore" | "prima-del-ripristino" => Some("before-restore"),
+        "damaged" | "danneggiato" => Some("damaged"),
+        "auto" | "automatico" | "giornaliero" => Some(AUTO_BACKUP_LABEL),
+        l if l.starts_with(BEFORE_MIGRATION_PREFIX) || l.starts_with("prima-della-v") => {
+            Some(BEFORE_MIGRATION_PREFIX)
+        }
         _ => None,
     }
 }
 
-/// Suffisso delle copie del catalogo (e di WAL e indice) fatte da parte
-/// all'inizio di un ripristino, nella cartella dei backup.
-pub const RESTORE_ASIDE_SUFFIX: &str = ".ripristino.tmp";
+/// Is this file name a periodic backup (also with the labels written up
+/// to 0.1.9)?
+pub fn is_auto_backup(name: &str) -> bool {
+    backup_family(name) == Some(AUTO_BACKUP_LABEL)
+}
 
-/// Dopo quanto un file temporaneo nella cartella dei backup (backup in
-/// scrittura, copia da parte di un ripristino) è un resto da togliere.
+/// Suffix of the copies of the catalog (and of WAL and index) set aside
+/// at the start of a restore, in the backups folder.
+pub const RESTORE_ASIDE_SUFFIX: &str = ".restore-aside.tmp";
+
+/// The same suffix as written up to 0.1.9: such leftovers are still
+/// recognized and cleaned up.
+pub const LEGACY_RESTORE_ASIDE_SUFFIX: &str = ".ripristino.tmp";
+
+/// Copy set aside by a restore, with the current or the old suffix.
+pub fn is_restore_aside(name: &str) -> bool {
+    name.ends_with(RESTORE_ASIDE_SUFFIX) || name.ends_with(LEGACY_RESTORE_ASIDE_SUFFIX)
+}
+
+/// After how long a temporary file in the backups folder (backup being
+/// written, copy set aside by a restore) is a leftover to remove.
 const BACKUP_TEMP_STALE: std::time::Duration = std::time::Duration::from_secs(600);
 
-/// Cartelle dei backup con un ripristino in corso in questo processo: le
-/// loro copie da parte (`RESTORE_ASIDE_SUFFIX`) non si toccano, qualunque
-/// sia la data del file (la copia può avere quella del catalogo).
+/// Backup folders with a restore in progress in this process: their
+/// set-aside copies (`RESTORE_ASIDE_SUFFIX`) are not touched, whatever
+/// the file date (the copy may have the catalog's one).
 static RESTORES_IN_PROGRESS: std::sync::Mutex<Vec<std::path::PathBuf>> =
     std::sync::Mutex::new(Vec::new());
 
@@ -2942,22 +3000,17 @@ fn restore_key(dir: &Path) -> std::path::PathBuf {
     dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf())
 }
 
-/// Un ripristino comincia a mettere copie da parte in `dir`: fino a
-/// `restore_aside_end` la pulizia non le tocca.
+/// A restore starts putting copies aside in `dir`: until
+/// `restore_aside_end` the cleanup doesn't touch them.
 pub(crate) fn restore_aside_begin(dir: &Path) {
     let key = restore_key(dir);
-    RESTORES_IN_PROGRESS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push(key);
+    RESTORES_IN_PROGRESS.lock_ok().push(key);
 }
 
-/// Vedi `restore_aside_begin` (una voce sola per chiamata).
+/// See `restore_aside_begin` (a single entry per call).
 pub(crate) fn restore_aside_end(dir: &Path) {
     let key = restore_key(dir);
-    let mut g = RESTORES_IN_PROGRESS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut g = RESTORES_IN_PROGRESS.lock_ok();
     if let Some(i) = g.iter().position(|k| *k == key) {
         g.remove(i);
     }
@@ -2965,35 +3018,29 @@ pub(crate) fn restore_aside_end(dir: &Path) {
 
 pub(crate) fn restore_in_progress(dir: &Path) -> bool {
     let key = restore_key(dir);
-    RESTORES_IN_PROGRESS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .contains(&key)
+    RESTORES_IN_PROGRESS.lock_ok().contains(&key)
 }
 
-/// Backup in corso di ripristino in questo processo (percorso completo): la
-/// pulizia non li elimina finché il ripristino non è finito, anche se nel
-/// frattempo un backup nuovo della stessa famiglia li rende i più vecchi.
+/// Backups being restored in this process (full path): the
+/// cleanup doesn't delete them until the restore is finished, even if
+/// meanwhile a new backup of the same family makes them the oldest.
 static PROTECTED_BACKUPS: std::sync::Mutex<Vec<std::path::PathBuf>> =
     std::sync::Mutex::new(Vec::new());
 
-/// Protegge un backup dalla pulizia finché vive (vedi `PROTECTED_BACKUPS`).
+/// Protects a backup from cleanup while it lives (see `PROTECTED_BACKUPS`).
 pub(crate) struct ProtectedBackup(std::path::PathBuf);
 
 impl ProtectedBackup {
     pub(crate) fn new(path: &Path) -> Self {
         let key = restore_key(path);
-        PROTECTED_BACKUPS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(key.clone());
+        PROTECTED_BACKUPS.lock_ok().push(key.clone());
         Self(key)
     }
 }
 
 impl Drop for ProtectedBackup {
     fn drop(&mut self) {
-        let mut g = PROTECTED_BACKUPS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = PROTECTED_BACKUPS.lock_ok();
         if let Some(i) = g.iter().position(|k| *k == self.0) {
             g.remove(i);
         }
@@ -3002,16 +3049,13 @@ impl Drop for ProtectedBackup {
 
 fn is_protected_backup(path: &Path) -> bool {
     let key = restore_key(path);
-    PROTECTED_BACKUPS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .contains(&key)
+    PROTECTED_BACKUPS.lock_ok().contains(&key)
 }
 
-/// Elimina i backup automatici oltre i più recenti per ogni tipo, ciascuno
-/// con il suo WAL e il suo indice (`-wal`, `-shm`, presenti nelle copie
-/// grezze di un catalogo danneggiato), più i temporanei rimasti da backup o
-/// ripristini interrotti (più vecchi di 10 minuti).
+/// Deletes automatic backups beyond the most recent ones for each kind, each
+/// with its WAL and its index (`-wal`, `-shm`, present in the raw
+/// copies of a damaged catalog), plus the temporary files left by interrupted
+/// backups or restores (older than 10 minutes).
 pub fn prune_backups(dir: &Path) {
     let mut names: Vec<String> = std::fs::read_dir(dir)
         .into_iter()
@@ -3019,20 +3063,20 @@ pub fn prune_backups(dir: &Path) {
         .flatten()
         .filter_map(|e| e.file_name().to_str().map(str::to_string))
         .collect();
-    // Il nome comincia con data e ora: in ordine inverso, i più recenti prima.
+    // The name starts with date and time: in reverse order, most recent first.
     names.sort_by(|a, b| b.cmp(a));
-    let remove = |n: &str| match std::fs::remove_file(dir.join(n)) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => log::warn!("{n}: backup vecchio non eliminato: {e}"),
+    let remove = |n: &str| {
+        if let Err(e) = crate::fsx::remove_file_if_exists(&dir.join(n)) {
+            log::warn!("{n}: old backup not deleted: {e}");
+        }
     };
     let mut seen: std::collections::HashMap<&'static str, usize> = std::collections::HashMap::new();
     let restoring = restore_in_progress(dir);
     for n in &names {
-        let aside = n.ends_with(RESTORE_ASIDE_SUFFIX);
+        let aside = is_restore_aside(n);
         let temp = (n.starts_with(".library-") && n.ends_with(".tmp")) || aside;
         if temp {
-            // Copie da parte di un ripristino ancora in corso: servono.
+            // Copies set aside by a restore still in progress: they are needed.
             if aside && restoring {
                 continue;
             }
@@ -3050,12 +3094,12 @@ pub fn prune_backups(dir: &Path) {
         let k = seen.entry(f).or_default();
         *k += 1;
         if *k > kept_for(f) {
-            // Un backup che si sta ripristinando resta (si toglie alla
-            // prossima pulizia).
+            // A backup being restored stays (it is removed at the
+            // next cleanup).
             if is_protected_backup(&dir.join(n)) {
                 continue;
             }
-            // WAL e indice prima del catalogo: mai rimasti senza il loro file.
+            // WAL and index before the catalog: never left without their file.
             remove(&format!("{n}-wal"));
             remove(&format!("{n}-shm"));
             remove(n);
@@ -3063,8 +3107,8 @@ pub fn prune_backups(dir: &Path) {
     }
 }
 
-/// Versione del formato letta dal catalogo: un intero da 1 in su (anche
-/// scritto come testo); `None` per qualunque altro valore.
+/// Format version read from the catalog: an integer from 1 up (even
+/// written as text); `None` for any other value.
 fn schema_number(v: &rusqlite::types::Value) -> Option<i64> {
     use rusqlite::types::Value;
     let n = match v {
@@ -3075,35 +3119,49 @@ fn schema_number(v: &rusqlite::types::Value) -> Option<i64> {
     (n >= 1).then_some(n)
 }
 
-/// Dati temporanei di SQLite su file (`PRAGMA temp_store = FILE`) finché
-/// vive: al drop tornano in memoria.
+/// SQLite temporary data on file (`PRAGMA temp_store = FILE`) while
+/// it lives: on drop it goes back to memory.
 struct TempOnDisk<'a>(&'a Connection);
 
 impl Drop for TempOnDisk<'_> {
     fn drop(&mut self) {
         if let Err(e) = self.0.execute_batch("PRAGMA temp_store = MEMORY;") {
-            log::warn!("temp_store non riportato in memoria: {e}");
+            log::warn!("temp_store not set back to memory: {e}");
         }
     }
 }
 
-/// Spazio libero richiesto per un backup, in multipli della dimensione del
-/// catalogo: la copia stessa più il margine per il WAL e per il lavoro
-/// dell'app (un disco riempito dal backup bloccherebbe tutto il resto).
+/// Free space required for a backup, in multiples of the catalog
+/// size: the copy itself plus headroom for the WAL and for the
+/// app's work (a disk filled by the backup would block everything else).
 const BACKUP_SPACE_FACTOR: u64 = 3;
 
-/// Tipo di backup, per lo spazio libero che richiede.
+/// Kind of backup, for the free space it requires.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BackupKind {
-    /// Backup ordinario: [`BACKUP_SPACE_FACTOR`] volte il catalogo.
+    /// Ordinary backup: [`BACKUP_SPACE_FACTOR`] times the catalog.
     Normal,
-    /// Backup prima di una migrazione dello schema: senza, la libreria non
-    /// si apre, quindi basta la copia più un quinto di margine (vedi
+    /// Backup before a schema migration: without it, the library doesn't
+    /// open, so the copy plus a fifth of headroom is enough (see
     /// [`backup_space_needed`]).
     Migration,
 }
 
-/// Spazio libero richiesto per il backup di un catalogo di `size` byte.
+/// First local timestamp (`YYYYMMDD-HHMMSS`), from now on, for which
+/// `is_taken` is false: on a clash it moves to the next second, so names built
+/// from it never overwrite each other and stay in time order.
+pub(crate) fn free_stamp(is_taken: impl Fn(&str) -> bool) -> String {
+    let mut when = chrono::Local::now();
+    loop {
+        let stamp = when.format("%Y%m%d-%H%M%S").to_string();
+        if !is_taken(&stamp) {
+            return stamp;
+        }
+        when += chrono::Duration::seconds(1);
+    }
+}
+
+/// Free space required for the backup of a catalog of `size` bytes.
 fn backup_space_needed(size: u64, kind: BackupKind) -> u64 {
     match kind {
         BackupKind::Normal => size.saturating_mul(BACKUP_SPACE_FACTOR),
@@ -3111,16 +3169,16 @@ fn backup_space_needed(size: u64, kind: BackupKind) -> u64 {
     }
 }
 
-/// Errore con il tipo `NoSpace` se `free` (sconosciuto: si prova) non basta
-/// per un backup che richiede `needed` byte.
+/// Error of kind `NoSpace` if `free` (unknown: we try) is not enough
+/// for a backup that requires `needed` bytes.
 fn check_backup_space(needed: u64, free: Option<u64>, kind: BackupKind) -> Result<()> {
     let Some(free) = free.filter(|&f| f < needed) else {
         return Ok(());
     };
     let (needed, free) = (crate::i18n::fmt_bytes(needed), crate::i18n::fmt_bytes(free));
-    // Con il tipo: prima di un import l'interfaccia offre "Importa
-    // comunque" (senza backup); prima di una migrazione si spiega che la
-    // libreria si apre solo liberando spazio.
+    // With the kind: before an import the UI offers "Import
+    // anyway" (without backup); before a migration it explains that the
+    // library opens only by freeing up space.
     let msg = match kind {
         BackupKind::Normal => tr!(BackupNoSpace, needed = needed, free = free),
         BackupKind::Migration => tr!(MigrationNoSpace, needed = needed, free = free),
@@ -3146,20 +3204,21 @@ fn backup_to_with(
     )?;
     let needed = backup_space_needed(size.max(0) as u64, kind);
     check_backup_space(needed, crate::store::free_space(dir), kind)?;
-    // Nome libero: due backup nello stesso secondo (es. uno automatico e
-    // uno manuale con la stessa etichetta) non si sovrascrivono; si passa al
-    // secondo successivo, così i nomi restano in ordine di tempo.
-    let mut when = chrono::Local::now();
-    let (dest, tmp) = loop {
-        let stamp = when.format("%Y%m%d-%H%M%S");
-        let dest = dir.join(format!("library-{stamp}-{label}.db"));
-        let tmp = dir.join(format!(".library-{stamp}-{label}.tmp"));
-        if !dest.exists() && !tmp.exists() {
-            break (dest, tmp);
-        }
-        when += chrono::Duration::seconds(1);
+    // Free name: two backups in the same second (e.g. an automatic one and
+    // a manual one with the same label) don't overwrite each other; move to the
+    // next second, so the names stay in time order.
+    let names = |stamp: &str| {
+        (
+            dir.join(format!("library-{stamp}-{label}.db")),
+            dir.join(format!(".library-{stamp}-{label}.tmp")),
+        )
     };
-    // Una copia a metà (disco pieno, errore) non resta.
+    let stamp = free_stamp(|stamp| {
+        let (dest, tmp) = names(stamp);
+        dest.exists() || tmp.exists()
+    });
+    let (dest, tmp) = names(&stamp);
+    // A half-written copy (disk full, error) doesn't stay.
     if let Err(e) = conn.execute("VACUUM INTO ?1", [tmp.to_string_lossy()]) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e.into());
@@ -3171,7 +3230,7 @@ fn backup_to_with(
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
-    // La rinomina deve arrivare sul disco come il contenuto.
+    // The rename must reach the disk like the contents.
     crate::store::sync_dir(dir);
     prune_backups(dir);
     Ok(dest)
@@ -3180,6 +3239,25 @@ fn backup_to_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn free_stamp_skips_taken_seconds_in_order() {
+        let first = free_stamp(|_| false);
+        let taken = std::cell::RefCell::new(Vec::new());
+        // The first three candidates are taken: the fourth comes back,
+        // later than all of them.
+        let got = free_stamp(|s| {
+            let mut t = taken.borrow_mut();
+            t.push(s.to_string());
+            t.len() <= 3
+        });
+        let t = taken.into_inner();
+        assert_eq!(t.len(), 4);
+        assert!(t.windows(2).all(|w| w[0] < w[1]), "{t:?}");
+        assert_eq!(got, t[3]);
+        assert!(got.as_str() > first.as_str());
+        assert_eq!(got.len(), "YYYYMMDD-HHMMSS".len());
+    }
 
     impl Db {
         fn insert_blob_test(&self, hash: &str, codec: &str, orig: u64, stored: u64) -> Result<()> {
@@ -3211,7 +3289,7 @@ mod tests {
         let al = db.create_album("Mare", None, false, 0, None).unwrap();
         db.add_to_album(al, &[id]).unwrap();
 
-        // Fuori dal cestino non si elimina nulla.
+        // Outside the trash nothing is deleted.
         let p = db.purge(&[id]).unwrap();
         assert_eq!((p.ids.len(), p.freed.len()), (0, 0));
         assert!(db.asset(id).unwrap().is_some());
@@ -3221,10 +3299,10 @@ mod tests {
         assert_eq!(p.ids, [id]);
         let mut hs: Vec<_> = p.freed.iter().map(|(h, _)| h.as_str()).collect();
         hs.sort();
-        assert_eq!(hs, ["orig", "render"], "originale e modifica liberati");
+        assert_eq!(hs, ["orig", "render"], "original and edit freed");
         assert!(
             db.asset(rid).unwrap().is_none(),
-            "la render modificata se ne va con la foto"
+            "the edited render goes away with the photo"
         );
         assert!(db.is_tombstoned("applephotos", "UUID-1").unwrap());
         assert!(db.source_asset("applephotos", "UUID-1").unwrap().is_none());
@@ -3268,9 +3346,9 @@ mod tests {
         assert_eq!(db.stats().unwrap().orig_bytes, 10);
     }
 
-    /// Catalogo come lo lascia la v0.1.3 (schema v3): `n` elementi importati
-    /// da cartella, ognuno con un volto (vettori f32), qualche eliminazione
-    /// ricordata e l'indice della griglia nella forma di allora.
+    /// Catalog as v0.1.3 leaves it (schema v3): `n` items imported
+    /// from a folder, each with a face (f32 vectors), some remembered
+    /// deletions and the grid index in its form at the time.
     fn v3_catalog(path: &Path, n: i64) {
         let c = Connection::open(path).unwrap();
         c.execute_batch(SCHEMA).unwrap();
@@ -3295,7 +3373,7 @@ mod tests {
                 params![i, h, format!("IMG_{i:05}.JPG")],
             )
             .unwrap();
-            let src = format!("/Users/qualcuno/Pictures/Vacanze 2023/Scheda SD/DCIM/100CANON/IMG_{i:05}.JPG|4123456|1692000000123456789");
+            let src = format!("/Users/someone/Pictures/Holiday 2023/SD Card/DCIM/100CANON/IMG_{i:05}.JPG|4123456|1692000000123456789");
             tx.execute(
                 "INSERT INTO source_map VALUES ('folder', ?1, ?2)",
                 params![src, i],
@@ -3328,7 +3406,7 @@ mod tests {
         let path = dir.path().join("library.db");
         v3_catalog(&path, 20);
         {
-            // Catalogo v4 come lo lascia la v0.1.5.
+            // v4 catalog as v0.1.5 leaves it.
             let c = Connection::open(&path).unwrap();
             c.execute_batch(MIGRATIONS[2]).unwrap();
             c.execute_batch(
@@ -3339,7 +3417,7 @@ mod tests {
         }
         let db = Db::open(&path).unwrap();
         assert_eq!(db.schema_version().unwrap(), Some(5));
-        // Dati e ricerca di prima restano.
+        // Previous data and search remain.
         assert_eq!(db.grid(Filter::All).unwrap().len(), 20);
         let ids = |q: &str| -> Vec<i64> { db.search(q).unwrap().iter().map(|g| g.0).collect() };
         assert_eq!(ids("tramonto"), vec![3]);
@@ -3348,7 +3426,7 @@ mod tests {
             .query_row("SELECT rating FROM assets WHERE id=3", [], |r| r.get(0))
             .unwrap();
         assert_eq!(rating, 0);
-        // Le parole chiave entrano nella ricerca e la seguono nei cambi.
+        // Keywords enter the search and follow it through changes.
         db.conn
             .execute_batch(
                 "INSERT INTO keywords(id, name, name_key, parent_id, created_at) VALUES (1, 'Montagna', 'montagna', NULL, 0);
@@ -3359,12 +3437,12 @@ mod tests {
             )
             .unwrap();
         assert_eq!(ids("dolomiti"), vec![5]);
-        // Gli antenati entrano nella ricerca: "montagna" trova anche la foto
-        // collegata solo a "Dolomiti".
+        // Ancestors enter the search: "montagna" also finds the photo
+        // linked only to "Dolomiti".
         let mut m = ids("montagna");
         m.sort();
         assert_eq!(m, vec![5, 6]);
-        // Spostare una parola chiave aggiorna le foto dei discendenti.
+        // Moving a keyword updates the photos of the descendants.
         db.conn
             .execute("UPDATE keywords SET parent_id=3 WHERE id=2", [])
             .unwrap();
@@ -3373,27 +3451,37 @@ mod tests {
         db.conn
             .execute("UPDATE keywords SET parent_id=1 WHERE id=2", [])
             .unwrap();
-        // Niente cicli, niente "|" nel nome, niente doppioni anche non ASCII.
+        // No cycles, no "|" in the name, no duplicates even non-ASCII.
         assert!(db
             .conn
             .execute("UPDATE keywords SET parent_id=2 WHERE id=1", [])
             .is_err());
         assert!(db
             .conn
-            .execute("INSERT INTO keywords(name, name_key, created_at) VALUES ('a|b', 'a|b', 0)", [])
+            .execute(
+                "INSERT INTO keywords(name, name_key, created_at) VALUES ('a|b', 'a|b', 0)",
+                []
+            )
             .is_err());
         assert!(db
             .conn
-            .execute("INSERT INTO keywords(name, name_key, created_at) VALUES ('MARE', 'mare', 0)", [])
+            .execute(
+                "INSERT INTO keywords(name, name_key, created_at) VALUES ('MARE', 'mare', 0)",
+                []
+            )
             .is_err());
         assert!(db
             .conn
             .execute("UPDATE assets SET rating=6 WHERE id=1", [])
             .is_err());
-        // Al massimo 8 livelli: una catena 100..107, poi un ramo di 3
-        // livelli (200..202) che si può spostare solo dove ci sta.
+        // At most 8 levels: a chain 100..107, then a branch of 3
+        // levels (200..202) that can only be moved where it fits.
         for i in 0..8 {
-            let parent = if i == 0 { "NULL".to_string() } else { (99 + i).to_string() };
+            let parent = if i == 0 {
+                "NULL".to_string()
+            } else {
+                (99 + i).to_string()
+            };
             db.conn
                 .execute(
                     &format!("INSERT INTO keywords(id, parent_id, name, name_key, created_at) VALUES ({}, {parent}, 'l{i}', 'l{i}', 0)", 100 + i),
@@ -3431,8 +3519,8 @@ mod tests {
             .execute("DELETE FROM asset_keywords WHERE asset_id=6", [])
             .unwrap();
         assert_eq!(ids("montagna"), vec![5]);
-        // Eliminare la parola chiave padre toglie anche le figlie e i
-        // collegamenti, e la ricerca non le trova più.
+        // Deleting the parent keyword also removes the children and the
+        // links, and the search no longer finds them.
         db.conn
             .execute("DELETE FROM keywords WHERE id=1", [])
             .unwrap();
@@ -3442,12 +3530,12 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM asset_keywords", [], |r| r.get(0))
             .unwrap();
         assert_eq!(links, 0);
-        // Coppie di doppioni ignorate: sempre con a < b.
+        // Ignored duplicate pairs: always with a < b.
         assert!(db
             .conn
             .execute("INSERT INTO dup_ignored VALUES (4, 2)", [])
             .is_err());
-        // Identificativo della libreria: creato una volta e poi stabile.
+        // Library identifier: created once and then stable.
         let id = db.library_id().unwrap();
         assert_eq!(id.len(), 36);
         assert_eq!(&id[14..15], "4");
@@ -3487,7 +3575,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(v, SCHEMA_VERSION.to_string());
-        // Backup della v3 prima della migrazione.
+        // Backup of v3 before the migration.
         let backups: Vec<String> = std::fs::read_dir(backup_dir(&path))
             .unwrap()
             .flatten()
@@ -3496,10 +3584,10 @@ mod tests {
         assert!(
             backups
                 .iter()
-                .any(|b| b.ends_with(&format!("-prima-della-v{SCHEMA_VERSION}.db"))),
+                .any(|b| b.ends_with(&format!("-before-v{SCHEMA_VERSION}.db"))),
             "{backups:?}"
         );
-        // Vettori dei volti: metà dei byte, stessi valori (entro l'errore di f16).
+        // Face vectors: half the bytes, same values (within f16 error).
         let len: i64 = db
             .conn
             .query_row("SELECT MAX(length(embedding)) FROM faces", [], |r| r.get(0))
@@ -3515,8 +3603,8 @@ mod tests {
         assert_eq!(after.len(), 128);
         assert!(before.iter().zip(&after).all(|(a, b)| (a - b).abs() < 1e-3));
         assert_eq!(db.person_sums().unwrap().len(), 1);
-        // Sorgenti ed eliminazioni ricordate intatte, tombstones senza rowid.
-        assert_eq!(db.source_asset("folder", "/Users/qualcuno/Pictures/Vacanze 2023/Scheda SD/DCIM/100CANON/IMG_00042.JPG|4123456|1692000000123456789").unwrap(), Some(42));
+        // Sources and remembered deletions intact, tombstones without rowid.
+        assert_eq!(db.source_asset("folder", "/Users/someone/Pictures/Holiday 2023/SD Card/DCIM/100CANON/IMG_00042.JPG|4123456|1692000000123456789").unwrap(), Some(42));
         assert!(db
             .is_tombstoned(
                 "applephotos",
@@ -3541,7 +3629,7 @@ mod tests {
             )
             .unwrap();
         assert!(sql.contains("WITHOUT ROWID") && sql.contains("ON DELETE CASCADE"));
-        // L'indice della griglia è stato rifatto nella forma coprente.
+        // The grid index was rebuilt in the covering form.
         let grid: String = db
             .conn
             .query_row(
@@ -3552,14 +3640,14 @@ mod tests {
             .unwrap();
         assert!(grid.contains("trashed_at, hidden, is_component"), "{grid}");
         assert_eq!(db.grid(Filter::All).unwrap().len(), 50);
-        // Riaprendo non si rifà nulla.
+        // Reopening redoes nothing.
         drop(db);
         Db::open(&path).unwrap();
     }
 
-    /// Misura (cargo test -- --ignored --nocapture catalog_size): dimensione
-    /// di un catalogo v3 sintetico prima e dopo la migrazione e la compattazione,
-    /// e la tabella delle sorgenti con e senza rowid.
+    /// Measurement (cargo test -- --ignored --nocapture catalog_size): size
+    /// of a synthetic v3 catalog before and after migration and compaction,
+    /// and the sources table with and without rowid.
     #[test]
     #[ignore]
     fn catalog_size_report() {
@@ -3584,8 +3672,8 @@ mod tests {
             .unwrap();
         let auto = db.vacuum_if_fragmented().unwrap();
         let vacuumed = size(&path);
-        eprintln!("catalogo sintetico ({n} elementi, {n} sorgenti, {n} volti): v3 {v3:.2} MB, migrato {migrated:.2} MB ({free}/{pages} pagine libere, compattazione automatica: {auto}), compattato {vacuumed:.2} MB");
-        // Sorgenti: con rowid (com'è) e senza, con l'indice per elemento.
+        eprintln!("synthetic catalog ({n} items, {n} sources, {n} faces): v3 {v3:.2} MB, migrated {migrated:.2} MB ({free}/{pages} free pages, automatic compaction: {auto}), compacted {vacuumed:.2} MB");
+        // Sources: with rowid (as it is) and without, with the per-item index.
         for without in [false, true] {
             let p = dir.path().join(format!("sm-{without}.db"));
             let c = Connection::open(&p).unwrap();
@@ -3604,7 +3692,7 @@ mod tests {
                 if without {
                     "WITHOUT ROWID"
                 } else {
-                    "con rowid"
+                    "with rowid"
                 },
                 size(&p)
             );
@@ -3618,18 +3706,19 @@ mod tests {
         let db = Db::open(&path).unwrap();
         assert!(
             !db.vacuum_if_fragmented().unwrap(),
-            "catalogo piccolo: niente da fare"
+            "small catalog: nothing to do"
         );
-        db.conn.execute_batch("CREATE TABLE ingombro(x BLOB); WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 2000) INSERT INTO ingombro SELECT randomblob(2000) FROM n; PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
-        assert!(!db.vacuum_if_fragmented().unwrap(), "nessuna pagina libera");
+        db.conn.execute_batch("CREATE TABLE filler(x BLOB); WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 2000) INSERT INTO filler SELECT randomblob(2000) FROM n; PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+        assert!(!db.vacuum_if_fragmented().unwrap(), "no free pages");
         db.conn
-            .execute_batch("DELETE FROM ingombro; PRAGMA wal_checkpoint(TRUNCATE);")
+            .execute_batch("DELETE FROM filler; PRAGMA wal_checkpoint(TRUNCATE);")
             .unwrap();
         let before = std::fs::metadata(&path).unwrap().len();
         assert!(db.vacuum_if_fragmented().unwrap());
         assert!(std::fs::metadata(&path).unwrap().len() < before / 4);
     }
 
+    /// Italian labels written up to 0.1.9: same families and retention.
     #[test]
     fn backups_keep_two_per_label_and_never_manual_ones() {
         let dir = tempfile::tempdir().unwrap();
@@ -3649,7 +3738,7 @@ mod tests {
             "library-20240102-000000-manuale.db",
             "library-20240103-000000-manuale.db",
             "library-20240104-000000-manuale.db",
-            "altro-file.db",
+            "other-file.db",
         ];
         for n in names {
             std::fs::write(dir.path().join(n), b"x").unwrap();
@@ -3664,11 +3753,10 @@ mod tests {
         assert_eq!(
             left,
             [
-                "altro-file.db",
                 "library-20240101-000000-manuale.db",
                 "library-20240102-000000-manuale.db",
                 "library-20240102-000000-prima-dell-import.db",
-                // I vecchi giornalieri contano con gli automatici (3).
+                // The old daily ones count with the automatic ones (3).
                 "library-20240103-000000-giornaliero.db",
                 "library-20240103-000000-manuale.db",
                 "library-20240103-000000-prima-dell-import.db",
@@ -3677,6 +3765,7 @@ mod tests {
                 "library-20240105-000000-automatico.db",
                 "library-20240201-000000-prima-della-v3.db",
                 "library-20240301-000000-prima-della-v4.db",
+                "other-file.db",
             ]
         );
     }
@@ -3696,8 +3785,8 @@ mod tests {
                 std::fs::write(d.join(format!("{n}{ext}")), b"x").unwrap();
             }
         }
-        // File temporanei: quelli vecchi (operazioni interrotte) si tolgono,
-        // quelli recenti (forse in corso) restano.
+        // Temporary files: old ones (interrupted operations) are removed,
+        // recent ones (maybe in progress) stay.
         let stale = [".library-1.tmp", "library.db-wal.ripristino.tmp"];
         let fresh = [".library-2.tmp", "library.db.ripristino.tmp"];
         let past = std::time::SystemTime::now() - BACKUP_TEMP_STALE * 2;
@@ -3742,7 +3831,7 @@ mod tests {
                 .unwrap();
             assert!(Db::open(&path).is_err(), "{bad}");
         }
-        // Scritto come numero o come testo: valido.
+        // Written as a number or as text: valid.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("library.db");
         Db::open(&path)
@@ -3762,10 +3851,10 @@ mod tests {
         let db = Db::open(&dir.path().join("t.db")).unwrap();
         let h = "ab".repeat(32);
         db.insert_blob_test(&h, "raw", 4, 4).unwrap();
-        // Un tipo scritto da una versione futura: nessun vincolo lo rifiuta.
+        // A kind written by a future version: no constraint rejects it.
         db.conn
             .execute(
-                "INSERT INTO damaged(hash, kind, found_at) VALUES (?1, 'futuro', 1)",
+                "INSERT INTO damaged(hash, kind, found_at) VALUES (?1, 'future', 1)",
                 [&h],
             )
             .unwrap();
@@ -3777,7 +3866,7 @@ mod tests {
             db.damaged_hashes().unwrap(),
             [(h.clone(), Damage::Unreadable)]
         );
-        // Una voce senza il suo originale nel catalogo non si elenca.
+        // An entry without its original in the catalog is not listed.
         db.conn
             .execute(
                 "INSERT INTO damaged(hash, kind, found_at) VALUES (?1, 'corrupt', 1)",
@@ -3796,7 +3885,7 @@ mod tests {
         assert_eq!(
             db.bump_cache_gen(10).unwrap(),
             11,
-            "mai sotto quello di prima di un ripristino"
+            "never below the one from before a restore"
         );
         assert_eq!(db.bump_cache_gen(3).unwrap(), 12);
     }
@@ -3810,13 +3899,13 @@ mod tests {
         assert_eq!(
             db.blob_codec("h").unwrap(),
             Some(Codec::Raw),
-            "già noto e non riscritto: resta com'è"
+            "already known and not rewritten: stays as it is"
         );
         db.insert_blob("h", Codec::Zstd, 10, 4, true).unwrap();
         assert_eq!(
             db.blob_codec("h").unwrap(),
             Some(Codec::Zstd),
-            "riscritto: vale il nuovo codec"
+            "rewritten: the new codec applies"
         );
 
         let mk = |h: &str| NewAsset {
@@ -3838,12 +3927,12 @@ mod tests {
         db.forget_failed_import("h", 0).unwrap();
         assert!(
             db.source_asset("folder", "/x/a.jpg").unwrap().is_none(),
-            "un nuovo import lo riprova"
+            "a new import retries it"
         );
         db.insert_blob("n", Codec::Raw, 1, 1, true).unwrap();
         assert!(
             db.insert_asset(&mk("n"), 0).unwrap().0 > v,
-            "id non riusati"
+            "ids not reused"
         );
     }
 
@@ -3867,16 +3956,16 @@ mod tests {
         assert!(db.restore_from_trash(a).unwrap());
         assert!(
             !db.restore_from_trash(a).unwrap(),
-            "non era più nel cestino"
+            "was no longer in the trash"
         );
         assert!(db.trashed_ids(None).unwrap().is_empty());
-        // Render importata solo come modifica: diventa parte della foto.
+        // Render imported only as an edit: becomes part of the photo.
         let (b, _) = db.insert_asset(&mk("b"), 0).unwrap();
         db.map_source("applephotos", "U1#edit", b).unwrap();
         assert!(db.mark_render_component(b).unwrap());
-        // Stesso file già importato da una cartella: resta un elemento a sé.
+        // Same file already imported from a folder: stays an item of its own.
         let (c, _) = db.insert_asset(&mk("c"), 0).unwrap();
-        db.map_source("folder", "/foto/c.jpg", c).unwrap();
+        db.map_source("folder", "/photos/c.jpg", c).unwrap();
         db.map_source("applephotos", "U2#edit", c).unwrap();
         assert!(!db.mark_render_component(c).unwrap());
         assert_eq!(
@@ -3935,12 +4024,12 @@ mod tests {
             .unwrap()
             .flatten()
             .collect();
-        assert_eq!(backups.len(), 1, "un backup prima della migrazione");
+        assert_eq!(backups.len(), 1, "one backup before the migration");
         assert!(backups[0]
             .file_name()
             .to_string_lossy()
-            .contains(&format!("prima-della-v{SCHEMA_VERSION}")));
-        // Il backup è il catalogo v1, apribile.
+            .contains(&format!("before-v{SCHEMA_VERSION}")));
+        // The backup is the v1 catalog, openable.
         let old = Db::open_reader(&backups[0].path()).unwrap();
         let ov: String = old
             .conn
@@ -3951,7 +4040,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(ov, "1");
-        // Screenshot riconosciuto dal PNG senza fotocamera.
+        // Screenshot recognized from the PNG without a camera.
         assert_eq!(
             db.grid(Filter::Screenshots)
                 .unwrap()
@@ -3960,7 +4049,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             [2]
         );
-        // Ricerca su dati già presenti.
+        // Search on existing data.
         let ids = |q: &str| {
             db.search(q)
                 .unwrap()
@@ -3970,7 +4059,7 @@ mod tests {
         };
         assert_eq!(ids("positano"), [1]);
         assert_eq!(ids("canon"), [1]);
-        assert_eq!(ids("costiera"), [1], "nome dell'album");
+        assert_eq!(ids("costiera"), [1], "album name");
         assert_eq!(ids("img_004"), [2, 1]);
         assert_eq!(ids("tramonto 2023"), [1]);
         assert_eq!(ids("tramonto 2022"), Vec::<i64>::new());
@@ -3986,7 +4075,7 @@ mod tests {
             "август",
             "августа",
         ] {
-            assert_eq!(ids(m), [1], "mese «{m}»");
+            assert_eq!(ids(m), [1], "month «{m}»");
         }
         assert_eq!(ids("août 2022"), Vec::<i64>::new());
         assert_eq!(ids("screenshot"), [2]);
@@ -3994,9 +4083,9 @@ mod tests {
         assert_eq!(
             ids("\"*) OR"),
             Vec::<i64>::new(),
-            "la sintassi FTS dell'utente non rompe la query"
+            "the user's FTS syntax doesn't break the query"
         );
-        // Riaprire non rifà la migrazione né altri backup.
+        // Reopening redoes neither the migration nor other backups.
         drop(db);
         Db::open(&path).unwrap();
         assert_eq!(std::fs::read_dir(backup_dir(&path)).unwrap().count(), 1);
@@ -4028,7 +4117,7 @@ mod tests {
             .unwrap();
         assert!(
             db.search("dsc").unwrap().is_empty(),
-            "il cestino non compare nella ricerca"
+            "the trash doesn't show up in search"
         );
     }
 
@@ -4080,14 +4169,14 @@ mod tests {
             .unwrap();
         assert!(
             db.move_album(folder, Some(sub)).is_err(),
-            "una cartella non va dentro se stessa"
+            "a folder doesn't go inside itself"
         );
         assert!(
             db.move_album(sub, Some(al)).is_err(),
-            "solo dentro una cartella"
+            "only inside a folder"
         );
         db.move_album(al, Some(folder)).unwrap();
-        // Eliminando una cartella il contenuto sale di livello.
+        // Deleting a folder moves its contents up one level.
         db.delete_album(folder).unwrap();
         let list = db.albums().unwrap();
         assert_eq!(list.iter().find(|a| a.id == al).unwrap().parent_id, None);
@@ -4115,17 +4204,17 @@ mod tests {
                 .unwrap()
                 .cover
         };
-        assert_eq!(cover(&db), Some(b), "di base la più recente");
+        assert_eq!(cover(&db), Some(b), "the most recent by default");
         db.set_album_cover(al, Some(a)).unwrap();
         assert_eq!(cover(&db), Some(a));
         db.trash(&[a], Some(1)).unwrap();
         assert_eq!(
             cover(&db),
             Some(b),
-            "copertina nel cestino: si torna alla più recente"
+            "cover in the trash: back to the most recent"
         );
 
-        // Ordinamento: per data e personalizzato.
+        // Sorting: by date and custom.
         db.trash(&[a], None).unwrap();
         let order = |db: &Db| {
             db.grid(Filter::Album(al))
@@ -4168,9 +4257,9 @@ mod tests {
     fn newer_catalog_is_refused_before_touching_it() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("library.db");
-        // Catalogo di una versione futura con tabelle diverse: lo schema di
-        // base non deve nemmeno provare a crearsi (fallirebbe con un errore
-        // incomprensibile, o lo modificherebbe).
+        // Catalog from a future version with different tables: the base
+        // schema must not even try to create itself (it would fail with an
+        // incomprehensible error, or modify it).
         let c = Connection::open(&path).unwrap();
         c.execute_batch(
             "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);
@@ -4179,7 +4268,7 @@ mod tests {
         )
         .unwrap();
         drop(c);
-        let err = Db::open(&path).err().expect("rifiutato").to_string();
+        let err = Db::open(&path).err().expect("refused").to_string();
         assert_eq!(err, tr!(LibraryTooNew));
         let c = Connection::open(&path).unwrap();
         let blobs: bool = c
@@ -4187,7 +4276,7 @@ mod tests {
             .unwrap()
             .exists([])
             .unwrap();
-        assert!(!blobs, "catalogo non toccato");
+        assert!(!blobs, "catalog not touched");
     }
 
     #[test]
@@ -4202,29 +4291,29 @@ mod tests {
             taken_at: 5,
             ..Default::default()
         };
-        for h in ["foto", "clip", "render", "altra"] {
+        for h in ["photo", "clip", "render", "other"] {
             db.insert_blob_test(h, "raw", 1, 1).unwrap();
         }
-        let (foto, _) = db.insert_asset(&mk("foto", "image"), 0).unwrap();
+        let (photo, _) = db.insert_asset(&mk("photo", "image"), 0).unwrap();
         let (clip, _) = db.insert_asset(&mk("clip", "video"), 0).unwrap();
         let (render, _) = db.insert_asset(&mk("render", "image"), 0).unwrap();
-        let (altra, _) = db.insert_asset(&mk("altra", "image"), 0).unwrap();
-        db.link_live(foto, clip).unwrap();
-        db.set_edited(foto, "render", "jpg").unwrap();
+        let (other, _) = db.insert_asset(&mk("other", "image"), 0).unwrap();
+        db.link_live(photo, clip).unwrap();
+        db.set_edited(photo, "render", "jpg").unwrap();
         db.conn
             .execute("UPDATE assets SET is_component=1 WHERE id=?1", [render])
             .unwrap();
-        db.forget_failed_import("foto", 0).unwrap();
-        for id in [foto, clip, render] {
+        db.forget_failed_import("photo", 0).unwrap();
+        for id in [photo, clip, render] {
             assert!(
                 db.asset(id).unwrap().is_none(),
-                "{id} resta invisibile nel catalogo"
+                "{id} stays invisible in the catalog"
             );
         }
-        for h in ["foto", "clip", "render"] {
+        for h in ["photo", "clip", "render"] {
             assert!(db.blob_codec(h).unwrap().is_none(), "{h}");
         }
-        assert!(db.asset(altra).unwrap().is_some());
+        assert!(db.asset(other).unwrap().is_some());
     }
 
     #[test]
@@ -4243,40 +4332,43 @@ mod tests {
         for c in ['a', 'b', 'c', 'd'] {
             db.insert_blob_test(&h(c), "raw", 1, 1).unwrap();
         }
-        // Importata prima: la foto `b` con il suo video Live `d`.
-        let (vecchia, _) = db.insert_asset(&mk(&h('b'), "image"), 100).unwrap();
-        let (vecchio_clip, _) = db.insert_asset(&mk(&h('d'), "video"), 100).unwrap();
-        db.link_live(vecchia, vecchio_clip).unwrap();
-        // Nuova: `a`, la cui modifica coincide con `b` (già nel catalogo), e
-        // il suo video Live `c`. Lo stesso istante di import non conta: conta
-        // l'id letto all'inizio dell'import.
+        // Imported earlier: the photo `b` with its Live video `d`.
+        let (old_photo, _) = db.insert_asset(&mk(&h('b'), "image"), 100).unwrap();
+        let (old_clip, _) = db.insert_asset(&mk(&h('d'), "video"), 100).unwrap();
+        db.link_live(old_photo, old_clip).unwrap();
+        // New: `a`, whose edit matches `b` (already in the catalog), and
+        // its Live video `c`. The same import instant doesn't matter: what matters is
+        // the id read at the start of the import.
         let start = db.last_asset_id().unwrap();
-        let (foto, _) = db.insert_asset(&mk(&h('a'), "image"), 100).unwrap();
+        let (photo, _) = db.insert_asset(&mk(&h('a'), "image"), 100).unwrap();
         let (clip, _) = db.insert_asset(&mk(&h('c'), "video"), 100).unwrap();
-        db.link_live(foto, clip).unwrap();
-        db.set_edited(foto, &h('b'), "jpg").unwrap();
+        db.link_live(photo, clip).unwrap();
+        db.set_edited(photo, &h('b'), "jpg").unwrap();
         db.conn
-            .execute("UPDATE assets SET is_component=1 WHERE id=?1", [vecchia])
+            .execute("UPDATE assets SET is_component=1 WHERE id=?1", [old_photo])
             .unwrap();
         db.record_verify(&[(h('a'), Damage::Corrupt)], &[], 0)
             .unwrap();
         db.forget_failed_import(&h('a'), start).unwrap();
-        // Tolte le parti nuove e il segno di danno della foto tolta.
-        for id in [foto, clip] {
+        // New parts removed, and the damage mark of the removed photo.
+        for id in [photo, clip] {
             assert!(db.asset(id).unwrap().is_none());
         }
         assert!(
             db.blob_codec(&h('a')).unwrap().is_none() && db.blob_codec(&h('c')).unwrap().is_none()
         );
         assert!(db.damaged_hashes().unwrap().is_empty());
-        // La foto che c'era già resta, di nuovo visibile, con il suo Live.
-        let v = db.asset(vecchia).unwrap().expect("già importata: resta");
-        assert_eq!(v.live_video_id, Some(vecchio_clip));
+        // The pre-existing photo stays, visible again, with its Live.
+        let v = db
+            .asset(old_photo)
+            .unwrap()
+            .expect("already imported: stays");
+        assert_eq!(v.live_video_id, Some(old_clip));
         let visible: i64 = db
             .conn
             .query_row(
                 "SELECT is_component FROM assets WHERE id=?1",
-                [vecchia],
+                [old_photo],
                 |r| r.get(0),
             )
             .unwrap();
@@ -4286,9 +4378,9 @@ mod tests {
         );
     }
 
-    /// Una parte già presente usata come modifica anche da un altro
-    /// elemento resta una parte (invisibile nella griglia); i volti delle
-    /// parti nuove escono con loro.
+    /// A pre-existing part also used as an edit by another
+    /// item stays a part (invisible in the grid); the faces of the
+    /// new parts go away with them.
     #[test]
     fn failed_import_keeps_parts_still_used_elsewhere() {
         let dir = tempfile::tempdir().unwrap();
@@ -4301,27 +4393,27 @@ mod tests {
             taken_at: 5,
             ..Default::default()
         };
-        for x in ["altra", "render", "nuova", "clip"] {
+        for x in ["other", "render", "new", "clip"] {
             db.insert_blob_test(x, "raw", 1, 1).unwrap();
         }
-        let (altra, _) = db.insert_asset(&mk("altra"), 0).unwrap();
+        let (other, _) = db.insert_asset(&mk("other"), 0).unwrap();
         let (render, _) = db.insert_asset(&mk("render"), 0).unwrap();
-        db.set_edited(altra, "render", "jpg").unwrap();
+        db.set_edited(other, "render", "jpg").unwrap();
         db.conn
             .execute("UPDATE assets SET is_component=1 WHERE id=?1", [render])
             .unwrap();
         let start = db.last_asset_id().unwrap();
-        let (nuova, _) = db.insert_asset(&mk("nuova"), 0).unwrap();
+        let (new_photo, _) = db.insert_asset(&mk("new"), 0).unwrap();
         let (clip, _) = db.insert_asset(&mk("clip"), 0).unwrap();
-        db.set_edited(nuova, "render", "jpg").unwrap();
-        db.link_live(nuova, clip).unwrap();
+        db.set_edited(new_photo, "render", "jpg").unwrap();
+        db.link_live(new_photo, clip).unwrap();
         db.conn
             .execute_batch(&format!(
                 "INSERT INTO faces(asset_id, x, y, w, h, score, embedding) VALUES ({clip}, 0, 0, 1, 1, 1, x'0000');"
             ))
             .unwrap();
-        let faces = db.forget_failed_import("nuova", start).unwrap();
-        assert_eq!(faces.len(), 1, "il volto della clip nuova");
+        let faces = db.forget_failed_import("new", start).unwrap();
+        assert_eq!(faces.len(), 1, "the face of the new clip");
         assert!(db.asset(clip).unwrap().is_none());
         let comp: i64 = db
             .conn
@@ -4331,13 +4423,13 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(comp, 1, "ancora la modifica di un altro elemento");
-        assert!(db.asset(altra).unwrap().is_some());
+        assert_eq!(comp, 1, "still the edit of another item");
+        assert!(db.asset(other).unwrap().is_some());
     }
 
-    /// Una parte già presente usata solo da una parte nuova (il video Live
-    /// di un render nuovo) torna visibile quando quella si toglie, anche se
-    /// viene prima nell'elenco delle parti.
+    /// A pre-existing part used only by a new part (the Live video
+    /// of a new render) becomes visible again when that one is removed, even if
+    /// it comes first in the list of parts.
     #[test]
     fn failed_import_frees_old_parts_used_only_by_new_parts() {
         let dir = tempfile::tempdir().unwrap();
@@ -4350,25 +4442,25 @@ mod tests {
             taken_at: 5,
             ..Default::default()
         };
-        for x in ["clip", "nuova", "render"] {
+        for x in ["clip", "new", "render"] {
             db.insert_blob_test(x, "raw", 1, 1).unwrap();
         }
-        // Già presente, con l'id più basso: il video `clip`, nascosto.
+        // Already present, with the lowest id: the video `clip`, hidden.
         let (clip, _) = db.insert_asset(&mk("clip", "video"), 0).unwrap();
         db.conn
             .execute("UPDATE assets SET is_component=1 WHERE id=?1", [clip])
             .unwrap();
         let start = db.last_asset_id().unwrap();
-        // Nuove: la foto e il suo render, che ha `clip` come video Live.
-        let (nuova, _) = db.insert_asset(&mk("nuova", "image"), 0).unwrap();
+        // New: the photo and its render, which has `clip` as Live video.
+        let (new_photo, _) = db.insert_asset(&mk("new", "image"), 0).unwrap();
         let (render, _) = db.insert_asset(&mk("render", "image"), 0).unwrap();
-        db.set_edited(nuova, "render", "jpg").unwrap();
+        db.set_edited(new_photo, "render", "jpg").unwrap();
         db.conn
             .execute("UPDATE assets SET is_component=1 WHERE id=?1", [render])
             .unwrap();
         db.link_live(render, clip).unwrap();
-        db.forget_failed_import("nuova", start).unwrap();
-        assert!(db.asset(nuova).unwrap().is_none());
+        db.forget_failed_import("new", start).unwrap();
+        assert!(db.asset(new_photo).unwrap().is_none());
         assert!(db.asset(render).unwrap().is_none());
         let comp: i64 = db
             .conn
@@ -4376,7 +4468,7 @@ mod tests {
                 r.get(0)
             })
             .unwrap();
-        assert_eq!(comp, 0, "nessuno la usa più: torna visibile");
+        assert_eq!(comp, 0, "nobody uses it anymore: visible again");
     }
 
     #[test]
@@ -4407,11 +4499,59 @@ mod tests {
         assert_eq!((at(a), at(b)), (Some(5000), None));
     }
 
+    /// Old Italian and new English labels of the same kind are counted
+    /// together: the newest ones are kept, whatever the name.
+    #[test]
+    fn legacy_and_new_labels_share_retention() {
+        let dir = tempfile::tempdir().unwrap();
+        for n in [
+            "library-20260101-120000-automatico.db",
+            "library-20260102-120000-giornaliero.db",
+            "library-20260103-120000-automatico.db",
+            "library-20260104-120000-auto.db",
+            "library-20260105-120000-auto.db",
+            "library-20260101-120000-prima-dell-import.db",
+            "library-20260102-120000-before-import.db",
+            "library-20260103-120000-before-import.db",
+            "library-20260101-120000-manuale.db",
+            "library-20260102-120000-prima-della-v5.db",
+            "library-20260103-120000-before-v6.db",
+            "library-20260104-120000-before-v7.db",
+        ] {
+            std::fs::write(dir.path().join(n), b"x").unwrap();
+        }
+        prune_backups(dir.path());
+        let mut left: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            [
+                "library-20260101-120000-manuale.db",
+                "library-20260102-120000-before-import.db",
+                "library-20260103-120000-automatico.db",
+                "library-20260103-120000-before-import.db",
+                "library-20260103-120000-before-v6.db",
+                "library-20260104-120000-auto.db",
+                "library-20260104-120000-before-v7.db",
+                "library-20260105-120000-auto.db",
+            ]
+        );
+        assert!(is_auto_backup("library-20260101-120000-automatico.db"));
+        assert!(is_auto_backup("library-20260101-120000-auto.db"));
+        assert!(!is_auto_backup("library-20260101-120000-manual.db"));
+        assert!(is_restore_aside("library.db-wal.ripristino.tmp"));
+        assert!(is_restore_aside("library.db.restore-aside.tmp"));
+    }
+
     #[test]
     fn only_three_automatic_backups_are_kept() {
         let dir = tempfile::tempdir().unwrap();
         for d in 1..=5 {
-            for label in ["automatico", "manuale"] {
+            for label in ["auto", "manual"] {
                 std::fs::write(
                     dir.path()
                         .join(format!("library-2026010{d}-120000-{label}.db")),
@@ -4427,22 +4567,19 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
         left.sort();
-        let auto: Vec<_> = left
-            .iter()
-            .filter(|n| n.ends_with("-automatico.db"))
-            .collect();
+        let auto: Vec<_> = left.iter().filter(|n| n.ends_with("-auto.db")).collect();
         assert_eq!(
             auto,
             [
-                "library-20260103-120000-automatico.db",
-                "library-20260104-120000-automatico.db",
-                "library-20260105-120000-automatico.db"
+                "library-20260103-120000-auto.db",
+                "library-20260104-120000-auto.db",
+                "library-20260105-120000-auto.db"
             ]
         );
         assert_eq!(
-            left.iter().filter(|n| n.ends_with("-manuale.db")).count(),
+            left.iter().filter(|n| n.ends_with("-manual.db")).count(),
             5,
-            "i manuali non si toccano"
+            "manual ones are not touched"
         );
     }
 
@@ -4459,28 +4596,28 @@ mod tests {
             Some(Damage::Corrupt)
         );
         assert_eq!(db.damaged_hashes().unwrap(), [(h.clone(), Damage::Corrupt)]);
-        // Riscritto dall'import: non più rovinato.
+        // Rewritten by the import: no longer damaged.
         db.insert_blob(&h, Codec::Raw, 4, 4, true).unwrap();
         assert_eq!(db.blob_known(&h).unwrap().unwrap().damaged, None);
         db.record_verify(&[(h.clone(), Damage::Corrupt)], &[], 2)
             .unwrap();
-        // Rovinato resta rovinato anche se poi risulta solo illeggibile.
+        // Damaged stays damaged even if it later turns out only unreadable.
         db.record_verify(&[(h.clone(), Damage::Unreadable)], &[], 3)
             .unwrap();
         assert_eq!(db.damaged_hashes().unwrap(), [(h.clone(), Damage::Corrupt)]);
         db.record_verify(&[], std::slice::from_ref(&h), 4).unwrap();
         assert!(
             db.damaged_hashes().unwrap().is_empty(),
-            "integro alla verifica successiva"
+            "intact at the next verification"
         );
-        // Illeggibile (disco scollegato): un tipo a sé.
+        // Unreadable (disk unplugged): a kind of its own.
         db.record_verify(&[(h.clone(), Damage::Unreadable)], &[], 5)
             .unwrap();
         assert_eq!(
             db.blob_known(&h).unwrap().unwrap().damaged,
             Some(Damage::Unreadable)
         );
-        // Un blob uscito dal catalogo durante la verifica non si segna.
+        // A blob that left the catalog during verification is not marked.
         let gone = "cd".repeat(32);
         assert_eq!(
             db.record_verify(&[(gone.clone(), Damage::Corrupt)], &[], 6)
@@ -4532,8 +4669,8 @@ mod tests {
             (0, CACHE_KIB_OTHER)
         };
         assert_eq!((mmap, -cache), expected);
-        // Fuori dal disco di avvio la cache compensa l'assenza di mmap, ma
-        // solo per la connessione di scrittura: i lettori restano piccoli.
+        // Off the boot disk the cache compensates for the lack of mmap, but
+        // only for the write connection: readers stay small.
         const _: () = assert!(CACHE_KIB_OTHER > CACHE_KIB_BOOT);
         const _: () = assert!(CACHE_KIB_READER <= CACHE_KIB_BOOT);
         let reader = Db::open_reader(&path).unwrap();
@@ -4562,7 +4699,7 @@ mod tests {
         db.trash(&[a], Some(1)).unwrap();
         db.purge(&[a]).unwrap();
         let (b, _) = db.insert_asset(&mk("h2"), 0).unwrap();
-        assert!(b > a, "id {b} riusato dopo il purge di {a}");
+        assert!(b > a, "id {b} reused after purging {a}");
     }
 
     #[test]
@@ -4598,7 +4735,7 @@ mod tests {
         assert_eq!(db.grid(Filter::Hidden).unwrap().len(), 1);
     }
 
-    /// Piano di esecuzione di una query (le righe "detail" di EXPLAIN QUERY PLAN).
+    /// Execution plan of a query (the "detail" rows of EXPLAIN QUERY PLAN).
     fn plan(db: &Db, sql: &str) -> String {
         let mut st = db
             .conn
@@ -4636,9 +4773,9 @@ mod tests {
             "assets_trash",
             "assets_geo",
         ] {
-            assert!(has(i), "manca l'indice {i}");
+            assert!(has(i), "index {i} is missing");
         }
-        assert!(!has("faces_person"), "sostituito da quello coprente");
+        assert!(!has("faces_person"), "replaced by the covering one");
         let cases = [
             ("SELECT id FROM assets WHERE live_video_id IN (1,2)", "assets_live"),
             ("SELECT id FROM assets WHERE edited_hash = 'x'", "assets_edited"),
@@ -4661,7 +4798,7 @@ mod tests {
         for (sql, want) in cases {
             let p = plan(&db, sql);
             if !p.contains(want) || p.contains("TEMP B-TREE") {
-                wrong.push(format!("{sql}\n  piano: {p}\n  atteso: {want}"));
+                wrong.push(format!("{sql}\n  plan: {p}\n  expected: {want}"));
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
@@ -4688,7 +4825,7 @@ mod tests {
         );
         assert_eq!(u32::from_le_bytes(rec[8..12].try_into().unwrap()), 7);
         assert_eq!(u16::from_le_bytes(rec[12..14].try_into().unwrap()), 3);
-        assert_eq!(rec[14], 1 | 4, "RAW + preferito");
+        assert_eq!(rec[14], 1 | 4, "RAW + favorite");
         assert_eq!(rec[15], 0);
         let rec = &b[16..32];
         assert_eq!(f64::from_le_bytes(rec[0..8].try_into().unwrap()), -5.0);
@@ -4700,7 +4837,7 @@ mod tests {
         assert_eq!(b[32 + 14], 0);
         assert!(
             grid_bytes(&[GridItem(1 << 33, 0, 0, 0, "image", false, false, 0)]).is_err(),
-            "id oltre u32"
+            "id beyond u32"
         );
     }
 
@@ -4742,25 +4879,25 @@ mod tests {
                 .collect::<Vec<_>>(),
             [ids[2]]
         );
-        // Staccati a mano: non tornano col raggruppamento, né sono "in attesa".
+        // Detached by hand: they don't come back with clustering, nor are they "pending".
         assert!(db.unassigned_faces().unwrap().is_empty());
         assert_eq!(db.remove_from_person(p, &ids[2..]).unwrap(), 1);
         assert!(
             db.persons(1).unwrap().is_empty(),
-            "persona senza nome e senza volti eliminata"
+            "unnamed person without faces deleted"
         );
-        // Rianalisi: i volti automatici vecchi vengono restituiti (per i ritagli).
+        // Re-analysis: the old automatic faces are returned (for the crops).
         let (_, removed) = db.save_faces(ids[0], 2, &[face(0.5)]).unwrap();
-        assert!(removed.is_empty(), "i volti scelti a mano restano");
+        assert!(removed.is_empty(), "faces chosen by hand stay");
         db.conn.execute("UPDATE faces SET manual = 0", []).unwrap();
         let (new, removed) = db.save_faces(ids[0], 2, &[face(0.5)]).unwrap();
         assert_eq!(removed.len(), 2);
         assert_eq!(new.len(), 1);
     }
 
-    /// Un import non riuscito il cui contenuto coincide con la modifica di
-    /// un elemento che c'era già: si toglie solo l'elemento nuovo; il legame
-    /// con la modifica e il blob restano.
+    /// A failed import whose content matches the edit of a
+    /// pre-existing item: only the new item is removed; the link
+    /// with the edit and the blob stay.
     #[test]
     fn failed_import_never_unlinks_an_older_items_edit() {
         let dir = tempfile::tempdir().unwrap();
@@ -4777,37 +4914,40 @@ mod tests {
         for c in ['a', 'f'] {
             db.insert_blob_test(&h(c), "raw", 1, 1).unwrap();
         }
-        let (vecchia, _) = db.insert_asset(&mk(&h('a')), 0).unwrap();
-        db.set_edited(vecchia, &h('f'), "jpg").unwrap();
+        let (old_photo, _) = db.insert_asset(&mk(&h('a')), 0).unwrap();
+        db.set_edited(old_photo, &h('f'), "jpg").unwrap();
         let start = db.last_asset_id().unwrap();
-        // Lo stesso contenuto della modifica, importato come elemento a sé.
-        let (nuova, new) = db.insert_asset(&mk(&h('f')), 0).unwrap();
+        // The same content as the edit, imported as an item of its own.
+        let (new_photo, new) = db.insert_asset(&mk(&h('f')), 0).unwrap();
         assert!(new);
         db.record_verify(&[(h('f'), Damage::Corrupt)], &[], 0)
             .unwrap();
         db.forget_failed_import(&h('f'), start).unwrap();
-        assert!(db.asset(nuova).unwrap().is_none(), "il nuovo si toglie");
-        let v = db.asset(vecchia).unwrap().expect("il vecchio resta");
+        assert!(
+            db.asset(new_photo).unwrap().is_none(),
+            "the new one is removed"
+        );
+        let v = db.asset(old_photo).unwrap().expect("the old one stays");
         assert_eq!(v.edited_hash.as_deref(), Some(h('f').as_str()));
         assert!(
             db.blob_codec(&h('f')).unwrap().is_some(),
-            "blob ancora registrato"
+            "blob still registered"
         );
         assert!(db.blob_referenced(&h('f')).unwrap());
         assert_eq!(
             db.damaged_hashes().unwrap(),
             [(h('f'), Damage::Corrupt)],
-            "ancora rovinato: il segno resta"
+            "still damaged: the mark stays"
         );
-        // Senza nessun altro che lo usi, invece, tutto se ne va.
+        // With nobody else using it, instead, everything goes away.
         db.forget_failed_import(&h('a'), 0).unwrap();
-        assert!(db.asset(vecchia).unwrap().is_none());
+        assert!(db.asset(old_photo).unwrap().is_none());
         assert!(!db.blob_referenced(&h('a')).unwrap());
     }
 
-    /// Il backup prima di una migrazione chiede poco più del catalogo (la
-    /// libreria deve aprirsi anche su un disco quasi pieno); se manca anche
-    /// quello, un errore `NoSpace` che lo spiega.
+    /// The backup before a migration asks for little more than the catalog (the
+    /// library must open even on an almost full disk); if even that is
+    /// missing, a `NoSpace` error explaining it.
     #[test]
     fn migration_backup_needs_little_space_and_explains_why() {
         let size = 1000;

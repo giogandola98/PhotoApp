@@ -1,8 +1,9 @@
-// Finestre di dialogo nello stile dell'app (al posto di alert/confirm/prompt
-// del browser, che nei webview di Tauri non sono garantiti su ogni sistema).
-// Tutte passano da `custom()`: stessi tasti (Esc annulla, Invio conferma,
-// Tab resta dentro la finestra) e il focus torna dov'era alla chiusura.
+// Dialogs in the app's style (instead of the browser's alert/confirm/prompt,
+// which are not guaranteed on every system in Tauri webviews).
+// All go through `custom()`: same keys (Esc cancels, Enter confirms,
+// Tab stays inside the dialog) and focus returns where it was on close.
 import { h } from "./api";
+import { errorText } from "./errors";
 import { t } from "./i18n";
 
 interface DialogButton<T> { label: string; value: T; primary?: boolean; danger?: boolean }
@@ -10,36 +11,36 @@ interface DialogButton<T> { label: string; value: T; primary?: boolean; danger?:
 interface DialogSpec<T> {
   title: string;
   message?: string;
-  /** Contenuto tra il messaggio e i pulsanti. */
+  /** Content between the message and the buttons. */
   body?: (Node | null | false)[];
-  /** Pulsanti in fondo (a destra), oppure elementi già pronti. */
+  /** Buttons at the bottom (right), or ready-made elements. */
   buttons: (DialogButton<T> | HTMLElement | null)[];
-  /** Valore restituito con Esc o con un clic fuori dalla finestra. */
+  /** Value returned on Esc or on a click outside the dialog. */
   cancel: T;
-  /** Classe in più per la finestra (es. "wide"). */
+  /** Extra class for the dialog (e.g. "wide"). */
   cls?: string;
-  /** Invio fuori da un pulsante: valore da restituire (`undefined` = nulla). */
+  /** Enter outside a button: value to return (`undefined` = nothing). */
   enter?: () => T | undefined;
-  /** Elemento che riceve il focus all'apertura (altrimenti il pulsante principale). */
+  /** Element that gets focus on open (otherwise the primary button). */
   focus?: HTMLElement;
-  /** Chiamata alla chiusura, prima di restituire il valore. */
+  /** Called on close, before returning the value. */
   onClose?: () => void;
-  /** Esc o clic fuori: `false` lascia la finestra aperta (es. durante
-   * un'operazione, o per passare da un annullamento che va confermato). */
+  /** Esc or click outside: `false` keeps the dialog open (e.g. during an
+   * operation, or to go through a cancellation that must be confirmed). */
   escape?: () => boolean;
 }
 
-/** Finestre aperte, l'ultima sopra: solo quella risponde ai tasti. */
+/** Open dialogs, the last one on top: only that one responds to keys. */
 const stack: { box: HTMLElement; key: (e: KeyboardEvent) => void }[] = [];
-/** Per gli id di titolo e messaggio di ogni finestra. */
+/** For the title and message ids of each dialog. */
 let dialogSeq = 0;
 document.addEventListener("keydown", (e) => stack[stack.length - 1]?.key(e), true);
 
 const FOCUSABLE = "button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex='-1'])";
 
 /**
- * Finestra modale generica. `spec` può essere una funzione che riceve
- * `close` per i pulsanti costruiti a mano.
+ * Generic modal dialog. `spec` can be a function that receives `close`
+ * for hand-built buttons.
  */
 function custom<T>(spec: DialogSpec<T> | ((close: (v: T) => void) => DialogSpec<T>)): Promise<T> {
   return new Promise((resolve) => {
@@ -58,7 +59,7 @@ function custom<T>(spec: DialogSpec<T> | ((close: (v: T) => void) => DialogSpec<
     const s = typeof spec === "function" ? spec(close) : spec;
     const buttons = s.buttons.map((b) => !b || b instanceof HTMLElement ? b
       : h("button", { class: `btn${b.primary ? " primary" : ""}${b.danger ? " danger" : ""}`, onclick: () => close(b.value) }, b.label));
-    // Titolo e messaggio danno nome e descrizione alla finestra (lettori di schermo).
+    // Title and message give the dialog its name and description (screen readers).
     const id = `dlg-${++dialogSeq}`;
     const box = h("div", { class: `dlg${s.cls ? ` ${s.cls}` : ""}`, role: "dialog", "aria-modal": "true", "aria-labelledby": `${id}-t`, "aria-describedby": s.message ? `${id}-m` : null },
       h("h3", { id: `${id}-t` }, s.title),
@@ -75,19 +76,19 @@ function custom<T>(spec: DialogSpec<T> | ((close: (v: T) => void) => DialogSpec<
         e.stopPropagation(); e.preventDefault();
         dismiss();
       } else if (e.key === "Enter" && e.repeat && !(target.tagName === "TEXTAREA" || target.closest("[data-own-enter]"))) {
-        // Invio tenuto premuto (es. dal pulsante che ha aperto la finestra)
-        // non conferma né attiva il pulsante a fuoco, magari "Elimina". Nelle
-        // aree di testo e nei campi che usano Invio da sé resta normale.
+        // Enter held down (e.g. from the button that opened the dialog) does
+        // not confirm nor activate the focused button, maybe "Delete". In text
+        // areas and in fields that handle Enter themselves it stays normal.
         e.stopPropagation(); e.preventDefault();
       } else if (e.key === "Enter" && !e.isComposing) {
-        // Un pulsante con il focus si attiva da sé; nelle aree di testo Invio va a capo.
-        // Un campo con `data-own-enter` (es. una ricerca) usa Invio da sé.
+        // A focused button activates itself; in text areas Enter inserts a newline.
+        // A field with `data-own-enter` (e.g. a search) handles Enter itself.
         if (box.contains(target) && (/^(BUTTON|TEXTAREA|SELECT)$/.test(target.tagName) || target.closest("[data-own-enter]"))) return;
         e.stopPropagation(); e.preventDefault();
         const v = s.enter?.();
         if (v !== undefined) close(v);
       } else if (e.key === "Tab") {
-        // Il focus non esce dalla finestra.
+        // Focus does not leave the dialog.
         const list = [...box.querySelectorAll<HTMLElement>(FOCUSABLE)].filter((el) => el.offsetParent !== null);
         if (!list.length) { e.preventDefault(); return; }
         const first = list[0], last = list[list.length - 1];
@@ -105,7 +106,7 @@ function custom<T>(spec: DialogSpec<T> | ((close: (v: T) => void) => DialogSpec<
   });
 }
 
-/** Messaggio, conferma o richiesta di testo. */
+/** Message, confirmation or text request. */
 function show(o: { title: string; message?: string; input?: string; placeholder?: string; ok?: string; cancel?: boolean; danger?: boolean }): Promise<string | null> {
   const input = o.input !== undefined
     ? h("input", { class: "dlg-input", value: o.input, placeholder: o.placeholder ?? "", spellcheck: false })
@@ -119,7 +120,7 @@ function show(o: { title: string; message?: string; input?: string; placeholder?
       message: o.message,
       body: [input],
       buttons: [o.cancel === false ? null : { label: t("common.cancel"), value: null }, okBtn],
-      // Un messaggio informativo si chiude con Esc come con OK.
+      // An informational message closes with Esc as with OK.
       cancel: o.cancel === false ? "ok" : null,
       enter: ok,
       focus: input ?? okBtn,
@@ -131,15 +132,19 @@ function show(o: { title: string; message?: string; input?: string; placeholder?
 
 export const dialog = {
   custom,
-  /** Scelta tra più pulsanti: restituisce l'indice premuto, o -1 (Esc). */
+  /** Is a dialog open? (Global shortcuts stay off while one is.) */
+  isOpen: () => stack.length > 0,
+  /** Choice among several buttons: returns the pressed index, or -1 (Esc). */
   choose: (title: string, message: string, buttons: { label: string; primary?: boolean; danger?: boolean }[]) =>
     custom<number>({ title, message, buttons: buttons.map((b, i) => ({ ...b, value: i })), cancel: -1 }),
-  /** Messaggio informativo. */
+  /** Informational message. */
   alert: (title: string, message?: string) => show({ title, message, cancel: false }).then(() => undefined),
-  /** Conferma sì/no. */
+  /** Reports a failed operation: `title` and the error's text (without its code). */
+  fail: (title: string, e: unknown) => dialog.alert(title, errorText(e)),
+  /** Yes/no confirmation. */
   confirm: async (title: string, message?: string, ok?: string, danger = false) =>
     (await show({ title, message, ok, danger })) !== null,
-  /** Richiesta di un testo; `null` se annullato. */
+  /** Asks for a text; `null` if cancelled. */
   prompt: (title: string, value = "", opts: { message?: string; placeholder?: string; ok?: string } = {}) =>
     show({ title, input: value, ...opts }),
 };

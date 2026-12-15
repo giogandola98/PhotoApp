@@ -1,35 +1,36 @@
-//! Condivisione di un elemento dal visualizzatore.
+//! Sharing an item from the viewer.
 //!
-//! Il file da condividere si prepara con l'export (`photocore::export`) in una
-//! cartella temporanea della cache della libreria (`<libreria>/cache/share/`),
-//! ripulita a ogni nuova condivisione da quanto ha più di un'ora e svuotata
-//! all'apertura della libreria: gli originali non vengono mai toccati.
-//! - RAW: JPEG con lo sviluppo e le regolazioni dell'app applicati;
-//! - foto con modifiche (regolazioni dell'app o versione modificata di Apple
-//!   Foto): JPEG con le modifiche, cioè quello che si vede nel visualizzatore;
-//! - altre foto e video: l'originale identico bit per bit.
+//! The file to share is prepared with the export (`photocore::export`) in a
+//! temporary folder of the library cache (`<library>/cache/share/`), cleaned
+//! of anything older than one hour at each new share and emptied when the
+//! library opens: originals are never touched.
+//! - RAW: JPEG with the app's development and adjustments applied;
+//! - photos with edits (app adjustments or Apple Photos edited version): JPEG
+//!   with the edits, i.e. what the viewer shows;
+//! - other photos and videos: the original, bit-for-bit identical.
 //!
-//! Poi si apre la condivisione del sistema:
-//! - macOS: `NSSharingServicePicker` (AirDrop, Messaggi, Mail…) ancorato al
-//!   pulsante;
-//! - Windows e Linux: per ora il file si mostra nel gestore dei file, da cui
-//!   lo si condivide. Su Windows la finestra di condivisione nativa
-//!   (`IDataTransferManagerInterop::ShowShareUIForWindow`) richiede WinRT
-//!   asincrono (StorageFile) e non è verificabile senza una macchina Windows;
-//!   su Linux non esiste una finestra di condivisione standard.
+//! Then the system share sheet opens:
+//! - macOS: `NSSharingServicePicker` (AirDrop, Messages, Mail…) anchored to
+//!   the button;
+//! - Windows and Linux: for now the file is shown in the file manager, from
+//!   which it can be shared. On Windows the native share window
+//!   (`IDataTransferManagerInterop::ShowShareUIForWindow`) requires async
+//!   WinRT (StorageFile) and cannot be verified without a Windows machine;
+//!   Linux has no standard share window.
 
 use crate::{blocking, AppState, R};
-use photocore::export::{ExportOptions, Folders, Format};
+use photocore::export::{ExportOptions, Folders, Format, Version};
+use photocore::sync::MutexExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Mutex;
 use tauri::State;
 
-/// Una preparazione alla volta: una pulizia sola e nomi delle sottocartelle
-/// (con l'ora al millisecondo) mai uguali.
+/// One preparation at a time: a single cleanup and subfolder names (with the
+/// time to the millisecond) never equal.
 static PREPARING: Mutex<()> = Mutex::new(());
 
-/// Formato del file da condividere per un elemento.
+/// Format of the file to share for an item.
 fn share_format(a: &photocore::db::AssetDetail) -> Format {
     if a.kind == "video" {
         return Format::Original;
@@ -50,22 +51,22 @@ fn share_format(a: &photocore::db::AssetDetail) -> Format {
     }
 }
 
-/// Prepara il file da condividere e ne restituisce il percorso.
+/// Prepares the file to share and returns its path.
 fn prepare(lib: &photocore::Library, id: i64) -> anyhow::Result<PathBuf> {
-    let _guard = PREPARING.lock().unwrap_or_else(|p| p.into_inner());
+    let _guard = PREPARING.lock_ok();
     let a = lib.asset(id)?;
     let format = share_format(&a);
     let root = lib.root.join("cache").join("share");
-    // Se `cache/share` stessa è un collegamento (a una cartella dell'utente)
-    // non si entra: si toglie solo il collegamento e si ricrea la cartella.
+    // If `cache/share` itself is a link (to a user folder), do not enter it:
+    // remove only the link and recreate the folder.
     if std::fs::symlink_metadata(&root).is_ok_and(|m| m.file_type().is_symlink()) {
-        // Su Windows un collegamento a cartella si toglie con `remove_dir`.
+        // On Windows a directory link is removed with `remove_dir`.
         std::fs::remove_file(&root).or_else(|_| std::fs::remove_dir(&root))?;
     }
-    // Via le condivisioni di più di un'ora fa: quelle recenti possono essere
-    // ancora in invio (AirDrop, Mail leggono il file dopo che il menu si è
-    // chiuso). `remove_dir_all` non segue un eventuale collegamento
-    // simbolico: toglie solo il collegamento.
+    // Remove shares older than one hour: recent ones may still be sending
+    // (AirDrop, Mail read the file after the menu has closed).
+    // `remove_dir_all` does not follow a symbolic link: it removes only the
+    // link.
     if let Ok(rd) = std::fs::read_dir(&root) {
         for e in rd.flatten() {
             let old = e
@@ -82,28 +83,28 @@ fn prepare(lib: &photocore::Library, id: i64) -> anyhow::Result<PathBuf> {
                     std::fs::remove_file(&p)
                 };
                 if let Err(err) = res {
-                    log::warn!("condivisione vecchia non tolta: {err}");
+                    log::warn!("old share not removed: {err}");
                 }
             }
         }
     }
-    // Una sottocartella per condivisione: l'export non sovrascrive mai.
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
+    // One subfolder per share: the export never overwrites.
+    let stamp = photocore::now_millis();
     let dest = root.join(format!("{id}-{stamp}"));
     std::fs::create_dir_all(&dest)?;
     let opts = ExportOptions {
         format,
-        apply_edits: format != Format::Original,
+        version: if format == Format::Original {
+            Version::Original
+        } else {
+            Version::Edited
+        },
         quality: 92,
         max_side: None,
         folders: Folders::Flat,
         xmp: false,
         set_mtime: true,
         live_video: false,
-        edited_copy: false,
     };
     let cancel = AtomicBool::new(false);
     let p = photocore::export::export(lib, &[id], &dest, &opts, &cancel, &mut |_| {})?;
@@ -113,7 +114,7 @@ fn prepare(lib: &photocore::Library, id: i64) -> anyhow::Result<PathBuf> {
     first_file(&dest)
 }
 
-/// L'unico file scritto dall'export nella cartella.
+/// The only file written by the export in the folder.
 fn first_file(dir: &Path) -> anyhow::Result<PathBuf> {
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
@@ -124,9 +125,8 @@ fn first_file(dir: &Path) -> anyhow::Result<PathBuf> {
     anyhow::bail!("{}", photocore::tr!(InternalError))
 }
 
-/// Condivide un elemento. `x`, `y`, `w`, `h`: rettangolo del pulsante in
-/// pixel CSS dall'angolo in alto a sinistra della finestra, per ancorare la
-/// finestra di condivisione.
+/// Shares an item. `x`, `y`, `w`, `h`: button rectangle in CSS pixels from
+/// the top-left corner of the window, to anchor the share window.
 #[tauri::command]
 pub async fn share_asset(
     window: tauri::WebviewWindow,
@@ -139,8 +139,8 @@ pub async fn share_asset(
 ) -> R<()> {
     let lib = state.lib()?;
     let path = blocking(move || prepare(&lib, id)).await?;
-    // Valori dal webview: se non sono numeri finiti la finestra si ancora
-    // a un punto qualunque invece che al pulsante.
+    // Values from the webview: if they are not finite numbers, the window is
+    // anchored to an arbitrary point instead of the button.
     let rect = if [x, y, w, h].iter().all(|v| v.is_finite()) {
         (x, y, w, h)
     } else {
@@ -163,15 +163,15 @@ async fn show(
             let _ = tx.send(mac::show_picker(&w, &path, rect));
         })
         .map_err(crate::e)?;
-    // L'esito arriva dal thread principale (che non si blocca qui: attesa
-    // fuori dal runtime async).
+    // The outcome comes from the main thread (which does not block here:
+    // waiting outside the async runtime).
     tauri::async_runtime::spawn_blocking(move || rx.recv())
         .await
         .map_err(crate::e)?
         .map_err(crate::e)?
 }
 
-/// Windows e Linux: il file si mostra nel gestore dei file (vedi sopra).
+/// Windows and Linux: the file is shown in the file manager (see above).
 #[cfg(not(target_os = "macos"))]
 async fn show(
     _window: tauri::WebviewWindow,
@@ -193,13 +193,13 @@ mod mac {
     use std::path::Path;
 
     thread_local! {
-        /// L'ultimo selettore aperto resta vivo finché non se ne apre un altro
-        /// (AppKit non garantisce di trattenerlo mentre è visibile).
+        /// The last opened picker stays alive until another one opens
+        /// (AppKit does not guarantee to retain it while it is visible).
         static PICKER: RefCell<Option<Retained<NSSharingServicePicker>>> = const { RefCell::new(None) };
     }
 
-    /// Apre il selettore di condivisione sotto il pulsante. Va chiamata sul
-    /// thread principale.
+    /// Opens the share picker below the button. Must be called on the main
+    /// thread.
     pub fn show_picker(
         window: &tauri::WebviewWindow,
         path: &Path,
@@ -209,26 +209,36 @@ mod mac {
         if ptr.is_null() {
             return Err(photocore::tr!(InternalError).into());
         }
-        // SAFETY: `ns_window` restituisce la NSWindow della finestra, valida
-        // finché la finestra esiste; siamo sul thread principale.
+        // SAFETY: `ns_window` returns the window's NSWindow, valid while the
+        // window exists; we are on the main thread.
         let ns_window: &NSWindow = unsafe { &*ptr.cast::<NSWindow>() };
         let Some(view) = ns_window.contentView() else {
             return Err(photocore::tr!(InternalError).into());
         };
-        // La pagina occupa tutta la vista del contenuto (barra del titolo
-        // sovrapposta): i pixel CSS sono punti, con l'origine in alto a
-        // sinistra; la vista di AppKit di norma ha l'origine in basso.
+        // The page fills the whole content view (overlay title bar): CSS
+        // pixels are points, with the origin at the top left; the AppKit view
+        // usually has its origin at the bottom.
         let bounds = view.bounds();
         let flipped = view.isFlipped();
-        let top = if flipped { y } else { bounds.size.height - y - h };
+        let top = if flipped {
+            y
+        } else {
+            bounds.size.height - y - h
+        };
         let rect = NSRect::new(NSPoint::new(x, top), NSSize::new(w.max(1.0), h.max(1.0)));
-        // Bordo inferiore del pulsante (nelle coordinate della vista).
-        let edge = if flipped { NSRectEdge::MaxY } else { NSRectEdge::MinY };
+        // Bottom edge of the button (in view coordinates).
+        let edge = if flipped {
+            NSRectEdge::MaxY
+        } else {
+            NSRectEdge::MinY
+        };
         let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
-        let items = NSArray::from_retained_slice(&[Retained::into_super(Retained::into_super(url))]);
-        // SAFETY: gli elementi sono NSURL, come previsto da `initWithItems:`.
-        let picker =
-            unsafe { NSSharingServicePicker::initWithItems(NSSharingServicePicker::alloc(), &items) };
+        let items =
+            NSArray::from_retained_slice(&[Retained::into_super(Retained::into_super(url))]);
+        // SAFETY: the items are NSURLs, as `initWithItems:` expects.
+        let picker = unsafe {
+            NSSharingServicePicker::initWithItems(NSSharingServicePicker::alloc(), &items)
+        };
         picker.showRelativeToRect_ofView_preferredEdge(rect, &view, edge);
         PICKER.with(|p| *p.borrow_mut() = Some(picker));
         Ok(())

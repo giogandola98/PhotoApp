@@ -1,7 +1,7 @@
-//! Applicazione delle regolazioni non distruttive ai pixel.
+//! Applying non-destructive adjustments to pixels.
 //!
-//! È la stessa matematica dello shader WebGL dell'editor (src/editor.ts), così
-//! miniature ed export coincidono con ciò che si vede nel visualizzatore.
+//! It is the same math as the editor's WebGL shader (src/editor.ts), so
+//! thumbnails and exports match what is seen in the viewer.
 
 use image::{DynamicImage, RgbImage};
 use rayon::prelude::*;
@@ -23,9 +23,9 @@ pub struct Adjustments {
     pub vignette: f32,
     pub rot: u32,
     pub flip: bool,
-    /// Raddrizzamento in gradi, dopo rotazione e ribaltamento.
+    /// Straightening in degrees, after rotation and flip.
     pub angle: f32,
-    /// Ritaglio [x, y, w, h] in frazioni dell'immagine raddrizzata.
+    /// Crop [x, y, w, h] as fractions of the straightened image.
     pub crop: Option<[f32; 4]>,
 }
 
@@ -54,7 +54,7 @@ impl Adjustments {
     }
 }
 
-/// Ingrandimento perché l'immagine ruotata copra tutto il riquadro (come
+/// Zoom so that the rotated image covers the whole frame (like
 /// `fillScale` in editor.ts).
 pub fn fill_scale(angle_deg: f32, aspect: f32) -> f32 {
     let t = angle_deg.abs().to_radians();
@@ -62,7 +62,7 @@ pub fn fill_scale(angle_deg: f32, aspect: f32) -> f32 {
     (c + s / aspect).max(c + s * aspect)
 }
 
-/// Breve impronta delle regolazioni, per invalidare le miniature in cache.
+/// Short fingerprint of the adjustments, to invalidate cached thumbnails.
 pub fn version(json: &str) -> String {
     blake3::hash(json.as_bytes()).to_hex()[..10].to_string()
 }
@@ -71,7 +71,7 @@ fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
     let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
 }
-fn to_lin(c: f32) -> f32 {
+pub(crate) fn to_lin(c: f32) -> f32 {
     if c < 0.04045 {
         c / 12.92
     } else {
@@ -90,8 +90,8 @@ fn luma(p: [f32; 3]) -> f32 {
     0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2]
 }
 
-/// Parametri ricavati dalle regolazioni, calcolati una volta per immagine.
-struct Params {
+/// Parameters derived from the adjustments, computed once per image.
+pub(crate) struct Params {
     wb_gain: [f32; 3],
     shadows: f32,
     highlights: f32,
@@ -104,7 +104,7 @@ struct Params {
 }
 
 impl Params {
-    fn new(a: &Adjustments) -> Self {
+    pub(crate) fn new(a: &Adjustments) -> Self {
         let (temp, tint) = (a.temp / 100.0, a.tint / 100.0);
         let gain = a.exposure.exp2();
         let contrast = a.contrast / 100.0;
@@ -126,8 +126,8 @@ impl Params {
     }
 }
 
-/// Colore di un pixel; `u, v` in [0,1] servono per la vignettatura.
-fn pixel(rgb: [u8; 3], u: f32, v: f32, k: &Params, lut: &[f32; 256]) -> [u8; 3] {
+/// Color of a pixel; `u, v` in [0,1] are used for the vignette.
+pub(crate) fn pixel(rgb: [u8; 3], u: f32, v: f32, k: &Params, lut: &[f32; 256]) -> [u8; 3] {
     let mut p = [0f32; 3];
     for i in 0..3 {
         p[i] = to_srgb(lut[rgb[i] as usize] * k.wb_gain[i]);
@@ -168,7 +168,7 @@ fn pixel(rgb: [u8; 3], u: f32, v: f32, k: &Params, lut: &[f32; 256]) -> [u8; 3] 
     out
 }
 
-/// Campionamento bilineare in coordinate normalizzate [0,1].
+/// Bilinear sampling in normalized coordinates [0,1].
 fn sample(src: &RgbImage, u: f32, v: f32) -> [u8; 3] {
     let (w, h) = src.dimensions();
     let x = (u * w as f32 - 0.5).clamp(0.0, (w - 1) as f32);
@@ -191,8 +191,8 @@ fn sample(src: &RgbImage, u: f32, v: f32) -> [u8; 3] {
     o
 }
 
-/// Applica le regolazioni (colore, rotazione/ribaltamento, raddrizzamento,
-/// ritaglio) e restituisce una nuova immagine RGB a 8 bit.
+/// Applies the adjustments (color, rotation/flip, straightening, crop) and
+/// returns a new 8-bit RGB image.
 pub fn apply(img: &DynamicImage, a: &Adjustments) -> RgbImage {
     let src = img.to_rgb8();
     let (w, h) = src.dimensions();
@@ -215,7 +215,7 @@ pub fn apply(img: &DynamicImage, a: &Adjustments) -> RgbImage {
         .enumerate()
         .for_each(|(y, row)| {
             for x in 0..out_w as usize {
-                // Stessa mappatura dello shader (sourceUv in editor.ts).
+                // Same mapping as the shader (sourceUv in editor.ts).
                 let qu = (x as f32 + 0.5) / out_w as f32;
                 let qv = (y as f32 + 0.5) / out_h as f32;
                 let (mut tu, mut tv) = (cx + qu * cw, cy + qv * ch);
@@ -280,7 +280,7 @@ mod tests {
 
     #[test]
     fn crop_and_straighten() {
-        // Metà sinistra nera, metà destra bianca.
+        // Left half black, right half white.
         let img = DynamicImage::ImageRgb8(RgbImage::from_fn(200, 100, |x, _| {
             image::Rgb(if x < 100 { [0; 3] } else { [255; 3] })
         }));
@@ -292,9 +292,9 @@ mod tests {
         assert_eq!(out.dimensions(), (100, 100));
         assert!(
             out.pixels().all(|p| p.0[0] > 200),
-            "resta solo la metà bianca"
+            "only the white half remains"
         );
-        // Raddrizzando, nessun angolo vuoto: i bordi hanno ancora contenuto.
+        // When straightening, no empty corners: the edges still have content.
         let a = Adjustments {
             angle: 10.0,
             ..Default::default()
@@ -302,7 +302,7 @@ mod tests {
         let out = apply(&img, &a);
         assert_eq!(out.dimensions(), (200, 100));
         assert!(out.get_pixel(0, 0).0[0] < 50 && out.get_pixel(199, 99).0[0] > 200);
-        // JSON dell'editor.
+        // Editor JSON.
         let p = Adjustments::parse(r#"{"angle":3.5,"crop":[0.1,0.1,0.8,0.8]}"#).unwrap();
         assert_eq!(p.crop, Some([0.1, 0.1, 0.8, 0.8]));
         assert!(
@@ -310,7 +310,7 @@ mod tests {
                 .unwrap()
                 .crop
                 .is_none(),
-            "ritaglio fuori dai bordi scartato"
+            "crop outside the edges is discarded"
         );
     }
 }

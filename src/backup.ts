@@ -1,21 +1,21 @@
-// Copia di sicurezza: elenco delle destinazioni con il loro stato, aggiunta
-// di una cartella o di un disco, di una cartella cifrata o di un bucket S3,
-// azioni (copia ora, sospendi, rimuovi) e conferme richieste dal motore
-// (subentro, eliminazioni sospese). Password e chiavi vanno solo verso Rust,
-// che le tiene nel portachiavi del sistema: nessun comando le restituisce.
+// Backup: list of destinations with their status, adding a folder or a
+// disk, an encrypted folder or an S3 bucket, actions (back up now, pause,
+// remove) and confirmations requested by the engine (take over, pending
+// deletions). Passwords and keys only go to Rust, which keeps them in the
+// system keychain: no command returns them.
 import { open } from "@tauri-apps/plugin-dialog";
-import { api, h, fmtInt, fmtFull, formatBytes, type BackupDest, type BackupProgress, type NewRemote, type RestoreDone, type RestoreFrom, type RestoreProgress, type RestoreSummary, type S3Config } from "./api";
+import { api, h, lazyDateFmt, fmtInt, fmtFull, formatBytes, type BackupDest, type BackupProgress, type NewRemote, type RestoreDone, type RestoreFrom, type RestoreProgress, type RestoreSummary, type S3Config } from "./api";
 import { dialog } from "./dialog";
 import { errorText } from "./errors";
-import { locale, t } from "./i18n";
+import { checkbox, checkLabel, passwordInput, selectField } from "./ui";
+import { noop } from "./util";
+import { t } from "./i18n";
 
-let whenFmt: Intl.DateTimeFormat | undefined;
-/** Data e ora locali di un istante UTC (secondi). */
-const fmtWhen = (ts: number) =>
-  (whenFmt ??= new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" })).format(new Date(ts * 1000));
+/** Local date and time of a UTC instant (seconds). */
+const fmtWhen = lazyDateFmt({ dateStyle: "medium", timeStyle: "short" });
 
-/** Errori del motore con un codice proprio (vedi photobackup::BackupError
- * e RunEnd): testo tradotto. Gli altri sono messaggi di sistema. */
+/** Engine errors with their own code (see photobackup::BackupError
+ * and RunEnd): translated text. The others are system messages. */
 const ERROR_KEYS = {
   not_empty: "bk.errNotEmpty",
   other_library: "bk.errOtherLibrary",
@@ -35,15 +35,15 @@ const ERROR_KEYS = {
   not_encrypted: "bk.errNotEncrypted",
 } as const;
 
-/** Lunghezza minima della password della copia (come photobackup::crypto). */
+/** Minimum backup password length (as in photobackup::crypto). */
 const MIN_PASSWORD = 10;
 
 function errorLine(e: string): string {
-  // hasOwnProperty e non Object.hasOwn: WebKit di macOS 11-12 non aggiornati.
+  // hasOwnProperty and not Object.hasOwn: non-updated WebKit on macOS 11-12.
   return Object.prototype.hasOwnProperty.call(ERROR_KEYS, e) ? t(ERROR_KEYS[e as keyof typeof ERROR_KEYS]) : t("bk.lastError", { error: e });
 }
 
-/** Testo dell'avanzamento di un giro (barra laterale). */
+/** Progress text of a run (sidebar). */
 export function progressLine(p: BackupProgress): string {
   switch (p.phase) {
     case "snapshot": return t("bk.phaseSnapshot");
@@ -54,7 +54,7 @@ export function progressLine(p: BackupProgress): string {
   }
 }
 
-/** Avviso per le destinazioni copiate da troppo tempo (barra laterale), o "". */
+/** Warning for destinations not backed up for too long (sidebar), or "". */
 export function staleLine(list: readonly BackupDest[]): string {
   const on = list.filter((d) => d.enabled);
   if (on.some((d) => d.age === "alarm")) return t("bk.alarm");
@@ -71,10 +71,10 @@ function destRow(d: BackupDest, refresh: (p: Promise<BackupDest[]>, reload?: boo
   if (d.last_error && d.last_error !== "take_over") lines.push(h("span", { class: "danger-text" }, errorLine(d.last_error)));
   if (d.age !== "ok" && d.enabled) lines.push(h("span", { class: "danger-text" }, t(d.age === "alarm" ? "bk.alarm" : "bk.warn")));
 
-  const cloud = h("input", { type: "checkbox", checked: d.cloud, "data-action": "cloud" });
-  // Se il cambio non riesce, l'elenco riletto rimette la casella com'era.
+  const cloud = checkbox({ checked: d.cloud, "data-action": "cloud" });
+  // If the change fails, the reloaded list puts the checkbox back as it was.
   cloud.addEventListener("change", () => refresh(api.backupSetCloud(d.id, cloud.checked), true));
-  /** Pulsante con il nome della destinazione per i lettori di schermo (le righe si ripetono). */
+  /** Button with the destination name for screen readers (rows repeat). */
   const btn = (key: string, label: string, onclick: () => unknown, extra: Record<string, unknown> = {}) =>
     h("button", { class: "btn", "data-action": key, "aria-label": `${label} – ${d.name}`, onclick, ...extra }, label);
 
@@ -89,7 +89,7 @@ function destRow(d: BackupDest, refresh: (p: Promise<BackupDest[]>, reload?: boo
   if (d.last_error === "missing") {
     actions.push(h("button", { class: "btn", "data-action": "startover", onclick: async () => {
       if (await dialog.confirm(t("bk.startOverQ"), t("bk.startOverMsg", { name: d.name }), t("bk.startOver"), true)) {
-        // Solo "rifai da capo": non vale come subentro a un'altra installazione.
+        // Only "start over": it does not count as taking over from another installation.
         refresh(api.backupRunNow(d.id, { restart: true }).then(() => api.backupDestinations()));
       }
     } }, t("bk.startOver")));
@@ -103,8 +103,8 @@ function destRow(d: BackupDest, refresh: (p: Promise<BackupDest[]>, reload?: boo
   }
   actions.push(
     d.running
-      // Stesso `data-action` per "Copia ora" e "Ferma": il fuoco resta sul
-      // pulsante quando l'uno diventa l'altro.
+      // Same `data-action` for "Back up now" and "Stop": focus stays on the
+      // button when one becomes the other.
       ? btn("run", t("common.stop"), () => refresh(api.backupCancel().then(() => api.backupDestinations())))
       : btn("run", t("bk.now"), () => refresh(api.backupRunNow(d.id).then(() => api.backupDestinations())), { disabled: !d.enabled }),
     btn("pause", d.enabled ? t("bk.pause") : t("bk.resume"), () => refresh(api.backupSetEnabled(d.id, !d.enabled))),
@@ -118,31 +118,31 @@ function destRow(d: BackupDest, refresh: (p: Promise<BackupDest[]>, reload?: boo
     h("div", { class: "bk-name" }, d.name, d.config.recipient ? h("span", { class: "muted" }, ` · ${t("bk.encrypted")}`) : ""),
     where ? h("div", { class: "muted bk-path" }, where) : "",
     ...lines.map((l) => h("div", { class: "muted" }, l)),
-    // Solo le cartelle possono stare in una cartella sincronizzata dal cloud.
-    d.kind === "s3" ? "" : h("label", { class: "check" }, cloud, t("bk.cloud")),
+    // Only folders can live in a cloud-synced folder.
+    d.kind === "s3" ? "" : checkLabel(cloud, t("bk.cloud")),
     h("div", { class: "row bk-actions" }, ...actions),
   );
 }
 
-/** Campo con etichetta per le finestre. */
+/** Labeled field for dialogs. */
 function field(label: string, input: HTMLElement): HTMLElement {
   return h("label", { class: "field" }, label, input);
 }
 
-/** Campi della password di una copia cifrata (due volte e la conferma di
- * aver capito); `read` restituisce la password o un messaggio d'errore. */
+/** Password fields of an encrypted backup (twice, plus the acknowledgement
+ * checkbox); `read` returns the password or an error message. */
 function passwordFields(): { nodes: HTMLElement[]; read: () => { password: string } | { error: string } } {
-  const pw = h("input", { class: "dlg-input", type: "password", autocomplete: "new-password", spellcheck: false });
-  const pw2 = h("input", { class: "dlg-input", type: "password", autocomplete: "new-password", spellcheck: false });
-  const ack = h("input", { type: "checkbox" });
+  const pw = passwordInput("new-password");
+  const pw2 = passwordInput("new-password");
+  const ack = checkbox();
   return {
     nodes: [
       field(t("bk.password", { count: MIN_PASSWORD }), pw),
       field(t("bk.password2"), pw2),
-      h("label", { class: "check" }, ack, t("bk.passwordAck")),
+      checkLabel(ack, t("bk.passwordAck")),
     ],
     read: () => {
-      // Lunghezza in caratteri come in Rust (non in unità UTF-16).
+      // Length in characters as in Rust (not in UTF-16 units).
       if ([...pw.value].length < MIN_PASSWORD) return { error: t("bk.passwordShort", { count: MIN_PASSWORD }) };
       if (pw.value !== pw2.value) return { error: t("bk.passwordMismatch") };
       if (!ack.checked) return { error: t("bk.passwordAckNeeded") };
@@ -151,10 +151,10 @@ function passwordFields(): { nodes: HTMLElement[]; read: () => { password: strin
   };
 }
 
-/** Finestra con un modulo: `submit` restituisce un messaggio d'errore da
- * mostrare (la finestra resta aperta) o `null` se è andata. Invio conferma;
- * Esc e il clic fuori non chiudono durante l'operazione. Alla chiusura i
- * campi password si svuotano. */
+/** Dialog with a form: `submit` returns an error message to show (the
+ * dialog stays open) or `null` if it succeeded. Enter confirms; Esc and
+ * clicking outside do not close it during the operation. On close the
+ * password fields are cleared. */
 function formDialog(title: string, message: string, body: HTMLElement[], submit: () => Promise<string | null>, ok = t("bk.add")): Promise<boolean> {
   const err = h("p", { class: "danger-text", role: "alert" });
   const okBtn = h("button", { class: "btn primary" }, ok);
@@ -188,18 +188,24 @@ function formDialog(title: string, message: string, body: HTMLElement[], submit:
   });
 }
 
-/** Errore di un comando come testo per la finestra. */
+/** A command's error as text for the dialog. */
 function failText(e: unknown): string {
   const s = errorText(e);
   return Object.prototype.hasOwnProperty.call(ERROR_KEYS, s) ? errorLine(s) : s;
 }
 
-/** Opzioni → Copia di sicurezza → cartella cifrata. */
-async function addEncryptedFolder(render: (d: BackupDest[]) => void): Promise<void> {
+/** Asks for a destination folder; `null` if cancelled or failed (the error
+ * was already shown). */
+async function pickFolder(): Promise<string | null> {
   let sel: string | string[] | null;
-  try { sel = await open({ directory: true, title: t("bk.pickFolder") }); } catch (e) { return dialog.alert(t("bk.addFailed"), errorText(e)); }
-  if (typeof sel !== "string") return;
-  const path = sel;
+  try { sel = await open({ directory: true, title: t("bk.pickFolder") }); } catch (e) { await dialog.fail(t("bk.addFailed"), e); return null; }
+  return typeof sel === "string" ? sel : null;
+}
+
+/** Options → Backup → encrypted folder. */
+async function addEncryptedFolder(render: (d: BackupDest[]) => void): Promise<void> {
+  const path = await pickFolder();
+  if (path === null) return;
   const pw = passwordFields();
   await formDialog(t("bk.encTitle"), t("bk.encMsg"), pw.nodes, async () => {
     const r = pw.read();
@@ -211,7 +217,7 @@ async function addEncryptedFolder(render: (d: BackupDest[]) => void): Promise<vo
   });
 }
 
-/** Servizi S3 noti: indirizzo (con `{region}`), regione predefinita, stile degli indirizzi. */
+/** Known S3 services: endpoint (with `{region}`), default region, addressing style. */
 const S3_PRESETS: Record<string, { endpoint: string; region: string; path: boolean }> = {
   aws: { endpoint: "https://s3.{region}.amazonaws.com", region: "eu-central-1", path: false },
   b2: { endpoint: "https://s3.{region}.backblazeb2.com", region: "eu-central-003", path: false },
@@ -220,29 +226,30 @@ const S3_PRESETS: Record<string, { endpoint: string; region: string; path: boole
   other: { endpoint: "", region: "us-east-1", path: true },
 };
 
-/** Campi di una destinazione S3 (con i preset dei servizi noti). */
+/** Fields of an S3 destination (with presets for known services). */
 function s3Fields(): { nodes: HTMLElement[]; read: () => { cfg: S3Config; secret: string } | { error: string } } {
   const inp = (attrs: Record<string, unknown> = {}) => h("input", { class: "dlg-input", spellcheck: false, autocomplete: "off", ...attrs });
-  const service = h("select", { class: "dlg-input" },
-    h("option", { value: "aws" }, "Amazon S3"),
-    h("option", { value: "b2" }, "Backblaze B2"),
-    h("option", { value: "r2" }, "Cloudflare R2"),
-    h("option", { value: "wasabi" }, "Wasabi"),
-    h("option", { value: "other" }, t("bk.s3Other")));
+  const service = selectField([
+    ["aws", "Amazon S3"],
+    ["b2", "Backblaze B2"],
+    ["r2", "Cloudflare R2"],
+    ["wasabi", "Wasabi"],
+    ["other", t("bk.s3Other")],
+  ]);
   const endpoint = inp();
   const region = inp();
   const bucket = inp();
   const prefix = inp({ value: "PhotoApp" });
   const key = inp();
-  const secret = inp({ type: "password" });
-  const pathStyle = h("input", { type: "checkbox" });
-  const http = h("input", { type: "checkbox" });
-  // L'indirizzo segue la regione finché l'utente non lo cambia a mano.
+  const secret = passwordInput("off");
+  const pathStyle = checkbox();
+  const http = checkbox();
+  // The endpoint follows the region until the user changes it by hand.
   let endpointTouched = false;
   const fill = () => {
     const p = S3_PRESETS[service.value];
     if (!endpointTouched) endpoint.value = p.endpoint.replace("{region}", region.value.trim() || p.region);
-    // R2: l'indirizzo contiene l'identificativo dell'account, solo come esempio.
+    // R2: the endpoint contains the account id, only as an example.
     endpoint.placeholder = service.value === "r2" ? "https://<account-id>.r2.cloudflarestorage.com" : "";
   };
   service.addEventListener("change", () => {
@@ -265,8 +272,8 @@ function s3Fields(): { nodes: HTMLElement[]; read: () => { cfg: S3Config; secret
       field(t("bk.s3Prefix"), prefix),
       field(t("bk.s3Key"), key),
       field(t("bk.s3Secret"), secret),
-      h("label", { class: "check" }, pathStyle, t("bk.s3PathStyle")),
-      h("label", { class: "check" }, http, t("bk.s3Http")),
+      checkLabel(pathStyle, t("bk.s3PathStyle")),
+      checkLabel(http, t("bk.s3Http")),
     ],
     read: () => {
       const cfg: S3Config = {
@@ -284,16 +291,16 @@ function s3Fields(): { nodes: HTMLElement[]; read: () => { cfg: S3Config; secret
   };
 }
 
-/** Opzioni → Copia di sicurezza → S3. */
+/** Options → Backup → S3. */
 async function addS3(render: (d: BackupDest[]) => void): Promise<void> {
   const s3 = s3Fields();
-  const encrypt = h("input", { type: "checkbox", checked: true });
+  const encrypt = checkbox({ checked: true });
   const pw = passwordFields();
   const pwBox = h("div", { class: "field-group" }, ...pw.nodes);
   encrypt.addEventListener("change", () => { pwBox.hidden = !encrypt.checked; });
   await formDialog(t("bk.s3Title"), t("bk.s3Msg"), [
     ...s3.nodes,
-    h("label", { class: "check" }, encrypt, t("bk.encrypt")),
+    checkLabel(encrypt, t("bk.encrypt")),
     pwBox,
   ], async () => {
     const c = s3.read();
@@ -307,13 +314,13 @@ async function addS3(render: (d: BackupDest[]) => void): Promise<void> {
       return "";
     }
     let added: BackupDest[];
-    // Elenco di prima, per riconoscere la nuova; se non si legge, niente avviso.
+    // List from before, to recognize the new one; if unreadable, no warning.
     const before = await api.backupDestinations().then((l) => new Set(l.map((x) => x.id)), () => null);
     try {
       added = await api.backupAddRemote(req);
       render(added);
     } catch (e) { return failText(e); }
-    // Bucket senza protezione dalle eliminazioni: si avvisa (non blocca).
+    // Bucket without deletion protection: warn (does not block).
     const d = before ? added.find((x) => x.kind === "s3" && !before.has(x.id)) : undefined;
     if (d && (await api.backupS3Protection(d.id).catch(() => null)) === false) {
       void dialog.alert(t("bk.s3UnprotectedQ"), t("bk.s3UnprotectedMsg"));
@@ -322,9 +329,9 @@ async function addS3(render: (d: BackupDest[]) => void): Promise<void> {
   });
 }
 
-// ---------- Ripristino ----------
+// ---------- Restore ----------
 
-/** Testo di una fase del ripristino. */
+/** Text of a restore phase. */
 function restoreLine(p: RestoreProgress): string {
   switch (p.phase) {
     case "catalog": return t("rs.phaseCatalog");
@@ -334,7 +341,7 @@ function restoreLine(p: RestoreProgress): string {
   }
 }
 
-/** Errore del ripristino come testo (alcuni codici hanno un senso proprio qui). */
+/** Restore error as text (some codes have their own meaning here). */
 function restoreFail(e: unknown): string {
   const s = errorText(e);
   if (s === "missing" || s === "bad_marker") return t("rs.notFound");
@@ -342,31 +349,31 @@ function restoreFail(e: unknown): string {
   return failText(e);
 }
 
-/** Procedura di ripristino aperta (una alla volta). */
+/** Restore wizard open (one at a time). */
 let wizardOpen = false;
 
 /**
- * Procedura guidata di ripristino da una copia di sicurezza cifrata o su
- * S3, in una cartella nuova. `dests`: destinazioni già configurate (con la
- * libreria aperta). Restituisce il percorso della libreria ripristinata, o
- * `null` se non si è arrivati in fondo.
+ * Wizard to restore from an encrypted or S3 backup into a new folder.
+ * `dests`: destinations already configured (with the library open).
+ * Returns the path of the restored library, or `null` if it did not get
+ * to the end.
  */
 
 export async function restoreWizard(dests: BackupDest[] = []): Promise<string | null> {
-  // Una procedura alla volta (menu e pulsanti possono richiamarla).
+  // One wizard at a time (menus and buttons can invoke it again).
   if (wizardOpen) return null;
   wizardOpen = true;
   try {
     return await restoreSteps(dests);
   } finally {
     wizardOpen = false;
-    // La chiave sbloccata non resta in memoria oltre la procedura.
-    void api.backupRestoreForget().catch(() => {});
+    // The unlocked key does not stay in memory beyond the wizard.
+    void api.backupRestoreForget().catch(noop);
   }
 }
 
 async function restoreSteps(dests: BackupDest[]): Promise<string | null> {
-  // 1. Da dove.
+  // 1. From where.
   const remotes = dests.filter((d) => d.kind !== "folder");
   const choices = [
     ...remotes.map((d) => ({ label: d.name, from: { dest: d.id } as RestoreFrom })),
@@ -385,9 +392,9 @@ async function restoreSteps(dests: BackupDest[]): Promise<string | null> {
     from.path = sel;
   }
 
-  // 2. Connessione (S3) e password o chiave di recupero.
+  // 2. Connection (S3) and password or recovery key.
   const s3 = from.kind === "s3" ? s3Fields() : null;
-  const pw = h("input", { class: "dlg-input", type: "password", autocomplete: "current-password", spellcheck: false });
+  const pw = passwordInput("current-password");
   let keyFile: string | null = null;
   const keyLabel = h("span", { class: "muted" });
   const keyBtn = h("button", { class: "btn", type: "button", onclick: async () => {
@@ -420,7 +427,7 @@ async function restoreSteps(dests: BackupDest[]): Promise<string | null> {
   const sum = summary as RestoreSummary | null;
   if (!opened || !sum) return null;
 
-  // 3. Cosa c'è, e dove metterlo.
+  // 3. What is there, and where to put it.
   const lines = [
     t(sum.encrypted ? "rs.encrypted" : "rs.notEncrypted"),
     t("rs.summaryWhen", { when: fmtFull(sum.updated_at) }),
@@ -440,7 +447,7 @@ async function restoreSteps(dests: BackupDest[]): Promise<string | null> {
   const folder = await open({ directory: true, title: t("rs.pickTarget") }).catch(() => null);
   if (typeof folder !== "string") return null;
 
-  // 4. Ripristino, con avanzamento e annullamento.
+  // 4. Restore, with progress and cancellation.
   const line = h("p", { role: "status", "aria-live": "polite" }, t("rs.phaseCatalog"));
   const cancelBtn = h("button", { class: "btn" }, t("common.cancel"));
   let closeProgress: (v: null) => void = () => {};
@@ -448,7 +455,7 @@ async function restoreSteps(dests: BackupDest[]): Promise<string | null> {
     if (cancelBtn.disabled) return;
     cancelBtn.disabled = true;
     line.textContent = t("rs.cancelling");
-    // Se l'annullamento non arriva, il pulsante torna attivo.
+    // If the cancellation does not get through, the button becomes active again.
     api.backupRestoreCancel().catch((e) => {
       cancelBtn.disabled = false;
       line.textContent = errorText(e);
@@ -457,11 +464,11 @@ async function restoreSteps(dests: BackupDest[]): Promise<string | null> {
   const shown = dialog.custom<null>((close) => {
     closeProgress = close;
     cancelBtn.addEventListener("click", stop);
-    // Esc e il clic fuori annullano il ripristino: la finestra si chiude
-    // quando il ripristino si è davvero fermato.
+    // Esc and clicking outside cancel the restore: the dialog closes when
+    // the restore has really stopped.
     return { title: t("rs.title"), body: [line], buttons: [cancelBtn], cancel: null, enter: () => undefined, escape: () => { stop(); return false; } };
   });
-  // L'ascolto parte prima del ripristino: nessun avanzamento perso.
+  // Listening starts before the restore: no progress is lost.
   const un = await api.onRestoreProgress((p) => { if (!cancelBtn.disabled) line.textContent = restoreLine(p); }).catch(() => null);
   let done: RestoreDone;
   try {
@@ -477,7 +484,7 @@ async function restoreSteps(dests: BackupDest[]): Promise<string | null> {
   closeProgress(null);
   await shown;
 
-  // 5. Resoconto.
+  // 5. Report.
   const r = done.report;
   if (r.cancelled) {
     await dialog.alert(t("rs.cancelled"), t("rs.resumeMsg", { path: done.path }));
@@ -496,19 +503,19 @@ async function restoreSteps(dests: BackupDest[]): Promise<string | null> {
   return openIt ? done.path : null;
 }
 
-/** Chi apre una libreria ripristinata (impostato da main). */
+/** Who opens a restored library (set by main). */
 let restoreOpener: ((path: string) => void) | null = null;
 export function setRestoreOpener(f: (path: string) => void): void { restoreOpener = f; }
 
-/** Opzioni → Copia di sicurezza… */
+/** Options → Backup… */
 export async function backupDialog(): Promise<void> {
   const list = h("ul", { class: "backup-list bk-list", "aria-label": t("bk.title") });
-  /** Destinazioni mostrate (per la procedura di ripristino). */
+  /** Destinations shown (for the restore wizard). */
   let current: BackupDest[] = [];
   const render = (dests: BackupDest[]) => {
     current = dests;
-    // Il fuoco resta sullo stesso pulsante della stessa destinazione anche
-    // quando l'elenco si ridisegna (lo stato cambia spesso durante un giro).
+    // Focus stays on the same button of the same destination even when the
+    // list is redrawn (the status changes often during a run).
     const active = document.activeElement as HTMLElement | null;
     const dest = active?.closest<HTMLElement>("[data-dest]")?.dataset.dest;
     const action = active?.dataset.action;
@@ -516,8 +523,8 @@ export async function backupDialog(): Promise<void> {
       ? dests.map((d) => destRow(d, refresh))
       : [h("li", { class: "muted" }, t("bk.none"))]));
     if (dest && action && !list.contains(document.activeElement)) {
-      // Lo stesso controllo; se non c'è più, il primo della stessa riga o
-      // dell'elenco (destinazione rimossa): il fuoco non torna all'inizio.
+      // The same control; if gone, the first one of the same row or of the
+      // list (destination removed): focus does not go back to the start.
       const row = list.querySelector<HTMLElement>(`[data-dest="${CSS.escape(dest)}"]`);
       (row?.querySelector<HTMLElement>(`[data-action="${CSS.escape(action)}"]`)
         ?? row?.querySelector<HTMLElement>("[data-action]")
@@ -525,30 +532,29 @@ export async function backupDialog(): Promise<void> {
         ?? addBtn).focus();
     }
   };
-  // Solo la risposta più recente conta: richieste concluse fuori ordine non
-  // rimettono un elenco vecchio. `reload`: dopo un errore si rilegge lo stato.
+  // Only the most recent response counts: requests finished out of order do
+  // not bring back an old list. `reload`: after an error, reload the status.
   let seq = 0;
   const refresh = (p: Promise<BackupDest[]>, reload = false) => {
     const n = ++seq;
     p.then((d) => { if (n === seq) render(d); }).catch((e) => {
-      void dialog.alert(t("common.opFailed"), errorText(e));
+      void dialog.fail(t("common.opFailed"), e);
       if (reload) refresh(api.backupDestinations());
     });
   };
   refresh(api.backupDestinations());
-  // Lo stato cambia da solo (giro iniziato o finito, disco collegato).
+  // The status changes by itself (run started or finished, disk connected).
   const un = api.onBackupStatus(() => refresh(api.backupDestinations()));
   const add = async () => {
-    let sel: string | string[] | null;
-    try { sel = await open({ directory: true, title: t("bk.pickFolder") }); } catch (e) { return dialog.alert(t("bk.addFailed"), errorText(e)); }
-    if (typeof sel !== "string") return;
-    // Il risultato si mostra sempre: un aggiornamento partito nel frattempo
-    // può aver letto l'elenco prima dell'aggiunta.
+    const sel = await pickFolder();
+    if (sel === null) return;
+    // The result is always shown: a refresh started meanwhile may have read
+    // the list before the addition.
     ++seq;
-    try { render(await api.backupAddFolder(sel)); } catch (e) { void dialog.alert(t("bk.addFailed"), errorText(e)); }
+    try { render(await api.backupAddFolder(sel)); } catch (e) { void dialog.fail(t("bk.addFailed"), e); }
   };
   const addBtn = h("button", { class: "btn", onclick: () => void add() }, t("bk.addFolder"));
-  // Il risultato si mostra sempre (vedi `add`).
+  // The result is always shown (see `add`).
   const shown = (d: BackupDest[]) => { ++seq; render(d); };
   const addEncBtn = h("button", { class: "btn", onclick: () => void addEncryptedFolder(shown) }, t("bk.addEncrypted"));
   const addS3Btn = h("button", { class: "btn", onclick: () => void addS3(shown) }, t("bk.addS3"));
@@ -563,6 +569,6 @@ export async function backupDialog(): Promise<void> {
     body: [list, h("div", { class: "row bk-actions" }, addBtn, addEncBtn, addS3Btn, restoreBtn)],
     buttons: [{ label: t("common.close"), value: null, primary: true }],
     cancel: null,
-    onClose: () => { un.then((f) => f()).catch(() => {}); },
+    onClose: () => { un.then((f) => f()).catch(noop); },
   });
 }

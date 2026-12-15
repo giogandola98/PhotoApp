@@ -1,12 +1,12 @@
-//! Cartelle sincronizzate dal cloud (OneDrive, Dropbox, iCloud Drive,
-//! Google Drive…). Lì un file appena scritto viene caricato e poi può essere
-//! tolto dal disco ("solo online"): rileggerlo più tardi lo riscaricherebbe
-//! tutto. In modalità cloud la copia rilegge ogni file una volta sola, subito
-//! dopo averlo scritto, e poi si fida della dimensione.
+//! Cloud-synced folders (OneDrive, Dropbox, iCloud Drive, Google Drive…).
+//! There a freshly written file gets uploaded and may then be evicted from
+//! the disk ("online only"): reading it back later would download it all
+//! again. In cloud mode the backup reads each file back only once, right
+//! after writing it, and from then on trusts its size.
 
 use std::path::Path;
 
-/// Nomi di cartelle tipici dei client di sincronizzazione.
+/// Folder names typical of sync clients.
 const CLOUD_NAMES: &[&str] = &[
     "onedrive",
     "dropbox",
@@ -25,9 +25,9 @@ const CLOUD_NAMES: &[&str] = &[
     "sync.com",
 ];
 
-/// La cartella sembra sincronizzata da un servizio cloud? Dal percorso e,
-/// dove il sistema lo dice, dagli attributi dei file "solo online".
-/// L'utente può sempre correggere a mano.
+/// Does the folder look synced by a cloud service? Judged from the path and,
+/// where the system tells, from the "online only" file attributes.
+/// The user can always correct it by hand.
 pub fn looks_cloud_synced(path: &Path) -> bool {
     by_name(path) || by_attributes(path)
 }
@@ -39,8 +39,8 @@ fn by_name(path: &Path) -> bool {
             .iter()
             .any(|k| n == *k || n.starts_with(&format!("{k} -")) || n.starts_with(&format!("{k}-")))
     }) || {
-        // Radici di OneDrive dalle variabili d'ambiente (di Windows: altrove
-        // mancano e il controllo non trova niente).
+        // OneDrive roots from the environment variables (Windows ones:
+        // elsewhere they are missing and the check finds nothing).
         ["OneDrive", "OneDriveConsumer", "OneDriveCommercial"]
             .iter()
             .filter_map(std::env::var_os)
@@ -51,8 +51,8 @@ fn by_name(path: &Path) -> bool {
 #[cfg(target_os = "macos")]
 fn by_attributes(path: &Path) -> bool {
     use std::os::macos::fs::MetadataExt;
-    // SF_DATALESS: file o cartella i cui dati stanno solo nel cloud
-    // (File Provider: iCloud Drive, OneDrive, Dropbox recenti).
+    // SF_DATALESS: file or folder whose data lives only in the cloud
+    // (File Provider: iCloud Drive, recent OneDrive and Dropbox).
     const SF_DATALESS: u32 = 0x4000_0000;
     path.ancestors()
         .filter_map(|p| std::fs::metadata(p).ok())

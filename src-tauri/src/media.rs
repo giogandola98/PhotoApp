@@ -1,12 +1,14 @@
-//! Protocollo `media://` per servire miniature, anteprime e originali al webview
-//! senza passare dall'IPC (niente base64, caching del browser, Range per i video).
+//! `media://` protocol to serve thumbnails, previews and originals to the
+//! webview without going through IPC (no base64, browser caching, Range for
+//! videos).
 //!
-//! - `media://localhost/thumb/<id>`  miniatura JPEG (generata al volo se manca)
-//! - `media://localhost/view/<id>`   immagine da mostrare a schermo intero
-//! - `media://localhost/video/<id>`  video originale, con supporto Range
-//! - `media://localhost/face/<id>`   ritaglio quadrato di un volto
+//! - `media://localhost/thumb/<id>`  JPEG thumbnail (generated on the fly if missing)
+//! - `media://localhost/view/<id>`   image to show full screen
+//! - `media://localhost/video/<id>`  original video, with Range support
+//! - `media://localhost/face/<id>`   square crop of a face
 
 use crate::AppState;
+use photocore::sync::{guarded, CondvarExt, MutexExt};
 use photocore::tr;
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -43,17 +45,17 @@ fn ok(body: Vec<u8>, content_type: &str, cache: bool) -> Response<Vec<u8>> {
     b.body(body).unwrap()
 }
 
-/// Origini dell'app (produzione su macOS/Linux e Windows): solo queste
-/// possono leggere i pixel delle immagini (WebGL nell'editor). Pagine di
-/// altre origini (un link aperto per errore nel webview) no.
+/// App origins (production on macOS/Linux and Windows): only these can read
+/// image pixels (WebGL in the editor). Pages from other origins (a link
+/// opened by mistake in the webview) cannot.
 #[cfg(not(debug_assertions))]
 const APP_ORIGINS: &[&str] = &[
     "tauri://localhost",
     "http://tauri.localhost",
     "https://tauri.localhost",
 ];
-/// In sviluppo anche il server di Vite (mai nelle build pubblicate: un
-/// qualsiasi programma in ascolto sulla porta 1420 leggerebbe le foto).
+/// In development, the Vite server too (never in published builds: any
+/// program listening on port 1420 would read the photos).
 #[cfg(debug_assertions)]
 const APP_ORIGINS: &[&str] = &[
     "tauri://localhost",
@@ -62,7 +64,7 @@ const APP_ORIGINS: &[&str] = &[
     "http://localhost:1420",
 ];
 
-/// `Access-Control-Allow-Origin` da rimandare per l'origine della richiesta.
+/// `Access-Control-Allow-Origin` to send back for the request's origin.
 fn allowed_origin(req: &Request<Vec<u8>>) -> Option<header::HeaderValue> {
     let o = req.headers().get(header::ORIGIN)?;
     APP_ORIGINS
@@ -72,15 +74,14 @@ fn allowed_origin(req: &Request<Vec<u8>>) -> Option<header::HeaderValue> {
 }
 
 pub fn handle(app: &AppHandle, req: &Request<Vec<u8>>) -> Response<Vec<u8>> {
-    // Un panic in una richiesta (file strano, decoder) non deve chiudere l'app.
-    let mut r =
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle_inner(app, req))) {
-            Ok(Ok(r)) => r,
-            Ok(Err(err)) => status(StatusCode::INTERNAL_SERVER_ERROR, &format!("{err:#}")),
-            Err(_) => status(StatusCode::INTERNAL_SERVER_ERROR, tr!(InternalError)),
-        };
-    // La risposta cambia con l'origine: la cache del webview non deve
-    // riusare quella senza permesso per una richiesta che lo chiede.
+    // A panic in a request (odd file, decoder) must not close the app: it
+    // becomes the translated "internal error", shown as-is.
+    let mut r = match guarded(|| handle_inner(app, req)) {
+        Ok(r) => r,
+        Err(err) => status(StatusCode::INTERNAL_SERVER_ERROR, &format!("{err:#}")),
+    };
+    // The response varies with the origin: the webview cache must not reuse
+    // the one without permission for a request that asks for it.
     r.headers_mut()
         .insert(header::VARY, header::HeaderValue::from_static("Origin"));
     if let Some(o) = allowed_origin(req) {
@@ -126,7 +127,7 @@ fn handle_inner(app: &AppHandle, req: &Request<Vec<u8>>) -> anyhow::Result<Respo
         }
         "face" => Ok(ok(std::fs::read(lib.face_image(id)?)?, "image/jpeg", true)),
         "video" => {
-            // La versione modificata, se c'è (render di Apple Foto).
+            // The edited version, if any (Apple Photos render).
             let (hash, ext) = lib.playback(id)?;
             let m = lib.materialize(&hash, &ext)?;
             serve_range(&m.path, mime(&ext), req)
@@ -135,7 +136,7 @@ fn handle_inner(app: &AppHandle, req: &Request<Vec<u8>>) -> anyhow::Result<Respo
     }
 }
 
-/// Risponde a richieste HTTP Range: indispensabile per far scorrere i video.
+/// Answers HTTP Range requests: required for seeking in videos.
 fn serve_range(
     path: &std::path::Path,
     content_type: &str,
@@ -178,9 +179,8 @@ fn serve_range(
                 .header(header::CONTENT_RANGE, format!("bytes */{len}"))
                 .body(vec![])?)
         }
-        // Senza Range si risponde 200 con il file intero (un 206 non
-        // richiesto confonde alcuni lettori). I webview chiedono comunque
-        // i video a pezzi.
+        // Without Range, answer 200 with the whole file (an unrequested 206
+        // confuses some players). Webviews request videos in chunks anyway.
         None => {
             let mut buf = Vec::with_capacity(len as usize);
             f.read_to_end(&mut buf)?;
@@ -204,7 +204,7 @@ fn serve_range(
         .body(buf)?)
 }
 
-/// Lavoro in coda per il protocollo media.
+/// Queued job for the media protocol.
 type Job = Box<dyn FnOnce() + Send>;
 
 struct Lifo {
@@ -212,11 +212,11 @@ struct Lifo {
     ready: Condvar,
 }
 
-/// Esegue una richiesta media su un gruppo dedicato di thread, servendo per
-/// prime le richieste più recenti (pila, non coda): dopo uno scorrimento o
-/// uno zoom le miniature ora visibili non aspettano quelle già passate,
-/// che il webview nel frattempo non mostra più. Pool dedicato: le
-/// miniature restano reattive anche durante un import o un'analisi.
+/// Runs a media request on a dedicated thread pool, serving the most recent
+/// requests first (stack, not queue): after a scroll or a zoom, the
+/// thumbnails now visible do not wait for those already scrolled past, which
+/// the webview no longer shows. Dedicated pool: thumbnails stay responsive
+/// even during an import or an analysis.
 pub fn submit(job: impl FnOnce() + Send + 'static) {
     static POOL: OnceLock<Arc<Lifo>> = OnceLock::new();
     let pool = POOL.get_or_init(|| {
@@ -234,27 +234,24 @@ pub fn submit(job: impl FnOnce() + Send + 'static) {
                 .name(format!("media-{i}"))
                 .spawn(move || loop {
                     let job = {
-                        let mut jobs = l.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut jobs = l.jobs.lock_ok();
                         loop {
                             if let Some(j) = jobs.pop() {
                                 break j;
                             }
-                            jobs = l.ready.wait(jobs).unwrap_or_else(|e| e.into_inner());
+                            jobs = l.ready.wait_ok(jobs);
                         }
                     };
-                    // Un panic non deve uccidere il thread (handle ha già il suo
-                    // catch_unwind, questo è per sicurezza).
+                    // A panic must not kill the thread (handle already has its
+                    // own catch_unwind, this one is a safety net).
                     if std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).is_err() {
-                        eprintln!("panic nel protocollo media");
+                        eprintln!("panic in the media protocol");
                     }
                 });
         }
         lifo
     });
-    pool.jobs
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push(Box::new(job));
+    pool.jobs.lock_ok().push(Box::new(job));
     pool.ready.notify_one();
 }
 
@@ -277,7 +274,7 @@ mod tests {
         }
         assert!(allowed_origin(&req(Some("https://example.com"))).is_none());
         assert!(allowed_origin(&req(Some("null"))).is_none());
-        // Il server di sviluppo solo nelle build di debug.
+        // The dev server only in debug builds.
         assert_eq!(
             allowed_origin(&req(Some("http://localhost:1420"))).is_some(),
             cfg!(debug_assertions)

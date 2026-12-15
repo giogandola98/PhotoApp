@@ -1,27 +1,26 @@
-// Menu a comparsa (contestuale, Importa, album…): uno solo alla volta, si
-// chiude con un clic altrove, con Esc o con Tab. Il fuoco entra nel menu e,
-// alla chiusura, torna all'elemento da cui era partito (es. la griglia).
-// Una voce può aprire un altro menu (es. "Aggiungi ad album" → scelta
-// dell'album): è "annidato" se si apre subito, durante l'azione della voce.
+// Pop-up menus (context, Import, album…): only one at a time, closed by a
+// click elsewhere, Esc or Tab. Focus enters the menu and, on close, returns
+// to the element it came from (e.g. the grid).
+// An item can open another menu (e.g. "Add to album" → album choice): it
+// is "nested" if it opens right away, during the item's action.
 import { h } from "./api";
 import { dialog } from "./dialog";
-import { errorText } from "./errors";
 import { t } from "./i18n";
 
-/** Azione di una voce; se è asincrona, un suo errore si mostra all'utente. */
+/** An item's action; if async, its error is shown to the user. */
 export type MenuAction = () => void | Promise<unknown>;
 export type MenuEntry = [string, MenuAction] | "-";
 
-// Elemento che aveva il fuoco prima del menu; resta lo stesso nel menu annidato.
+// Element that had focus before the menu; stays the same in the nested menu.
 let opener: HTMLElement | null = null;
-// Vero mentre gira, in modo sincrono, l'azione di una voce: un menu aperto
-// dopo un `await` non conta come annidato (le voci attuali aprono il menu
-// annidato subito).
+// True while an item's action runs synchronously: a menu opened after an
+// `await` does not count as nested (current items open the nested menu
+// right away).
 let fromItem = false;
 
-// Clic altrove: il fuoco torna all'elemento di prima se è rimasto nel menu
-// o è finito sul documento (su macOS un clic su un pulsante non gli dà il
-// fuoco; altrove un clic su un'area qualsiasi lo porta al documento).
+// Click elsewhere: focus returns to the previous element if it stayed in
+// the menu or ended up on the document (on macOS a click on a button does
+// not focus it; elsewhere a click on any area moves it to the document).
 document.addEventListener("click", () => {
   const m = document.querySelector(".menu");
   const a = document.activeElement;
@@ -29,10 +28,10 @@ document.addEventListener("click", () => {
 });
 
 /**
- * Dopo una voce scelta con Invio, la sua ripetizione (tasto tenuto premuto)
- * non arriva a nient'altro (menu annidato, dialogo, pulsante da cui era
- * partito il menu) finché il tasto non si rilascia o la finestra non perde
- * il fuoco (es. una finestra di sistema aperta dalla voce).
+ * After an item chosen with Enter, its repetition (key held down) reaches
+ * nothing else (nested menu, dialog, button the menu came from) until the
+ * key is released or the window loses focus (e.g. a system dialog opened
+ * by the item).
  */
 function swallowRepeats() {
   const key = (e: KeyboardEvent) => {
@@ -61,15 +60,15 @@ function closeMenu(restoreFocus: boolean) {
   opener = null;
 }
 
-/** Tastiera nel menu: frecce, Inizio e Fine tra le voci; Tab chiude. */
-// Invio premuto (non ripetuto) su una voce: il clic che segue viene da lì.
-// Con Spazio il clic arriva al rilascio, quando non c'è più niente da fermare.
+/** Keyboard in the menu: arrows, Home and End between items; Tab closes. */
+// Enter pressed (not repeated) on an item: the following click comes from it.
+// With Space the click arrives on release, when there is nothing left to stop.
 let enterDown = false;
 
 function onMenuKey(m: HTMLElement, e: KeyboardEvent) {
   enterDown = e.key === "Enter" && !e.repeat;
-  // Invio o Spazio tenuti premuti non attraversano il menu annidato o il
-  // dialogo che una voce apre (es. una conferma di eliminazione).
+  // Enter or Space held down do not pass through to the nested menu or the
+  // dialog an item opens (e.g. a delete confirmation).
   if (e.repeat && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); return; }
   if (e.key === "Tab") { e.preventDefault(); closeMenu(true); return; }
   const items = [...m.querySelectorAll<HTMLElement>(".menu-item")];
@@ -85,46 +84,46 @@ function onMenuKey(m: HTMLElement, e: KeyboardEvent) {
   items[next]?.focus();
 }
 
-/** Apre un menu nel punto del clic, dentro la finestra. */
+/** Opens a menu at the click point, inside the window. */
 export function menu(e: MouseEvent, entries: MenuEntry[]) {
   if (!fromItem) {
     closeMenu(false);
     const a = document.activeElement;
     opener = a instanceof HTMLElement && a !== document.body ? a : null;
   }
-  // Il menu annidato si apre nello stesso punto, sotto il cursore: per un
-  // attimo i clic del mouse si ignorano, così un doppio clic sulla voce che
-  // lo apre non sceglie per sbaglio la voce sottostante (es. un album).
+  // The nested menu opens at the same point, under the cursor: mouse clicks
+  // are ignored for a moment, so a double click on the item that opens it
+  // does not pick the item underneath by mistake (e.g. an album).
   const nested = fromItem;
   const ready = nested ? performance.now() + 350 : 0;
   const m = h("div", { class: "menu", role: "menu" });
   m.addEventListener("keydown", (ev) => onMenuKey(m, ev));
-  // Un clic sul bordo o su un separatore non chiude il menu e non toglie il
-  // fuoco alla voce (le frecce continuano a funzionare).
+  // A click on the border or on a separator does not close the menu nor take
+  // focus away from the item (arrows keep working).
   m.addEventListener("click", (ev) => ev.stopPropagation());
   m.addEventListener("mousedown", (ev) => ev.preventDefault());
   for (const en of entries) {
     if (en === "-") { m.append(h("div", { class: "menu-sep", role: "separator" })); continue; }
     const item = h("button", { class: "menu-item", role: "menuitem", tabindex: "-1", onclick: (ev: MouseEvent) => {
-      // Il clic non arriva al documento: chiuderebbe subito un menu annidato.
+      // The click does not reach the document: it would close a nested menu at once.
       ev.stopPropagation();
       if (nested && ev.detail > 0 && performance.now() < ready) return;
       m.remove();
       if (ev.detail === 0 && enterDown) swallowRepeats();
       enterDown = false;
-      // Il fuoco torna subito all'elemento di prima: un dialogo aperto
-      // dall'azione lo ricorda e ce lo riporta quando si chiude.
+      // Focus returns at once to the previous element: a dialog opened by
+      // the action remembers it and brings it back when it closes.
       if (opener?.isConnected) opener.focus({ preventScroll: true });
       fromItem = true;
       try {
         const r = en[1]();
-        if (r instanceof Promise) r.catch((err: unknown) => void dialog.alert(t("common.opFailed"), errorText(err)));
+        if (r instanceof Promise) r.catch((err: unknown) => void dialog.fail(t("common.opFailed"), err));
       } finally {
         fromItem = false;
         if (!document.querySelector(".menu")) opener = null;
       }
     } }, en[0]);
-    // Il mouse sposta anche il fuoco: una sola voce evidenziata alla volta.
+    // The mouse also moves focus: only one item highlighted at a time.
     item.addEventListener("mouseenter", () => item.focus({ preventScroll: true }));
     m.append(item);
   }

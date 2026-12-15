@@ -1,12 +1,13 @@
-//! Riconoscimento dei volti, tutto in locale e in Rust puro (tract).
+//! Face recognition, fully local and in pure Rust (tract).
 //!
-//! - rilevamento: YuNet (OpenCV Zoo, licenza MIT), ~230 KB;
-//! - riconoscimento: SFace (OpenCV Zoo, Apache-2.0), vettore di 128 numeri
-//!   per volto; due volti sono la stessa persona se i vettori sono simili.
+//! - detection: YuNet (OpenCV Zoo, MIT license), ~230 KB;
+//! - recognition: SFace (OpenCV Zoo, Apache-2.0), a vector of 128 numbers
+//!   per face; two faces are the same person if their vectors are similar.
 //!
-//! I modelli non sono inclusi nell'app: si scaricano quando l'utente attiva
-//! la funzione (vedi [`MODELS`]).
+//! The models are not bundled with the app: they are downloaded when the user
+//! enables the feature (see [`MODELS`]).
 
+use crate::sync::MutexExt;
 use crate::tr;
 use std::path::Path;
 use std::sync::Arc;
@@ -15,8 +16,8 @@ use anyhow::{Context, Result};
 use image::{imageops::FilterType, RgbImage};
 use tract_onnx::prelude::*;
 
-/// Modelli da scaricare: (nome del file, indirizzi in ordine di preferenza,
-/// hash BLAKE3). Il file viene accettato solo se l'hash corrisponde.
+/// Models to download: (file name, URLs in order of preference, BLAKE3
+/// hash). The file is accepted only if the hash matches.
 pub const MODELS: [(&str, &[&str], &str); 2] = [
     (
         DETECTOR_FILE,
@@ -37,12 +38,12 @@ pub const MODELS: [(&str, &[&str], &str); 2] = [
 ];
 pub const DETECTOR_FILE: &str = "face_detection_yunet_2023mar.onnx";
 pub const RECOGNIZER_FILE: &str = "face_recognition_sface_2021dec.onnx";
-/// Dimensione totale approssimativa dei modelli (per l'interfaccia).
+/// Approximate total size of the models (for the UI).
 pub const MODELS_MB: u32 = 39;
 
-/// Vero se i modelli sono presenti e integri nella cartella. L'hash (39 MB
-/// da leggere) si calcola una volta: finché dimensione e data di modifica
-/// del file non cambiano, l'esito resta valido.
+/// True if the models are present and intact in the folder. The hash (39 MB
+/// to read) is computed once: as long as the file's size and modification
+/// time do not change, the result stays valid.
 pub fn models_ready(dir: &Path) -> bool {
     use std::collections::HashMap;
     use std::sync::Mutex;
@@ -54,7 +55,7 @@ pub fn models_ready(dir: &Path) -> bool {
             return false;
         };
         let stamp = (md.len(), md.modified().ok());
-        let mut cache = CHECKED.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cache = CHECKED.lock_ok();
         let cache = cache.get_or_insert_with(HashMap::new);
         if cache.get(&path) == Some(&stamp) {
             return true;
@@ -69,29 +70,29 @@ pub fn models_ready(dir: &Path) -> bool {
     })
 }
 
-/// Controlla i byte scaricati di un modello.
+/// Checks the downloaded bytes of a model.
 pub fn model_bytes_ok(name: &str, bytes: &[u8]) -> bool {
     MODELS
         .iter()
         .any(|(n, _, h)| *n == name && blake3::hash(bytes).to_hex().as_str() == *h)
 }
 
-/// Lato lungo dell'immagine analizzata (il ritaglio per il riconoscimento
-/// viene da qui, il rilevamento la riduce a DET_SIZE).
+/// Long side of the analyzed image (the crop for recognition comes from
+/// here, detection scales it down to DET_SIZE).
 pub const ANALYSIS_SIZE: u32 = 1280;
-/// Lato dell'immagine su cui si cercano i volti.
+/// Side of the image in which faces are searched for.
 const DET_SIZE: usize = 640;
 const SCORE_MIN: f32 = 0.8;
 const NMS_IOU: f32 = 0.3;
-/// Volti più piccoli (in pixel, a DET_SIZE) non si riconoscono bene: si scartano.
+/// Smaller faces (in pixels, at DET_SIZE) are not recognized well: they are discarded.
 const MIN_FACE: f32 = 20.0;
-/// Somiglianza (coseno) oltre la quale due volti sono la stessa persona.
-/// Più alta di quella suggerita per SFace (0.36): meglio due gruppi della
-/// stessa persona (si uniscono con un clic) che due persone mescolate.
+/// Similarity (cosine) above which two faces are the same person.
+/// Higher than the one suggested for SFace (0.36): better two groups of the
+/// same person (merged with one click) than two people mixed together.
 pub const SAME_PERSON: f32 = 0.5;
-/// Volti necessari perché un gruppo diventi una persona.
+/// Faces needed for a group to become a person.
 pub const MIN_GROUP: usize = 3;
-/// Versione dell'analisi: aumentandola le foto vengono rianalizzate.
+/// Analysis version: increasing it makes photos be analyzed again.
 pub const ANALYSIS_VERSION: i64 = 1;
 
 type Plan = Arc<TypedRunnableModel>;
@@ -103,10 +104,10 @@ pub struct FaceModels {
 
 #[derive(Debug, Clone)]
 pub struct Face {
-    /// Riquadro in frazioni dell'immagine (0..1): x, y, larghezza, altezza.
+    /// Box in fractions of the image (0..1): x, y, width, height.
     pub rect: [f32; 4],
     pub score: f32,
-    /// Vettore normalizzato (lunghezza 1).
+    /// Normalized vector (length 1).
     pub embedding: Vec<f32>,
 }
 
@@ -127,20 +128,20 @@ impl FaceModels {
         Ok(Self { det, rec })
     }
 
-    /// Trova i volti in un'immagine e calcola il vettore di ciascuno.
+    /// Finds the faces in an image and computes the vector of each one.
     pub fn analyze(&self, img: &RgbImage) -> Result<Vec<Face>> {
         let (w, h) = img.dimensions();
         if w < 32 || h < 32 {
             return Ok(Vec::new());
         }
-        // Lato lungo a DET_SIZE, il resto nero (le coordinate restano in scala).
+        // Long side at DET_SIZE, the rest black (coordinates stay in scale).
         let scale = DET_SIZE as f32 / w.max(h) as f32;
         let (sw, sh) = (
             ((w as f32 * scale).round() as u32).max(1),
             ((h as f32 * scale).round() as u32).max(1),
         );
         let small = image::imageops::resize(img, sw, sh, FilterType::Triangle);
-        // YuNet vuole BGR, valori 0..255.
+        // YuNet wants BGR, values 0..255.
         let input = tract_ndarray::Array4::<f32>::from_shape_fn(
             (1, 3, DET_SIZE, DET_SIZE),
             |(_, c, y, x)| {
@@ -158,7 +159,7 @@ impl FaceModels {
 
         let mut faces = Vec::with_capacity(dets.len());
         for d in dets {
-            // Punti di riferimento riportati sull'immagine originale.
+            // Landmarks mapped back onto the original image.
             let pts: [(f32, f32); 5] =
                 std::array::from_fn(|i| (d.kps[i].0 / scale, d.kps[i].1 / scale));
             let crop = align(img, &pts);
@@ -179,7 +180,7 @@ impl FaceModels {
     }
 
     fn embed(&self, face: &RgbImage) -> Result<Vec<f32>> {
-        // SFace: RGB, valori 0..255.
+        // SFace: RGB, values 0..255.
         let input =
             tract_ndarray::Array4::<f32>::from_shape_fn((1, 3, 112, 112), |(_, c, y, x)| {
                 face.get_pixel(x as u32, y as u32)[c] as f32
@@ -196,8 +197,8 @@ impl FaceModels {
     }
 }
 
-/// Somiglianza (prodotto scalare di vettori normalizzati). Otto somme
-/// parziali indipendenti: il compilatore le traduce in istruzioni SIMD.
+/// Similarity (dot product of normalized vectors). Eight independent
+/// partial sums: the compiler turns them into SIMD instructions.
 pub fn similarity(a: &[f32], b: &[f32]) -> f32 {
     let n = a.len().min(b.len());
     let (a, b) = (&a[..n], &b[..n]);
@@ -213,9 +214,9 @@ pub fn similarity(a: &[f32], b: &[f32]) -> f32 {
     acc.iter().sum::<f32>() + tail
 }
 
-/// Vettore di un volto come salvato nel catalogo: numeri a 16 bit (IEEE 754
-/// "half"), little-endian. Metà dello spazio dei 32 bit; i vettori sono
-/// normalizzati (valori entro ±1), dove l'errore relativo è ~0,05%.
+/// A face vector as stored in the catalog: 16-bit numbers (IEEE 754
+/// "half"), little-endian. Half the space of 32 bits; the vectors are
+/// normalized (values within ±1), where the relative error is ~0.05%.
 pub fn embedding_to_bytes(v: &[f32]) -> Vec<u8> {
     v.iter()
         .flat_map(|x| f32_to_f16(*x).to_le_bytes())
@@ -230,14 +231,14 @@ pub fn embedding_from_bytes(b: &[u8]) -> Vec<f32> {
         .collect()
 }
 
-/// f32 → f16, arrotondando al più vicino (pari in caso di parità).
+/// f32 → f16, rounding to nearest (ties to even).
 fn f32_to_f16(x: f32) -> u16 {
     let b = x.to_bits();
     let sign = ((b >> 16) & 0x8000) as u16;
     let exp = ((b >> 23) & 0xff) as i32;
     let man = b & 0x7f_ffff;
     if exp == 0xff {
-        // Infinito o NaN.
+        // Infinity or NaN.
         return sign | 0x7c00 | if man != 0 { 0x200 } else { 0 };
     }
     let e = exp - 127 + 15;
@@ -245,7 +246,7 @@ fn f32_to_f16(x: f32) -> u16 {
         return sign | 0x7c00;
     }
     if e <= 0 {
-        // Subnormale (o zero) in f16.
+        // Subnormal (or zero) in f16.
         if e < -10 {
             return sign;
         }
@@ -261,14 +262,14 @@ fn f32_to_f16(x: f32) -> u16 {
     }
     let mut r = ((e as u32) << 10) | (man >> 13);
     let rem = man & 0x1fff;
-    // Un riporto che passa nell'esponente è l'arrotondamento corretto.
+    // A carry that spills into the exponent is the correct rounding.
     if rem > 0x1000 || (rem == 0x1000 && r & 1 == 1) {
         r += 1;
     }
     sign | r as u16
 }
 
-/// f16 → f32 (esatto).
+/// f16 → f32 (exact).
 fn f16_to_f32(h: u16) -> f32 {
     let sign = ((h & 0x8000) as u32) << 16;
     let exp = ((h >> 10) & 0x1f) as u32;
@@ -276,7 +277,7 @@ fn f16_to_f32(h: u16) -> f32 {
     let bits = match exp {
         0 if man == 0 => sign,
         0 => {
-            // Subnormale: si normalizza.
+            // Subnormal: normalize it.
             let mut e = 127 - 15 + 1;
             let mut m = man;
             while m & 0x400 == 0 {
@@ -301,10 +302,10 @@ struct Det {
     kps: [(f32, f32); 5],
 }
 
-/// Decodifica le uscite di YuNet (2023mar): per ogni passo 8/16/32 ci sono
-/// cls, obj, bbox, kps, una riga per cella della griglia.
+/// Decodes the YuNet (2023mar) outputs: for each stride 8/16/32 there are
+/// cls, obj, bbox, kps, one row per grid cell.
 fn decode_yunet(out: &TVec<TValue>) -> Result<Vec<Det>> {
-    // Ordine delle uscite: cls_8, cls_16, cls_32, obj_8.., bbox_8.., kps_8..
+    // Output order: cls_8, cls_16, cls_32, obj_8.., bbox_8.., kps_8..
     let mut dets = Vec::new();
     for (i, stride) in [8usize, 16, 32].into_iter().enumerate() {
         let cls = out[i].to_plain_array_view::<f32>()?;
@@ -363,8 +364,8 @@ fn nms(mut dets: Vec<Det>) -> Vec<Det> {
     keep
 }
 
-/// Posizione standard dei 5 punti (occhi, naso, angoli della bocca) in un
-/// volto 112x112, quella con cui è stato addestrato SFace.
+/// Standard position of the 5 points (eyes, nose, mouth corners) in a
+/// 112x112 face, the one SFace was trained with.
 const TEMPLATE: [(f32, f32); 5] = [
     (38.2946, 51.6963),
     (73.5318, 51.5014),
@@ -373,10 +374,10 @@ const TEMPLATE: [(f32, f32); 5] = [
     (70.7299, 92.2041),
 ];
 
-/// Ritaglia il volto raddrizzato a 112x112 con una similitudine
-/// (rotazione + scala + traslazione) che porta i punti sul modello.
+/// Crops the straightened face to 112x112 with a similarity transform
+/// (rotation + scale + translation) that maps the points onto the template.
 fn align(img: &RgbImage, pts: &[(f32, f32); 5]) -> RgbImage {
-    // Stima ai minimi quadrati di dst = [a -b; b a] * src + t (Umeyama 2D).
+    // Least-squares estimate of dst = [a -b; b a] * src + t (2D Umeyama).
     let n = 5.0;
     let (mut sx, mut sy, mut dx, mut dy) = (0.0, 0.0, 0.0, 0.0);
     for i in 0..5 {
@@ -395,7 +396,7 @@ fn align(img: &RgbImage, pts: &[(f32, f32); 5]) -> RgbImage {
         den += px * px + py * py;
     }
     let (a, b) = (num_a / den.max(1e-6), num_b / den.max(1e-6));
-    // Trasformazione inversa: per ogni pixel del ritaglio, dove leggere.
+    // Inverse transform: for each pixel of the crop, where to read.
     let det = a * a + b * b;
     let (ia, ib) = (a / det, -b / det);
     let (w, h) = (img.width() as f32, img.height() as f32);
@@ -426,8 +427,8 @@ fn bilinear(img: &RgbImage, x: f32, y: f32) -> image::Rgb<u8> {
     }))
 }
 
-/// Esito di un raggruppamento: volti da aggiungere a persone esistenti e
-/// gruppi di volti che diventano nuove persone.
+/// Result of a clustering: faces to add to existing people and groups of
+/// faces that become new people.
 #[cfg(test)]
 #[derive(Debug, Default)]
 pub struct Clusters {
@@ -440,8 +441,8 @@ fn normalize_into(sum: &[f32], out: &mut [f32]) {
     out.iter_mut().zip(sum).for_each(|(o, s)| *o = s / n);
 }
 
-/// Indice del vettore più simile tra quelli contigui in `centers` (`dim`
-/// numeri ciascuno), con la somiglianza.
+/// Index of the most similar vector among the contiguous ones in `centers`
+/// (`dim` numbers each), with the similarity.
 fn best_match(centers: &[f32], dim: usize, v: &[f32]) -> Option<(usize, f32)> {
     centers
         .chunks_exact(dim)
@@ -450,33 +451,33 @@ fn best_match(centers: &[f32], dim: usize, v: &[f32]) -> Option<(usize, f32)> {
         .max_by(|a, b| a.1.total_cmp(&b.1))
 }
 
-/// Gruppo pronto a diventare una persona: volti e somma dei loro vettori.
+/// Group ready to become a person: faces and the sum of their vectors.
 pub type ReadyGroup = (Vec<i64>, Vec<f32>);
 
-/// Raggruppamento incrementale dei volti. Tiene in memoria i centri delle
-/// persone e i gruppi in attesa: durante l'analisi gli si danno solo i volti
-/// nuovi, senza rileggere tutti i vettori a ogni blocco. Ogni volto senza
-/// persona va alla persona più simile (oltre la soglia), altrimenti al gruppo
-/// in attesa più simile, altrimenti apre un gruppo nuovo. Un gruppo con
-/// almeno `min_group` volti diventa una persona (vedi [`take`](Self::take)).
+/// Incremental face clustering. Keeps the people's centers and the pending
+/// groups in memory: during analysis it is fed only the new faces, without
+/// re-reading all the vectors at every batch. Each face without a person
+/// goes to the most similar person (above the threshold), otherwise to the
+/// most similar pending group, otherwise it opens a new group. A group with
+/// at least `min_group` faces becomes a person (see [`take`](Self::take)).
 pub struct Clusterer {
     dim: usize,
     threshold: f32,
     min_group: usize,
-    /// Persone: id, somme dei vettori e centri normalizzati, contigui.
+    /// People: ids, vector sums and normalized centers, contiguous.
     person_ids: Vec<i64>,
     person_sums: Vec<f32>,
     person_centers: Vec<f32>,
-    /// Gruppi in attesa: somme e centri contigui, volti di ciascuno.
+    /// Pending groups: contiguous sums and centers, faces of each.
     group_sums: Vec<f32>,
     group_centers: Vec<f32>,
     group_faces: Vec<Vec<i64>>,
-    /// Assegnazioni a persone esistenti non ancora consegnate.
+    /// Assignments to existing people not yet handed over.
     assign: Vec<(i64, i64)>,
 }
 
 impl Clusterer {
-    /// `persons`: (persona, somma dei vettori dei suoi volti).
+    /// `persons`: (person, sum of the vectors of their faces).
     pub fn new(persons: Vec<(i64, Vec<f32>)>, threshold: f32, min_group: usize) -> Self {
         let mut c = Self {
             dim: 0,
@@ -496,8 +497,8 @@ impl Clusterer {
         c
     }
 
-    /// Aggiunge una persona (es. appena creata da un gruppo) con la somma dei
-    /// vettori dei suoi volti.
+    /// Adds a person (e.g. just created from a group) with the sum of the
+    /// vectors of their faces.
     pub fn add_person(&mut self, id: i64, sum: &[f32]) {
         if self.dim == 0 {
             self.dim = sum.len();
@@ -512,7 +513,7 @@ impl Clusterer {
         normalize_into(sum, &mut self.person_centers[start..]);
     }
 
-    /// Un volto senza persona.
+    /// A face without a person.
     pub fn add(&mut self, face: i64, v: &[f32]) {
         if self.dim == 0 {
             self.dim = v.len();
@@ -524,7 +525,7 @@ impl Clusterer {
         if let Some((i, s)) = best_match(&self.person_centers, dim, v) {
             if s >= self.threshold {
                 self.assign.push((face, self.person_ids[i]));
-                // Il centro segue i volti che la persona acquista.
+                // The center follows the faces the person gains.
                 let r = i * dim..(i + 1) * dim;
                 self.person_sums[r.clone()]
                     .iter_mut()
@@ -552,15 +553,14 @@ impl Clusterer {
         }
     }
 
-    /// Gruppi in attesa (volti senza persona non ancora abbastanza simili
-    /// ad altri).
+    /// Pending groups (faces without a person not yet similar enough to
+    /// others).
     pub fn pending_groups(&self) -> usize {
         self.group_faces.len()
     }
 
-    /// Memoria occupata dal raggruppamento (byte, approssimata): vettori di
-    /// persone e gruppi, id dei volti in attesa e assegnazioni non ancora
-    /// consegnate.
+    /// Memory used by the clustering (bytes, approximate): vectors of people
+    /// and groups, ids of pending faces and assignments not yet handed over.
     pub fn memory_bytes(&self) -> usize {
         let floats = self.person_sums.len()
             + self.person_centers.len()
@@ -572,21 +572,20 @@ impl Clusterer {
             + self.assign.len() * std::mem::size_of::<(i64, i64)>()
     }
 
-    /// Dimentica volti eliminati dal catalogo (rianalisi di una foto,
-    /// eliminazione definitiva, import annullato), con il loro vettore: non
-    /// devono finire in una persona nuova, e il loro vettore esce dalla somma
-    /// e dal centro del gruppo o della persona in cui stavano (assegnazione
-    /// ancora da consegnare, o persona registrata nel catalogo). Un gruppo
-    /// rimasto senza volti sparisce.
+    /// Forgets faces deleted from the catalog (re-analysis of a photo,
+    /// permanent deletion, cancelled import), with their vector: they must not
+    /// end up in a new person, and their vector leaves the sum and the center
+    /// of the group or person they were in (assignment not yet handed over, or
+    /// person recorded in the catalog). A group left without faces disappears.
     pub fn forget(&mut self, gone: &[crate::db::RemovedFace]) {
         if gone.is_empty() {
             return;
         }
         let vecs: std::collections::HashMap<i64, &crate::db::RemovedFace> =
             gone.iter().map(|f| (f.id, f)).collect();
-        // Persona da cui togliere ciascun volto: quella dell'assegnazione in
-        // attesa (nel catalogo il volto non ne ha ancora una), altrimenti
-        // quella del catalogo.
+        // Person to remove each face from: the one of the pending assignment
+        // (in the catalog the face does not have one yet), otherwise the one
+        // in the catalog.
         let mut from_person: Vec<(i64, &[f32])> = Vec::new();
         let mut in_assign: std::collections::HashSet<i64> = std::collections::HashSet::new();
         self.assign.retain(|(f, p)| match vecs.get(f) {
@@ -617,7 +616,7 @@ impl Clusterer {
             });
             if !self.group_faces[i].is_empty() {
                 if self.group_faces[i].len() != before && dim > 0 {
-                    // Somma senza i volti tolti, centro ricalcolato.
+                    // Sum without the removed faces, center recomputed.
                     let r = i * dim..(i + 1) * dim;
                     for v in removed.iter().filter(|v| v.len() == dim) {
                         self.group_sums[r.clone()]
@@ -643,16 +642,16 @@ impl Clusterer {
         }
     }
 
-    /// Centro (normalizzato) di una persona, per i test.
+    /// (Normalized) center of a person, for tests.
     #[cfg(test)]
     pub(crate) fn person_center(&self, id: i64) -> Option<&[f32]> {
         let i = self.person_ids.iter().position(|&p| p == id)?;
         Some(&self.person_centers[i * self.dim..(i + 1) * self.dim])
     }
 
-    /// Toglie i vettori dalla somma delle persone indicate e ne ricalcola
-    /// il centro. Una persona sconosciuta (creata fuori da questo
-    /// raggruppamento) o un vettore di un'altra dimensione si ignorano.
+    /// Subtracts the vectors from the sum of the given people and recomputes
+    /// their center. An unknown person (created outside this clustering) or
+    /// a vector of another dimension is ignored.
     fn subtract_from_persons(&mut self, gone: &[(i64, &[f32])]) {
         let dim = self.dim;
         if dim == 0 {
@@ -677,9 +676,9 @@ impl Clusterer {
         }
     }
 
-    /// Consegna le assegnazioni accumulate e i gruppi diventati abbastanza
-    /// grandi (tolti dall'attesa), ciascuno con la somma dei suoi vettori:
-    /// una volta create, le persone vanno registrate con
+    /// Hands over the accumulated assignments and the groups that became
+    /// large enough (removed from pending), each with the sum of its vectors:
+    /// once created, the people must be registered with
     /// [`add_person`](Self::add_person).
     pub fn take(&mut self) -> (Vec<(i64, i64)>, Vec<ReadyGroup>) {
         let dim = self.dim;
@@ -690,7 +689,7 @@ impl Clusterer {
                 i += 1;
                 continue;
             }
-            // Rimozione per scambio con l'ultimo, anche nei vettori contigui.
+            // Removal by swapping with the last one, in the contiguous vectors too.
             let last = self.group_faces.len() - 1;
             let sum = self.group_sums[i * dim..(i + 1) * dim].to_vec();
             if i != last {
@@ -707,9 +706,9 @@ impl Clusterer {
     }
 }
 
-/// Raggruppa in un colpo solo (vedi [`Clusterer`]): `faces` contiene sia i
-/// volti con persona (danno i centri) sia quelli da raggruppare. I volti tolti
-/// a mano da una persona non vengono toccati.
+/// Clusters in one go (see [`Clusterer`]): `faces` contains both the faces
+/// with a person (they give the centers) and those to cluster. Faces removed
+/// by hand from a person are not touched.
 #[cfg(test)]
 pub fn cluster(faces: &[crate::db::FaceVec], threshold: f32, min_group: usize) -> Clusters {
     let mut sums: Vec<(i64, Vec<f32>)> = Vec::new();
@@ -733,7 +732,7 @@ pub fn cluster(faces: &[crate::db::FaceVec], threshold: f32, min_group: usize) -
     Clusters { assign, new_groups }
 }
 
-/// Ritaglio quadrato attorno a un volto (un po' più largo del riquadro).
+/// Square crop around a face (a bit wider than the box).
 pub fn crop_face(img: &RgbImage, rect: [f64; 4], size: u32) -> RgbImage {
     let (w, h) = (img.width() as f64, img.height() as f64);
     let (cx, cy) = ((rect[0] + rect[2] / 2.0) * w, (rect[1] + rect[3] / 2.0) * h);
@@ -759,13 +758,13 @@ mod tests {
             vec![a / n, b / n, 0.0]
         };
         let faces: Vec<crate::db::FaceVec> = vec![
-            (1, Some(10), true, v(1.0, 0.0)), // persona esistente
-            (2, None, false, v(0.98, 0.1)),   // simile a lei
-            (3, None, false, v(0.0, 1.0)),    // nuovo gruppo
+            (1, Some(10), true, v(1.0, 0.0)), // existing person
+            (2, None, false, v(0.98, 0.1)),   // similar to them
+            (3, None, false, v(0.0, 1.0)),    // new group
             (4, None, false, v(0.1, 0.99)),
             (5, None, false, v(0.05, 1.0)),
-            (6, None, true, v(1.0, 0.01)), // tolto a mano: resta fuori
-            (7, None, false, vec![0.0, 0.0, 1.0]), // da solo: niente persona
+            (6, None, true, v(1.0, 0.01)), // removed by hand: stays out
+            (7, None, false, vec![0.0, 0.0, 1.0]), // alone: no person
         ];
         let c = cluster(&faces, 0.5, 3);
         assert_eq!(c.assign, vec![(2, 10)]);
@@ -779,17 +778,17 @@ mod tests {
             vec![a / n, b / n, c / n]
         };
         let mut cl = Clusterer::new(vec![(10, v(1.0, 0.0, 0.0))], 0.5, 3);
-        // Primo blocco: uno va alla persona 10, due aprono un gruppo.
+        // First batch: one goes to person 10, two open a group.
         cl.add(1, &v(0.95, 0.1, 0.0));
         cl.add(2, &v(0.0, 1.0, 0.0));
         cl.add(3, &v(0.1, 0.98, 0.0));
         let (assign, ready) = cl.take();
         assert_eq!(assign, vec![(1, 10)]);
-        assert!(ready.is_empty(), "due volti non bastano per una persona");
-        // Secondo blocco: il terzo volto completa il gruppo, che diventa persona.
+        assert!(ready.is_empty(), "two faces are not enough for a person");
+        // Second batch: the third face completes the group, which becomes a person.
         cl.add(4, &v(0.05, 1.0, 0.02));
         cl.add(5, &v(0.0, 0.0, 1.0));
-        assert_eq!(cl.pending_groups(), 2, "gruppo [2,3,4] e volto isolato 5");
+        assert_eq!(cl.pending_groups(), 2, "group [2,3,4] and isolated face 5");
         let (assign, ready) = cl.take();
         assert!(assign.is_empty());
         assert_eq!(ready.len(), 1);
@@ -797,15 +796,15 @@ mod tests {
         assert_eq!(
             cl.pending_groups(),
             1,
-            "il gruppo diventato persona lascia l'attesa"
+            "the group that became a person leaves pending"
         );
         cl.add_person(20, &ready[0].1);
-        // I volti successivi vanno alla nuova persona; quello isolato resta in attesa.
+        // Later faces go to the new person; the isolated one stays pending.
         cl.add(6, &v(0.0, 0.97, 0.1));
         let (assign, ready) = cl.take();
         assert_eq!(assign, vec![(6, 20)]);
         assert!(ready.is_empty());
-        // Due volti simili a quello isolato completano un altro gruppo.
+        // Two faces similar to the isolated one complete another group.
         cl.add(8, &v(0.0, 0.1, 1.0));
         cl.add(9, &v(0.05, 0.0, 1.0));
         let (_, ready) = cl.take();
@@ -813,7 +812,7 @@ mod tests {
             ready.iter().map(|g| g.0.clone()).collect::<Vec<_>>(),
             vec![vec![5, 8, 9]]
         );
-        // Vettori di lunghezza diversa vengono ignorati, senza panico.
+        // Vectors of a different length are ignored, without panicking.
         cl.add(7, &[1.0, 0.0]);
         assert_eq!(cl.take(), (vec![], vec![]));
     }
@@ -832,7 +831,7 @@ mod tests {
                 assert!(back.is_infinite());
             }
         }
-        // Tutti i valori f16 finiti tornano identici.
+        // All finite f16 values come back identical.
         for h in 0u16..=0xffff {
             if (h >> 10) & 0x1f == 0x1f {
                 continue;
@@ -844,7 +843,7 @@ mod tests {
 
     #[test]
     fn f16_embeddings_keep_similarities_and_clusters() {
-        // Vettori di 128 numeri normalizzati, come quelli di SFace.
+        // Normalized vectors of 128 numbers, like SFace's.
         let mut seed = 12345u64;
         let mut rnd = || {
             seed = seed
@@ -862,7 +861,7 @@ mod tests {
         let mut faces = Vec::new();
         for (p, b) in base.iter().enumerate() {
             for _ in 0..5 {
-                // Stessa persona: il vettore di base più un po' di rumore.
+                // Same person: the base vector plus a bit of noise.
                 faces.push((p, norm(b.iter().map(|x| x + 0.06 * rnd()).collect())));
             }
         }
@@ -873,7 +872,7 @@ mod tests {
         assert_eq!(
             embedding_to_bytes(&faces[0].1).len(),
             256,
-            "2 byte per numero"
+            "2 bytes per number"
         );
         let mut worst = 0f32;
         for i in 0..faces.len() {
@@ -883,8 +882,8 @@ mod tests {
                 );
             }
         }
-        assert!(worst < 2e-3, "differenza di somiglianza {worst}");
-        // Lo stesso raggruppamento con la soglia reale.
+        assert!(worst < 2e-3, "similarity difference {worst}");
+        // The same clustering with the real threshold.
         let group = |vs: &[Vec<f32>]| {
             let fv: Vec<crate::db::FaceVec> = vs
                 .iter()
@@ -894,7 +893,7 @@ mod tests {
             cluster(&fv, SAME_PERSON, MIN_GROUP).new_groups
         };
         let a = group(&faces.iter().map(|f| f.1.clone()).collect::<Vec<_>>());
-        assert_eq!(a.len(), 4, "quattro persone");
+        assert_eq!(a.len(), 4, "four people");
         assert_eq!(a, group(&back));
     }
 
@@ -906,27 +905,27 @@ mod tests {
         assert!((similarity(&a, &b) - naive).abs() < 1e-4);
     }
 
-    /// Richiede i modelli e alcune foto: PHOTOAPP_FACE_MODELS e PHOTOAPP_FACE_SAMPLES.
+    /// Requires the models and some photos: PHOTOAPP_FACE_MODELS and PHOTOAPP_FACE_SAMPLES.
     #[test]
     fn recognizes_same_person() {
         let (Ok(models), Ok(samples)) = (
             std::env::var("PHOTOAPP_FACE_MODELS"),
             std::env::var("PHOTOAPP_FACE_SAMPLES"),
         ) else {
-            eprintln!("modelli non disponibili, test saltato");
+            eprintln!("models not available, test skipped");
             return;
         };
         assert!(models_ready(Path::new(&models)));
         let t = std::time::Instant::now();
         let m = FaceModels::load(Path::new(&models)).unwrap();
-        eprintln!("caricamento {:?}", t.elapsed());
+        eprintln!("loading {:?}", t.elapsed());
         let mut all = Vec::new();
         for e in std::fs::read_dir(&samples).unwrap().flatten() {
             let img = image::open(e.path()).unwrap().to_rgb8();
             let t = std::time::Instant::now();
             let faces = m.analyze(&img).unwrap();
             eprintln!(
-                "{}: {} volti in {:?}",
+                "{}: {} faces in {:?}",
                 e.file_name().to_string_lossy(),
                 faces.len(),
                 t.elapsed()
@@ -956,23 +955,23 @@ mod tests {
         }
     }
 
-    /// Il vettore di un volto dimenticato esce anche dal centro della
-    /// persona: sia per un'assegnazione ancora da consegnare sia per un
-    /// volto che nel catalogo aveva già la persona.
+    /// The vector of a forgotten face also leaves the person's center: both
+    /// for an assignment not yet handed over and for a face that already had
+    /// the person in the catalog.
     #[test]
     fn forgotten_faces_leave_the_person_center() {
         let a = vec![1.0, 0.0, 0.0];
         let b = vec![0.8, 0.6, 0.0];
         let close = |x: &[f32], y: &[f32]| x.iter().zip(y).all(|(p, q)| (p - q).abs() < 1e-5);
-        // Persona 7 con un volto `a` nel catalogo; arriva `b` (assegnato).
+        // Person 7 with a face `a` in the catalog; `b` arrives (assigned).
         let mut cl = Clusterer::new(vec![(7, a.clone())], 0.5, 9);
         cl.add(3, &b);
         assert_eq!(cl.assign, vec![(3, 7)]);
         cl.forget(&[rf(3, b.clone())]);
-        assert!(cl.assign.is_empty(), "assegnazione tolta");
+        assert!(cl.assign.is_empty(), "assignment removed");
         assert!(close(&cl.person_sums, &a), "{:?}", cl.person_sums);
         assert!(close(&cl.person_centers, &a));
-        // Volto già della persona nel catalogo: esce dalla somma una volta.
+        // Face already of the person in the catalog: leaves the sum once.
         let mut cl = Clusterer::new(vec![(7, vec![1.8, 0.6, 0.0])], 0.5, 9);
         cl.forget(&[crate::db::RemovedFace {
             id: 4,
@@ -981,7 +980,7 @@ mod tests {
         }]);
         assert!(close(&cl.person_sums, &a), "{:?}", cl.person_sums);
         assert!(close(&cl.person_centers, &a));
-        // Persona sconosciuta: nulla cambia.
+        // Unknown person: nothing changes.
         cl.forget(&[crate::db::RemovedFace {
             id: 5,
             person: Some(99),
@@ -999,18 +998,18 @@ mod tests {
         cl.add(3, &v(0.0));
         let before = cl.memory_bytes();
         cl.forget(&[rf(1, v(1.0)), rf(3, v(0.0))]);
-        assert_eq!(cl.pending_groups(), 1, "il gruppo rimasto vuoto sparisce");
+        assert_eq!(cl.pending_groups(), 1, "the group left empty disappears");
         assert!(cl.memory_bytes() < before);
         let (_, ready) = cl.take();
-        assert!(ready.is_empty(), "un volto solo non fa una persona");
+        assert!(ready.is_empty(), "a single face does not make a person");
         cl.add(4, &v(0.0));
         let (_, ready) = cl.take();
         assert_eq!(ready.len(), 1);
         assert_eq!(ready[0].0, [2, 4]);
     }
 
-    /// Il vettore di un volto dimenticato esce dalla somma del suo gruppo:
-    /// il centro torna quello dei volti rimasti.
+    /// The vector of a forgotten face leaves the sum of its group: the
+    /// center goes back to that of the remaining faces.
     #[test]
     fn forgotten_faces_leave_the_group_center() {
         let mut cl = Clusterer::new(vec![], 0.5, 9);
@@ -1022,12 +1021,12 @@ mod tests {
         cl.forget(&[rf(2, b.clone())]);
         assert_eq!(cl.group_faces, vec![vec![1]]);
         for (x, y) in cl.group_sums.iter().zip(&a) {
-            assert!((x - y).abs() < 1e-6, "somma {:?}", cl.group_sums);
+            assert!((x - y).abs() < 1e-6, "sum {:?}", cl.group_sums);
         }
         for (x, y) in cl.group_centers.iter().zip(&a) {
-            assert!((x - y).abs() < 1e-6, "centro {:?}", cl.group_centers);
+            assert!((x - y).abs() < 1e-6, "center {:?}", cl.group_centers);
         }
-        // Le assegnazioni in attesa contano nella memoria.
+        // Pending assignments count toward memory.
         let mut cl = Clusterer::new(vec![(7, a.clone())], 0.5, 9);
         let before = cl.memory_bytes();
         cl.add(3, &a);

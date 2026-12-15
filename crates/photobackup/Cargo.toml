@@ -2,7 +2,7 @@
 name = "photobackup"
 version.workspace = true
 edition = "2021"
-description = "Copia di sicurezza incrementale e verificata di una libreria PhotoApp"
+description = "Incremental, verified backup of a PhotoApp library"
 
 [dependencies]
 photocore = { path = "../photocore" }

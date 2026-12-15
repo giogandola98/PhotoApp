@@ -1,7 +1,7 @@
-// Testi in inglese: lingua di riferimento. Ogni altra lingua deve avere le
-// stesse chiavi (lo controlla il tipo `Dict`).
+// English texts: the reference language. Every other language must have the
+// same keys (the `Dict` type checks it).
 
-/** Testo semplice, oppure forme plurali scelte con Intl.PluralRules sul parametro `count`. */
+/** Plain text, or plural forms chosen with Intl.PluralRules on the `count` parameter. */
 export type Msg = string | { zero?: string; one?: string; two?: string; few?: string; many?: string; other: string };
 
 export const en = {
@@ -246,11 +246,23 @@ export const en = {
   "ctx.hide": "Hide",
   "ctx.editDate": "Adjust Date and Time…",
   "ctx.editLocation": "Adjust Location…",
+  "ctx.autoEnhance": "Auto Enhance…",
   "loc.applyQ": { one: "Apply the location to {count} item?", other: "Apply the location to {count} items?" },
   "loc.applyMsg": "Their current location is replaced. The originals do not change.",
   "loc.removeQ": { one: "Remove the location from {count} item?", other: "Remove the location from {count} items?" },
   "loc.apply": "Apply",
   "loc.remove": "Remove",
+  "auto.q": { one: "Auto enhance {count} item?", other: "Auto enhance {count} items?" },
+  "auto.msg": "For each photo, light and color are worked out from the photo itself and replace the current ones: light and color adjustments you made by hand on these photos are lost. Crop, rotation and saturation stay, and the originals do not change. Videos and items in the Trash are skipped.",
+  "auto.ok": "Enhance",
+  "auto.running": "Auto enhancing…",
+  "auto.progress": "Enhancing {done} / {total}",
+  "auto.failed": "Automatic enhancement failed",
+  "auto.withErrors": "Enhancement finished with errors",
+  "auto.errorsMsg": { one: "{count} failed:\n{list}{more}", other: "{count} failed:\n{list}{more}" },
+  "auto.done": { one: "{count} photo enhanced", other: "{count} photos enhanced" },
+  "auto.stopped": { one: "Stopped: {count} photo enhanced", other: "Stopped: {count} photos enhanced" },
+  "auto.skipped": { one: "{count} skipped (video or in the Trash).", other: "{count} skipped (videos or in the Trash)." },
   "ctx.notScreenshot": "Not a Screenshot",
   "ctx.markScreenshot": "Mark as Screenshot",
   "ctx.export": "Export…",
@@ -307,8 +319,11 @@ export const en = {
   // Export
   "export.title": { one: "Export {count} item", other: "Export {count} items" },
   "export.format": "Format",
-  "export.formatOrig": "Originals (bit-for-bit identical)",
-  "export.applyEdits": "Apply edits (edited photos are exported as JPEG)",
+  "export.formatOrig": "Original format (bit-for-bit identical)",
+  "export.version": "Version",
+  "export.versionOrig": "Originals, without edits",
+  "export.versionEdited": "Edited versions (originals where there are no edits)",
+  "export.versionBoth": "Both: the edited version next to the original",
   "export.quality": "JPEG quality",
   "export.size": "Size",
   "export.sizeOrig": "Original",
@@ -372,6 +387,7 @@ export const en = {
   "v.info": "Info (I)",
   "v.share": "Share",
   "v.editTip": "Edit (E)",
+  "edit.noVideo": "Videos cannot be edited",
   "v.edit": "Edit",
   "v.openFailed": "Couldn’t open this item: {error}",
   "v.position": "{index} of {total} · {file}",
@@ -442,6 +458,12 @@ export const en = {
   "edit.rotate": "Rotate",
   "edit.flip": "Flip",
   "edit.revert": "Revert to Original",
+  "edit.auto": "Auto Enhance",
+  "edit.autoWorking": "Working…",
+  "edit.autoApplied": "Auto enhance applied",
+  "edit.autoUndone": "Auto enhance undone",
+  "edit.autoHint": "Light and color worked out from the photo, yours to change. Click again to go back to the previous values.",
+  "edit.autoFailed": "Couldn’t work out the automatic enhancement",
   "edit.done": "Done",
   "edit.saveFailed": "Couldn’t save the edits",
   "edit.rawHint": "Adjustments work on the RAW preview. For full development use a dedicated editor:",

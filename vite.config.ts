@@ -1,6 +1,6 @@
 import { defineConfig } from "vite";
 
-// Configurazione per Tauri: porta fissa, niente clear dello schermo.
+// Configuration for Tauri: fixed port, no screen clearing.
 export default defineConfig({
   clearScreen: false,
   server: { port: 1420, strictPort: true, watch: { ignored: ["**/src-tauri/**", "**/target/**"] } },

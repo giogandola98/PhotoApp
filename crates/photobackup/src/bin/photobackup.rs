@@ -1,7 +1,7 @@
-//! CLI di servizio: `photobackup <libreria.photoapp> <cartella> [--take-over] [--restart] [--confirm-deletes]`
-//! Esegue un giro di copia di sicurezza su cartella verso
-//! `<cartella>/<Nome>.photoapp` (aggiunge la destinazione se manca, con il
-//! percorso intero come nome, mentre l'app usa il nome della cartella).
+//! Service CLI: `photobackup <library.photoapp> <folder> [--take-over] [--restart] [--confirm-deletes]`
+//! Runs one folder backup round into `<folder>/<Name>.photoapp` (adds the
+//! destination if missing, named after the full path, whereas the app uses
+//! the folder name).
 use photobackup::{engine::Outcome, FsRemote, Options, State};
 use photocore::Library;
 use std::path::PathBuf;
@@ -12,7 +12,7 @@ fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
         eprintln!(
-            "uso: photobackup <libreria.photoapp> <cartella> [--take-over] [--restart] [--confirm-deletes]"
+            "usage: photobackup <library.photoapp> <folder> [--take-over] [--restart] [--confirm-deletes]"
         );
         std::process::exit(2);
     }
@@ -22,7 +22,7 @@ fn main() -> anyhow::Result<()> {
         confirm_deletes: args.iter().any(|a| a == "--confirm-deletes"),
     };
     let lib = Library::open(PathBuf::from(&args[1]))?;
-    // Stessi controlli dell'app: mai dentro la libreria, mai sopra di essa.
+    // Same checks as the app: never inside the library, never above it.
     let library_id = lib.reader().library_id()?;
     let dir = photobackup::location::mirror_dir(&PathBuf::from(&args[2]), &lib.root, &library_id)?;
     let parent = dir.parent().map(PathBuf::from).unwrap_or_default();
@@ -48,7 +48,7 @@ fn main() -> anyhow::Result<()> {
     eprintln!();
     match out {
         Outcome::Complete(r) => println!(
-            "copiati {}  byte {}  rovinati {}  da copiare {}  non copiati {}  eliminati {}  eliminazioni sospese {}",
+            "uploaded {}  bytes {}  damaged {}  remaining {}  failed {}  deleted {}  held deletes {}",
             r.uploaded,
             r.bytes,
             r.damaged.len(),
@@ -57,9 +57,9 @@ fn main() -> anyhow::Result<()> {
             r.deleted,
             r.held_deletes
         ),
-        Outcome::Cancelled(_) => println!("interrotta"),
+        Outcome::Cancelled(_) => println!("cancelled"),
         Outcome::NeedsTakeOver { updated_at } => {
-            println!("un'altra installazione scrive qui (ultimo giro {updated_at}): usa --take-over")
+            println!("another installation writes here (last round {updated_at}): use --take-over")
         }
     }
     Ok(())

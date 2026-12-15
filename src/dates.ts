@@ -1,23 +1,23 @@
-// Richiesta di una data, o di uno spostamento di date, con verifica dell'input.
+// Asks for a date, or a date shift, with input validation.
 import { fmtInputDate, parseInputDate } from "./api";
 import { dialog } from "./dialog";
 import { t, lang } from "./i18n";
 
-/** Unità valide in ogni lingua (giorni: g it, d en/es/pt, j fr, t de). */
+/** Units valid in every language (days: g it, d en/es/pt, j fr, t de). */
 const UNITS: Record<string, number> = {
   d: 86400, g: 86400, j: 86400, t: 86400,
   h: 3600,
   m: 60, min: 60,
   s: 1, sec: 1,
 };
-/** Unità in cirillico: "г" e "год" sono ore in ucraino ma anni in russo. */
+/** Cyrillic units: "г" and "год" are hours in Ukrainian but years in Russian. */
 const UNITS_UK: Record<string, number> = { "д": 86400, "дн": 86400, "г": 3600, "год": 3600, "хв": 60, "с": 1, "сек": 1 };
 const UNITS_RU: Record<string, number> = { "д": 86400, "дн": 86400, "ч": 3600, "м": 60, "мин": 60, "с": 1, "сек": 1 };
 
 /**
- * Spostamento in secondi da un testo come "+1h", "-30m", "-1d 3h" (un segno
- * all'inizio vale per tutto: "-1g 3h" = indietro di 27 ore). `null` se il
- * testo non è valido (anche solo in parte) o lo spostamento è nullo.
+ * Shift in seconds from a text like "+1h", "-30m", "-1d 3h" (a sign at the
+ * start applies to everything: "-1d 3h" = back by 27 hours). `null` if the
+ * text is not valid (even only in part) or the shift is zero.
  */
 export function parseShift(v: string): number | null {
   const units = { ...UNITS, ...(lang === "uk" ? UNITS_UK : lang === "ru" ? UNITS_RU : {}) };
@@ -25,7 +25,7 @@ export function parseShift(v: string): number | null {
   let sign = 1;
   if (s.startsWith("+") || s.startsWith("-")) { sign = s[0] === "-" ? -1 : 1; s = s.slice(1).trim(); }
   if (!s) return null;
-  // Ogni pezzo è numero + unità; tra un pezzo e l'altro spazi o virgole.
+  // Each piece is number + unit; spaces or commas between pieces.
   const re = /(\d+)\s*([\p{L}]+)[\s,]*/uy;
   let total = 0;
   while (re.lastIndex < s.length) {
@@ -37,7 +37,7 @@ export function parseShift(v: string): number | null {
   return total ? sign * total : null;
 }
 
-/** Nuova data per un elemento; `null` se annullato o non valida (con avviso). */
+/** New date for an item; `null` if cancelled or invalid (with a warning). */
 export async function askDate(current: number): Promise<number | null> {
   const v = await dialog.prompt(t("date.title"), fmtInputDate(current), { message: t("date.formatMsg"), ok: t("common.save") });
   if (v === null) return null;
@@ -46,7 +46,7 @@ export async function askDate(current: number): Promise<number | null> {
   return ts;
 }
 
-/** Spostamento in secondi per `count` elementi; `null` se annullato o non valido (con avviso). */
+/** Shift in seconds for `count` items; `null` if cancelled or invalid (with a warning). */
 export async function askShift(count: number): Promise<number | null> {
   const v = await dialog.prompt(t("date.shiftTitle", { count }), "+1h", { message: t("date.shiftMsg"), ok: t("date.shiftOk") });
   if (v === null) return null;

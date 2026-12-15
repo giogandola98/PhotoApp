@@ -1,9 +1,9 @@
-//! Archivio dei file originali, indirizzato per contenuto.
+//! Content-addressed store of the original files.
 //!
-//! Ogni originale è identificato dall'hash BLAKE3 dei suoi byte *originali*.
-//! Su disco può essere salvato con un codec diverso (es. zstd), ma solo se la
-//! decodifica ridà esattamente gli stessi byte: viene verificato prima di
-//! confermare la scrittura. Due file identici occupano spazio una volta sola.
+//! Each original is identified by the BLAKE3 hash of its *original* bytes.
+//! On disk it may be saved with a different codec (e.g. zstd), but only if
+//! decoding gives back exactly the same bytes: this is verified before the
+//! write is committed. Two identical files take up space only once.
 
 use crate::tr;
 use anyhow::{bail, Context, Result};
@@ -11,15 +11,15 @@ use std::fs::{self, File};
 use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 
-/// Codec con cui un blob è salvato su disco. Il nome è persistito nel DB.
+/// Codec a blob is saved on disk with. The name is persisted in the DB.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Codec {
-    /// Byte originali così come sono.
+    /// Original bytes as they are.
     Raw,
-    /// Compressione zstd generica (lossless).
+    /// Generic zstd compression (lossless).
     Zstd,
-    /// JPEG ricompresso in JPEG XL con dati di ricostruzione: il JPEG
-    /// originale si riottiene identico bit per bit (~20% più piccolo).
+    /// JPEG recompressed to JPEG XL with reconstruction data: the original
+    /// JPEG comes back bit-for-bit identical (~20% smaller).
     JxlJpeg,
 }
 
@@ -41,35 +41,35 @@ impl Codec {
     }
 }
 
-/// Hash valido di un originale: 64 cifre esadecimali minuscole (BLAKE3).
-/// Gli hash letti dal catalogo vanno controllati prima di farne percorsi: un
-/// catalogo manomesso o rovinato non deve poter indicare file fuori
-/// dall'archivio (`../`, percorsi assoluti) né far andare in panico chi
-/// prende i primi caratteri.
+/// Valid hash of an original: 64 lowercase hex digits (BLAKE3).
+/// Hashes read from the catalog must be checked before turning them into
+/// paths: a tampered or damaged catalog must not be able to point at files
+/// outside the store (`../`, absolute paths) nor make whoever takes the
+/// first characters panic.
 pub fn is_valid_hash(h: &str) -> bool {
     h.len() == 64 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// Che cosa ha trovato l'ultima verifica di un originale.
+/// What the last verification of an original found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Damage {
-    /// Il contenuto non corrisponde più al suo hash (bit rot, scrittura rotta).
+    /// The content no longer matches its hash (bit rot, broken write).
     Corrupt,
-    /// Il file non si è potuto leggere (errore del disco, file mancante,
-    /// disco scollegato): non dice nulla sul contenuto.
+    /// The file could not be read (disk error, missing file, disconnected
+    /// disk): says nothing about the content.
     Unreadable,
 }
 
 impl Damage {
-    /// Nome salvato nel catalogo.
+    /// Name saved in the catalog.
     pub fn as_str(self) -> &'static str {
         match self {
             Damage::Corrupt => "corrupt",
             Damage::Unreadable => "unreadable",
         }
     }
-    /// Valore salvato nel catalogo; `None` se sconosciuto (scritto da una
-    /// versione più nuova o rovinato): mai preso per "rovinato".
+    /// Value saved in the catalog; `None` if unknown (written by a newer
+    /// version, or damaged): never taken as "corrupt".
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "corrupt" => Some(Damage::Corrupt),
@@ -78,57 +78,57 @@ impl Damage {
         }
     }
 
-    /// Come [`parse`](Self::parse), ma un valore sconosciuto vale
-    /// "illeggibile": da ricontrollare, senza dire nulla sul contenuto.
+    /// Like [`parse`](Self::parse), but an unknown value counts as
+    /// "unreadable": to be checked again, saying nothing about the content.
     pub fn parse_or_unreadable(s: &str) -> Self {
         Self::parse(s).unwrap_or_else(|| {
-            log::warn!("tipo di danno sconosciuto nel catalogo: {s:?}");
+            log::warn!("unknown damage type in the catalog: {s:?}");
             Damage::Unreadable
         })
     }
 }
 
-/// Quanto il catalogo sa di un blob già registrato.
+/// What the catalog knows about an already registered blob.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KnownBlob {
     pub codec: Codec,
-    /// Dimensione del file su disco registrata nel catalogo.
+    /// Size of the file on disk recorded in the catalog.
     pub stored_size: u64,
-    /// L'ultima verifica l'ha trovato rovinato o illeggibile.
+    /// The last verification found it corrupt or unreadable.
     pub damaged: Option<Damage>,
 }
 
-/// Stato di un blob già su disco (vedi `BlobStore::existing`).
+/// State of a blob already on disk (see `BlobStore::existing`).
 struct Existing {
     present: bool,
     codec: Option<Codec>,
-    /// Il catalogo conosce il blob: se va scritto è una riparazione.
+    /// The catalog knows the blob: if it must be written, it is a repair.
     known: bool,
-    /// Il catalogo lo segnava rovinato (o con un'altra dimensione), ma
-    /// riletto adesso è integro: segno e dimensione vanno corretti.
+    /// The catalog marked it corrupt (or with another size), but read again
+    /// now it is intact: the mark and the size must be corrected.
     reverified: bool,
 }
 
-/// Risultato del salvataggio di un blob.
+/// Result of saving a blob.
 #[derive(Debug, Clone)]
 pub struct StoredBlob {
     pub hash: String,
     pub codec: Codec,
     pub orig_size: u64,
     pub stored_size: u64,
-    /// false se il contenuto era già presente (deduplicato).
+    /// false if the content was already present (deduplicated).
     pub new: bool,
-    /// Il catalogo conosceva già questo contenuto, ma il file su disco
-    /// mancava o non corrispondeva più: è stato riscritto dalla sorgente.
+    /// The catalog already knew this content, but the file on disk was
+    /// missing or no longer matched: it was rewritten from the source.
     pub repaired: bool,
-    /// Il catalogo lo segnava rovinato o con un'altra dimensione, ma la
-    /// rilettura l'ha trovato integro: il segno va tolto e la dimensione
-    /// su disco (`stored_size`) aggiornata nel catalogo.
+    /// The catalog marked it corrupt or with another size, but reading it
+    /// again found it intact: the mark must be removed and the on-disk size
+    /// (`stored_size`) updated in the catalog.
     pub reverified: bool,
 }
 
-/// Formati su cui una compressione generica tende a rendere qualcosa
-/// (dati non compressi o compressi male). Per JPEG/HEIC/video non conviene.
+/// Formats where generic compression tends to gain something (uncompressed
+/// or poorly compressed data). Not worth it for JPEG/HEIC/video.
 pub fn zstd_worth_trying(ext: &str) -> bool {
     matches!(
         ext,
@@ -161,7 +161,7 @@ pub fn zstd_worth_trying(ext: &str) -> bool {
     )
 }
 
-/// Riconosce il codec di un blob già scritto dai primi byte.
+/// Detects the codec of an already written blob from its first bytes.
 pub fn detect_codec(path: &Path) -> Result<Codec> {
     let mut head = [0u8; 12];
     let n = File::open(path)?.read(&mut head)?;
@@ -181,8 +181,8 @@ fn is_jpeg(data: &[u8], ext: &str) -> bool {
     matches!(ext, "jpg" | "jpeg" | "jpe" | "jfif") && data.starts_with(&[0xFF, 0xD8, 0xFF])
 }
 
-/// JPEG -> JPEG XL con dati di ricostruzione. `None` se non supportato
-/// (es. JPEG CMYK o aritmetici): in quel caso si tiene l'originale.
+/// JPEG -> JPEG XL with reconstruction data. `None` if unsupported
+/// (e.g. CMYK or arithmetic-coded JPEG): then the original is kept.
 fn jxl_from_jpeg(data: &[u8]) -> Option<Vec<u8>> {
     let mut enc = jpegxl_rs::encoder_builder()
         .use_container(true)
@@ -193,8 +193,8 @@ fn jxl_from_jpeg(data: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn jpeg_from_jxl(data: &[u8]) -> Result<Vec<u8>> {
-    // Creazione del decodificatore: un errore qui (memoria, libreria) non
-    // dice nulla sul contenuto.
+    // Decoder creation: an error here (memory, library) says nothing about
+    // the content.
     let dec = jpegxl_rs::decoder_builder()
         .build()
         .map_err(|e| anyhow::anyhow!("jxl: {e}"))?;
@@ -205,11 +205,11 @@ fn jpeg_from_jxl(data: &[u8]) -> Result<Vec<u8>> {
     }
 }
 
-/// Errore della decodifica JPEG XL. Firma non valida o flusso che libjxl
-/// rifiuta (`GenericError`: jpegxl-rs vi riporta ogni errore di libjxl,
-/// quindi anche un flusso rovinato o troncato): il contenuto è rovinato.
-/// Gli altri errori (creazione del decodificatore, errori interni o d'uso
-/// della libreria) non dicono nulla del contenuto.
+/// JPEG XL decode error. Invalid signature or a stream libjxl rejects
+/// (`GenericError`: jpegxl-rs maps every libjxl error to it, so also a
+/// corrupt or truncated stream): the content is corrupt. The other errors
+/// (decoder creation, internal or usage errors of the library) say nothing
+/// about the content.
 fn jxl_decode_error(e: jpegxl_rs::DecodeError) -> anyhow::Error {
     use jpegxl_rs::DecodeError;
     match e {
@@ -220,9 +220,9 @@ fn jxl_decode_error(e: jpegxl_rs::DecodeError) -> anyhow::Error {
     }
 }
 
-/// Errore di formato o di decodifica di un originale: i suoi byte non sono
-/// un flusso valido (rovinato), a differenza di un errore del disco, della
-/// memoria o della libreria di decodifica (vedi [`is_content_error`]).
+/// Format or decode error of an original: its bytes are not a valid stream
+/// (corrupt), unlike a disk, memory or decoding-library error (see
+/// [`is_content_error`]).
 #[derive(Debug)]
 pub(crate) struct ContentError(pub(crate) String);
 
@@ -234,8 +234,8 @@ impl std::fmt::Display for ContentError {
 
 impl std::error::Error for ContentError {}
 
-/// Messaggi di zstd (vedi `ZSTD_getErrorName`) che vengono dal contenuto
-/// del flusso, non dalla memoria o dai parametri: il blob è rovinato.
+/// zstd messages (see `ZSTD_getErrorName`) that come from the stream's
+/// content, not from memory or parameters: the blob is corrupt.
 const ZSTD_CONTENT_ERRORS: &[&str] = &[
     "Unknown frame descriptor",
     "Version not supported",
@@ -248,17 +248,17 @@ const ZSTD_CONTENT_ERRORS: &[&str] = &[
     "Src size is incorrect",
 ];
 
-/// L'errore nella lettura di un originale viene dal suo contenuto (formato
-/// non valido, flusso compresso rovinato o troncato) e non dal disco, dalla
-/// memoria o dalla libreria di decodifica. Nel dubbio falso: chi lo usa
-/// tratta l'originale come illeggibile, mai come rovinato.
+/// The error reading an original comes from its content (invalid format,
+/// corrupt or truncated compressed stream) and not from the disk, memory or
+/// decoding library. When in doubt, false: callers treat the original as
+/// unreadable, never as corrupt.
 pub(crate) fn is_content_error(e: &anyhow::Error) -> bool {
     e.chain().any(|c| {
         c.is::<ContentError>()
             || c.downcast_ref::<std::io::Error>().is_some_and(|io| {
                 io.raw_os_error().is_none()
                     && match io.kind() {
-                        // zstd: "incomplete frame", il flusso finisce prima del tempo.
+                        // zstd: "incomplete frame", the stream ends early.
                         std::io::ErrorKind::UnexpectedEof => true,
                         std::io::ErrorKind::Other => {
                             ZSTD_CONTENT_ERRORS.contains(&io.to_string().as_str())
@@ -269,10 +269,10 @@ pub(crate) fn is_content_error(e: &anyhow::Error) -> bool {
     })
 }
 
-/// Nome (mai creato) usato come percorso per gli hash non validi.
-const INVALID_HASH_PATH: &str = ".hash-non-valido";
+/// Name (never created) used as the path for invalid hashes.
+const INVALID_HASH_PATH: &str = ".invalid-hash";
 
-/// Risparmio minimo (frazione) perché valga la pena tenere la versione compressa.
+/// Minimum saving (fraction) for the compressed version to be worth keeping.
 const MIN_SAVING: f64 = 0.03;
 const ZSTD_LEVEL: i32 = 12;
 
@@ -287,8 +287,8 @@ impl BlobStore {
         Ok(Self { root })
     }
 
-    /// Tutti i file di originali presenti su disco: (hash, percorso).
-    /// Ignora i file temporanei di scritture in corso o interrotte.
+    /// All original files present on disk: (hash, path).
+    /// Ignores temporary files of ongoing or interrupted writes.
     pub fn list(&self) -> Vec<(String, PathBuf)> {
         walkdir::WalkDir::new(&self.root)
             .min_depth(2)
@@ -303,17 +303,17 @@ impl BlobStore {
             .collect()
     }
 
-    /// File temporanei rimasti da scritture interrotte (più vecchi di
-    /// un'ora): nelle cartelle dei blob e, per le copie in streaming, nella
-    /// cartella degli originali stessa.
+    /// Temporary files left by interrupted writes (older than an hour): in
+    /// the blob folders and, for streamed copies, in the originals folder
+    /// itself.
     pub fn stale_temps(&self) -> Vec<PathBuf> {
         crate::library::stale_temps_in(&self.root, 2)
     }
 
-    /// Percorso dell'originale con questo hash. Un hash non valido (vedi
-    /// [`is_valid_hash`]) dà un percorso dentro l'archivio che non esiste
-    /// mai: nessuna lettura o cancellazione può uscire dall'archivio. Chi
-    /// cancella deve comunque controllare l'hash prima.
+    /// Path of the original with this hash. An invalid hash (see
+    /// [`is_valid_hash`]) gives a path inside the store that never exists:
+    /// no read or delete can escape the store. Callers that delete must
+    /// still check the hash first.
     pub fn path_for(&self, hash: &str) -> PathBuf {
         if !is_valid_hash(hash) {
             return self.root.join(INVALID_HASH_PATH);
@@ -325,18 +325,19 @@ impl BlobStore {
         blake3::hash(data).to_hex().to_string()
     }
 
-    /// Salva dei byte già in memoria scegliendo il codec migliore che sia
-    /// verificabilmente reversibile. Se il contenuto esiste già non scrive nulla.
+    /// Saves bytes already in memory, choosing the best codec that is
+    /// verifiably reversible. If the content already exists, writes nothing.
     #[cfg(test)]
     pub fn put_bytes(&self, data: &[u8], ext: &str) -> Result<StoredBlob> {
         self.put_bytes_known(data, ext, &|_| None)
     }
 
-    /// Salva dei byte in memoria. `known` dà il codec di un contenuto già in
-    /// catalogo: per un doppione (stessa foto da un'altra sorgente) non serve
-    /// decodificare il blob per capire com'è salvato. Un file già presente
-    /// che il catalogo non conosce (orfano, import interrotto) viene adottato
-    /// solo se ridà davvero quei byte; altrimenti si riscrive dalla sorgente.
+    /// Saves in-memory bytes. `known` gives the codec of content already in
+    /// the catalog: for a duplicate (same photo from another source) there is
+    /// no need to decode the blob to find out how it is saved. A file already
+    /// present that the catalog does not know (orphan, interrupted import) is
+    /// adopted only if it really gives back those bytes; otherwise it is
+    /// rewritten from the source.
     pub fn put_bytes_known(
         &self,
         data: &[u8],
@@ -364,16 +365,16 @@ impl BlobStore {
         Ok(b)
     }
 
-    /// Com'è salvato un blob già su disco: dal catalogo se lo conosce,
-    /// altrimenti verificandolo. `present` vero e `codec` assente = file con
-    /// un contenuto che non corrisponde al suo nome, da sostituire.
+    /// How a blob already on disk is saved: from the catalog if it knows it,
+    /// otherwise by verifying it. `present` true and `codec` absent = a file
+    /// whose content does not match its name, to be replaced.
     ///
-    /// Un blob noto al catalogo non si rilegge (sarebbe troppo lento a ogni
-    /// import), tranne se l'ultima verifica l'ha segnato come rovinato o se
-    /// la sua dimensione su disco non è quella registrata: allora si
-    /// verifica e, se non torna, si riscrive dalla sorgente che si ha in mano.
-    /// Se invece torna (es. era solo illeggibile perché il disco era
-    /// scollegato durante la verifica) il blob è integro: `reverified`.
+    /// A blob known to the catalog is not read again (too slow on every
+    /// import), unless the last verification marked it corrupt or its size
+    /// on disk is not the recorded one: then it is verified and, if it does
+    /// not match, rewritten from the source at hand. If it does match (e.g.
+    /// it was only unreadable because the disk was disconnected during the
+    /// verification) the blob is intact: `reverified`.
     fn existing(
         &self,
         hash: &str,
@@ -406,7 +407,7 @@ impl BlobStore {
                     reverified: true,
                 };
             }
-            log::warn!("originale {hash} rovinato o illeggibile: riscritto dalla sorgente");
+            log::warn!("original {hash} corrupt or unreadable: rewritten from the source");
             return Existing {
                 present: true,
                 codec: None,
@@ -416,7 +417,9 @@ impl BlobStore {
         }
         let codec = self.identify(hash);
         if codec.is_none() {
-            log::warn!("originale {hash} su disco non corrispondente al suo hash: riscritto dalla sorgente");
+            log::warn!(
+                "original {hash} on disk does not match its hash: rewritten from the source"
+            );
         }
         Existing {
             present: true,
@@ -426,10 +429,10 @@ impl BlobStore {
         }
     }
 
-    /// Codec con cui è salvato un blob su disco, verificato decodificandolo:
-    /// `None` se il file non ridà i byte del suo hash con nessun codec (o non
-    /// è leggibile). L'intestazione da sola non basta: un originale può
-    /// cominciare per caso con i byte di un formato compresso.
+    /// Codec a blob on disk is saved with, verified by decoding it: `None`
+    /// if the file does not give back the bytes of its hash with any codec
+    /// (or is not readable). The header alone is not enough: an original may
+    /// start by chance with the bytes of a compressed format.
     pub fn identify(&self, hash: &str) -> Option<Codec> {
         let detected = detect_codec(&self.path_for(hash)).ok()?;
         let ok = |c: Codec| self.verify(hash, c).unwrap_or(false);
@@ -442,8 +445,8 @@ impl BlobStore {
         }
     }
 
-    /// Comprime (se conviene e se è reversibile bit per bit) e scrive.
-    /// `replace`: al posto di un file esistente con contenuto sbagliato.
+    /// Compresses (if worth it and bit-for-bit reversible) and writes.
+    /// `replace`: in place of an existing file with wrong content.
     fn store_bytes(
         &self,
         data: &[u8],
@@ -458,7 +461,7 @@ impl BlobStore {
         if is_jpeg(data, ext) {
             if let Some(c) = jxl_from_jpeg(data) {
                 if (c.len() as f64) < (orig_size as f64) * (1.0 - MIN_SAVING) {
-                    // Verifica bit-exact prima di accettare.
+                    // Bit-exact check before accepting.
                     if jpeg_from_jxl(&c)
                         .map(|b| Self::hash_bytes(&b) == hash)
                         .unwrap_or(false)
@@ -471,7 +474,7 @@ impl BlobStore {
         } else if zstd_worth_trying(ext) {
             let c = zstd::bulk::compress(data, ZSTD_LEVEL)?;
             if (c.len() as f64) < (orig_size as f64) * (1.0 - MIN_SAVING) {
-                // Verifica bit-exact prima di accettare.
+                // Bit-exact check before accepting.
                 let back = zstd::bulk::decompress(&c, data.len())?;
                 if Self::hash_bytes(&back) == hash {
                     codec = Codec::Zstd;
@@ -482,8 +485,8 @@ impl BlobStore {
 
         let payload: &[u8] = compressed.as_deref().unwrap_or(data);
         if !self.write_atomic(dest, payload, replace)? {
-            // Stesso contenuto scritto nel frattempo da un altro (magari con
-            // un altro codec): vale quello sul disco.
+            // Same content written meanwhile by someone else (maybe with
+            // another codec): the one on disk wins.
             return self.already_written(hash, orig_size, dest);
         }
         Ok(StoredBlob {
@@ -497,10 +500,10 @@ impl BlobStore {
         })
     }
 
-    /// Identità di un blob che un altro ha scritto mentre lo si scriveva
-    /// (stesso contenuto, nello stesso blocco di import): codec e dimensione
-    /// di ciò che è sul disco, non di quello che si voleva scrivere. Errore
-    /// se il file non ridà il suo hash con nessun codec.
+    /// Identity of a blob someone else wrote while we were writing it (same
+    /// content, in the same import batch): codec and size of what is on
+    /// disk, not of what we meant to write. Error if the file does not give
+    /// back its hash with any codec.
     fn already_written(&self, hash: String, orig_size: u64, dest: &Path) -> Result<StoredBlob> {
         let codec = self
             .identify(&hash)
@@ -516,32 +519,22 @@ impl BlobStore {
         })
     }
 
-    /// Copia un file in un temporaneo nella cartella degli originali
-    /// calcolandone l'hash, senza caricarlo in memoria.
+    /// Copies a file to a temporary file in the originals folder, computing
+    /// its hash, without loading it into memory.
     fn stream_to_temp(&self, src: &Path) -> Result<(tempfile::NamedTempFile, String, u64)> {
-        let mut hasher = blake3::Hasher::new();
-        let mut reader = BufReader::with_capacity(1 << 20, File::open(src)?);
-        let mut buf = vec![0u8; 1 << 20];
+        let mut reader = BufReader::with_capacity(COPY_CHUNK, File::open(src)?);
         let tmp = tempfile::NamedTempFile::new_in(&self.root)?;
-        let mut total = 0u64;
-        {
-            let mut out = std::io::BufWriter::with_capacity(1 << 20, tmp.as_file());
-            loop {
-                let n = reader.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                hasher.update(&buf[..n]);
-                out.write_all(&buf[..n])?;
-                total += n as u64;
-            }
+        let (total, hash) = {
+            let mut out = std::io::BufWriter::with_capacity(COPY_CHUNK, tmp.as_file());
+            let r = hash_copy(&mut reader, &mut out)?;
             out.flush()?;
-        }
-        Ok((tmp, hasher.finalize().to_hex().to_string(), total))
+            r
+        };
+        Ok((tmp, hash, total))
     }
 
-    /// Porta al suo posto un originale copiato in streaming. Falso se nel
-    /// frattempo un altro ha scritto lo stesso contenuto (il suo file resta).
+    /// Moves a streamed original into place. False if meanwhile someone else
+    /// wrote the same content (their file stays).
     fn persist_streamed(
         &self,
         tmp: tempfile::NamedTempFile,
@@ -550,24 +543,12 @@ impl BlobStore {
     ) -> Result<bool> {
         let dir = dest.parent().context("blob")?;
         fs::create_dir_all(dir)?;
-        sync_file(tmp.as_file())?;
-        if replace {
-            // Contenuto sbagliato al posto giusto: si sostituisce.
-            tmp.persist(dest).context("persist blob")?;
-        } else {
-            match persist_new(tmp, dest) {
-                Ok(()) => {}
-                // Un altro thread ha scritto lo stesso contenuto nel frattempo.
-                Err(_) if dest.exists() => return Ok(false),
-                Err(e) => return Err(e).context("persist blob"),
-            }
-        }
-        sync_dir(dir);
-        Ok(true)
+        persist_synced(tmp, dir, dest, replace, Some("persist blob"))
     }
 
-    /// Salva un file grande (video) in streaming, senza ricompressione; se
-    /// il contenuto c'è già, `known` dà il codec con cui era stato salvato.
+    /// Saves a large file (video) by streaming, without recompression; if
+    /// the content is already there, `known` gives the codec it was saved
+    /// with.
     pub fn put_file_streaming_known(
         &self,
         src: &Path,
@@ -577,7 +558,7 @@ impl BlobStore {
         let dest = self.path_for(&hash);
         let existing = self.existing(&hash, &dest, known);
         if let Some(codec) = existing.codec {
-            // Già presente: com'era stato salvato (es. un TIFF compresso con zstd).
+            // Already present: as it was saved (e.g. a TIFF compressed with zstd).
             let stored_size = fs::metadata(&dest)?.len();
             return Ok(StoredBlob {
                 hash,
@@ -603,9 +584,9 @@ impl BlobStore {
         })
     }
 
-    /// Riscrive un originale dal file sorgente (riparazione dopo una verifica
-    /// fallita), sostituendo quello su disco. `None` se la sorgente non ha
-    /// più quel contenuto: in quel caso non si scrive nulla.
+    /// Rewrites an original from the source file (repair after a failed
+    /// verification), replacing the one on disk. `None` if the source no
+    /// longer has that content: then nothing is written.
     pub fn rewrite_from(
         &self,
         src: &Path,
@@ -639,7 +620,7 @@ impl BlobStore {
         Ok(Some(b))
     }
 
-    /// Restituisce i byte originali, identici a quelli importati.
+    /// Returns the original bytes, identical to the imported ones.
     pub fn read(&self, hash: &str, codec: Codec) -> Result<Vec<u8>> {
         let raw = fs::read(self.path_for(hash)).with_context(|| format!("blob {hash}"))?;
         match codec {
@@ -649,77 +630,56 @@ impl BlobStore {
         }
     }
 
-    /// Scrive i byte originali in `out` senza caricarli tutti in memoria
-    /// (tranne JPEG XL, che riguarda solo JPEG). Restituisce l'hash di ciò
-    /// che è stato scritto, da confrontare con quello atteso.
+    /// Writes the original bytes to `out` without loading them all into
+    /// memory (except JPEG XL, which only concerns JPEG). Returns the hash of
+    /// what was written, to compare with the expected one.
     pub fn copy_to(&self, hash: &str, codec: Codec, out: &mut dyn Write) -> Result<String> {
         let path = self.path_for(hash);
-        let mut hasher = blake3::Hasher::new();
-        let mut pump = |r: &mut dyn Read| -> Result<()> {
-            let mut buf = vec![0u8; 1 << 20];
-            loop {
-                let n = r.read(&mut buf)?;
-                if n == 0 {
-                    return Ok(());
-                }
-                hasher.update(&buf[..n]);
-                out.write_all(&buf[..n])?;
-            }
+        let (_, got) = match codec {
+            Codec::Raw => hash_copy(
+                &mut BufReader::new(File::open(&path).with_context(|| format!("blob {hash}"))?),
+                out,
+            )?,
+            Codec::Zstd => hash_copy(
+                &mut zstd::stream::read::Decoder::new(
+                    File::open(&path).with_context(|| format!("blob {hash}"))?,
+                )?,
+                out,
+            )?,
+            Codec::JxlJpeg => hash_copy(&mut &self.read(hash, codec)?[..], out)?,
         };
-        match codec {
-            Codec::Raw => pump(&mut BufReader::new(
-                File::open(&path).with_context(|| format!("blob {hash}"))?,
-            ))?,
-            Codec::Zstd => pump(&mut zstd::stream::read::Decoder::new(
-                File::open(&path).with_context(|| format!("blob {hash}"))?,
-            )?)?,
-            Codec::JxlJpeg => pump(&mut &self.read(hash, codec)?[..])?,
-        }
-        Ok(hasher.finalize().to_hex().to_string())
+        Ok(got)
     }
 
-    /// Controlla che il blob decodificato corrisponda ancora al suo hash.
+    /// Checks that the decoded blob still matches its hash.
     pub fn verify(&self, hash: &str, codec: Codec) -> Result<bool> {
         Ok(self.copy_to(hash, codec, &mut std::io::sink())? == hash)
     }
 
-    /// Scrive `payload` in `dest` (in modo atomico). Falso se nel frattempo
-    /// un altro ha scritto lo stesso contenuto, magari con un altro codec:
-    /// il suo file resta, e conta quello (vedi `already_written`).
+    /// Writes `payload` to `dest` (atomically). False if meanwhile someone
+    /// else wrote the same content, maybe with another codec: their file
+    /// stays, and that one counts (see `already_written`).
     fn write_atomic(&self, dest: &Path, payload: &[u8], replace: bool) -> Result<bool> {
         let dir = dest.parent().context("blob")?;
         fs::create_dir_all(dir)?;
         let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
         tmp.write_all(payload)?;
-        sync_file(tmp.as_file())?;
-        if replace {
-            tmp.persist(dest)?;
-            sync_dir(dir);
-            return Ok(true);
-        }
-        match persist_new(tmp, dest) {
-            Ok(()) => {
-                sync_dir(dir);
-                Ok(true)
-            }
-            Err(_) if dest.exists() => Ok(false),
-            Err(e) => Err(e.into()),
-        }
+        persist_synced(tmp, dir, dest, replace, None)
     }
 }
 
 impl BlobStore {
-    /// Barriera di durabilità per un blocco di import, da chiamare prima di
-    /// scrivere il blocco nel catalogo (l'originale deve essere al sicuro
-    /// prima della riga che lo registra). Ogni file del blocco e la sua
-    /// cartella hanno già avuto il loro `fsync` (vedi `write_atomic`), che su
-    /// macOS porta i dati solo fino alla cache del disco: qui un solo
-    /// F_FULLFSYNC (sul file `hash` e sulla sua cartella) svuota quella cache
-    /// per intero, quindi per tutti i file del blocco, invece di uno per
-    /// file (che costa decine di millisecondi ciascuno). Dove F_FULLFSYNC non
-    /// è supportato si ripiega su `fsync` (vedi [`full_sync`]), con la
-    /// garanzia più debole descritta lì. Altrove ogni file è già stato reso
-    /// durevole da `sync_all` e questa non fa nulla.
+    /// Durability barrier for an import batch, to call before writing the
+    /// batch to the catalog (the original must be safe before the row that
+    /// records it). Every file of the batch and its folder already had their
+    /// `fsync` (see `write_atomic`), which on macOS only brings the data as
+    /// far as the disk cache: here a single F_FULLFSYNC (on the `hash` file
+    /// and its folder) flushes that whole cache, so for all files of the
+    /// batch, instead of one per file (tens of milliseconds each). Where
+    /// F_FULLFSYNC is not supported it falls back to `fsync` (see
+    /// [`full_sync`]), with the weaker guarantee described there. Elsewhere
+    /// every file was already made durable by `sync_all` and this does
+    /// nothing.
     pub fn durability_barrier(&self, hash: &str) -> Result<()> {
         #[cfg(target_os = "macos")]
         {
@@ -735,19 +695,19 @@ impl BlobStore {
     }
 }
 
-/// Porta il contenuto di un file fino al supporto fisico, svuotando anche la
-/// cache del disco. Su macOS `File::sync_all` della libreria standard usa già
-/// F_FULLFSYNC, ma fallisce dove il file system non lo supporta (SMB, NAS,
-/// alcuni dischi esterni): lì si ripiega su un `fsync` semplice invece di
-/// far fallire l'operazione. In quel caso la garanzia è più debole: i dati
-/// arrivano al disco (o al server) ma possono restare nella sua cache, e un
-/// distacco o un'interruzione di corrente subito dopo può perderli. Altrove
-/// equivale a `sync_all`.
+/// Brings a file's content down to the physical medium, also flushing the
+/// disk cache. On macOS the standard library's `File::sync_all` already uses
+/// F_FULLFSYNC, but it fails where the file system does not support it (SMB,
+/// NAS, some external disks): there it falls back to a plain `fsync` instead
+/// of failing the operation. In that case the guarantee is weaker: the data
+/// reaches the disk (or the server) but may stay in its cache, and a
+/// disconnect or power loss right after can lose it. Elsewhere it is
+/// equivalent to `sync_all`.
 pub fn full_sync(f: &fs::File) -> std::io::Result<()> {
     #[cfg(target_os = "macos")]
     {
         use std::os::fd::AsRawFd;
-        // SAFETY: descrittore valido per tutta la durata della chiamata.
+        // SAFETY: descriptor valid for the whole duration of the call.
         if unsafe { libc::fcntl(f.as_raw_fd(), libc::F_FULLFSYNC) } != -1 {
             return Ok(());
         }
@@ -757,9 +717,9 @@ pub fn full_sync(f: &fs::File) -> std::io::Result<()> {
     f.sync_all()
 }
 
-/// Come [`full_sync`], partendo dal percorso di un file già chiuso. Su Windows
-/// `FlushFileBuffers` richiede un handle aperto in scrittura (in sola lettura
-/// dà "Accesso negato", errore 5): lì il file si apre in scrittura.
+/// Like [`full_sync`], starting from the path of an already closed file. On
+/// Windows `FlushFileBuffers` requires a handle opened for writing (read-only
+/// gives "Access denied", error 5): there the file is opened for writing.
 pub fn full_sync_path(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     let f = fs::File::open(path)?;
@@ -768,14 +728,14 @@ pub fn full_sync_path(path: &Path) -> std::io::Result<()> {
     full_sync(&f)
 }
 
-/// Porta su disco il contenuto di un file appena scritto. Su macOS un
-/// `fsync` semplice (vedi [`BlobStore::durability_barrier`] per lo
-/// svuotamento della cache del disco); altrove `sync_all`.
+/// Brings a just-written file's content to disk. On macOS a plain `fsync`
+/// (see [`BlobStore::durability_barrier`] for flushing the disk cache);
+/// elsewhere `sync_all`.
 pub fn sync_file(f: &fs::File) -> std::io::Result<()> {
     #[cfg(target_os = "macos")]
     {
         use std::os::fd::AsRawFd;
-        // SAFETY: descrittore valido per tutta la durata della chiamata.
+        // SAFETY: descriptor valid for the whole duration of the call.
         if unsafe { libc::fsync(f.as_raw_fd()) } == -1 {
             return Err(std::io::Error::last_os_error());
         }
@@ -785,13 +745,13 @@ pub fn sync_file(f: &fs::File) -> std::io::Result<()> {
     f.sync_all()
 }
 
-/// Rende durevole la rinomina appena fatta: senza, un'interruzione di
-/// corrente può far sparire il file anche se il catalogo lo registra già.
-/// Su macOS è un `fsync` semplice della cartella (arriva fino alla cache
-/// del disco): lo svuotamento della cache lo fa poi un F_FULLFSYNC (vedi
-/// [`BlobStore::durability_barrier`] e [`full_sync`]). Un errore non si
-/// segnala: la rinomina è già avvenuta. Su Windows le cartelle non si
-/// possono aprire così: lì non serve.
+/// Makes the rename just done durable: without it, a power loss can make
+/// the file disappear even if the catalog already records it. On macOS it
+/// is a plain `fsync` of the folder (it reaches the disk cache): flushing
+/// the cache is then done by an F_FULLFSYNC (see
+/// [`BlobStore::durability_barrier`] and [`full_sync`]). An error is not
+/// reported: the rename already happened. On Windows folders cannot be
+/// opened this way: there it is not needed.
 pub fn sync_dir(dir: &Path) {
     #[cfg(unix)]
     if let Ok(d) = fs::File::open(dir) {
@@ -801,12 +761,63 @@ pub fn sync_dir(dir: &Path) {
     let _ = dir;
 }
 
-/// Sposta il file temporaneo su `dest` senza sovrascrivere un file esistente.
-/// La rinomina esclusiva (`renamex_np`/`renameat2` con RENAME_EXCL) non esiste
-/// su exFAT, FAT32, NTFS via macFUSE, SMB… (errore 45 "Operation not
-/// supported" sui dischi esterni): lì si controlla l'esistenza e si rinomina.
-/// La piccola finestra tra controllo e rinomina è innocua per i blob (stesso
-/// nome = stesso contenuto) e per l'export (nomi già scelti liberi).
+/// Buffer size for streamed copies (originals, backup files).
+const COPY_CHUNK: usize = 1 << 20;
+
+/// Copies `src` into `out` through a 1 MiB buffer, returning the bytes
+/// copied and the BLAKE3 (hex) of what went through.
+pub fn hash_copy(src: &mut dyn Read, out: &mut dyn Write) -> Result<(u64, String)> {
+    let mut h = blake3::Hasher::new();
+    let mut buf = vec![0u8; COPY_CHUNK];
+    let mut n = 0u64;
+    loop {
+        let k = src.read(&mut buf)?;
+        if k == 0 {
+            break;
+        }
+        h.update(&buf[..k]);
+        out.write_all(&buf[..k])?;
+        n += k as u64;
+    }
+    Ok((n, h.finalize().to_hex().to_string()))
+}
+
+/// Syncs `tmp` and moves it to `dest` (in `dir`), then syncs the folder.
+/// With `replace` (wrong content in the right place) an existing `dest` is
+/// overwritten; otherwise false if meanwhile someone else wrote `dest`
+/// (another thread with the same content): their file stays. `context`, if
+/// any, is added to a failed move.
+fn persist_synced(
+    tmp: tempfile::NamedTempFile,
+    dir: &Path,
+    dest: &Path,
+    replace: bool,
+    context: Option<&'static str>,
+) -> Result<bool> {
+    let wrap = |e: anyhow::Error| match context {
+        Some(c) => e.context(c),
+        None => e,
+    };
+    sync_file(tmp.as_file())?;
+    if replace {
+        tmp.persist(dest).map_err(|e| wrap(e.into()))?;
+    } else {
+        match persist_new(tmp, dest) {
+            Ok(()) => {}
+            Err(_) if dest.exists() => return Ok(false),
+            Err(e) => return Err(wrap(e.into())),
+        }
+    }
+    sync_dir(dir);
+    Ok(true)
+}
+
+/// Moves the temporary file to `dest` without overwriting an existing file.
+/// The exclusive rename (`renamex_np`/`renameat2` with RENAME_EXCL) does not
+/// exist on exFAT, FAT32, NTFS via macFUSE, SMB… (error 45 "Operation not
+/// supported" on external disks): there existence is checked, then renamed.
+/// The small window between check and rename is harmless for blobs (same
+/// name = same content) and for export (names already chosen as free).
 pub(crate) fn persist_new(tmp: tempfile::NamedTempFile, dest: &Path) -> std::io::Result<()> {
     match tmp.persist_noclobber(dest) {
         Ok(_) => Ok(()),
@@ -819,11 +830,11 @@ pub(crate) fn persist_new(tmp: tempfile::NamedTempFile, dest: &Path) -> std::io:
 
 fn exclusive_rename_unsupported(e: &std::io::Error) -> bool {
     use std::io::ErrorKind;
-    // ENOTSUP (45 su macOS, 95 su Linux), EINVAL da alcuni driver, ENOSYS.
-    // Su Linux, dove `renameat2` manca, tempfile ripiega su un collegamento
-    // (link + unlink): su FAT/exFAT e su alcuni file system FUSE il
-    // collegamento è rifiutato con EPERM. Un vero permesso negato fa fallire
-    // comunque anche la rinomina normale che segue.
+    // ENOTSUP (45 on macOS, 95 on Linux), EINVAL from some drivers, ENOSYS.
+    // On Linux, where `renameat2` is missing, tempfile falls back to a link
+    // (link + unlink): on FAT/exFAT and some FUSE file systems the link is
+    // rejected with EPERM. A real permission denial still makes the normal
+    // rename that follows fail too.
     let eperm_link = cfg!(target_os = "linux") && e.raw_os_error() == Some(1);
     matches!(e.kind(), ErrorKind::Unsupported | ErrorKind::InvalidInput)
         || matches!(
@@ -833,10 +844,10 @@ fn exclusive_rename_unsupported(e: &std::io::Error) -> bool {
         || eperm_link
 }
 
-/// Byte disponibili dai campi di `statvfs`. Alcuni file system (di rete,
-/// FUSE) lasciano `f_frsize` a 0: si usa `f_bsize`. Un volume che dice di
-/// avere 0 blocchi in tutto non sa quanto spazio ha: `None`, mai uno 0 finto
-/// che blocchi un import.
+/// Available bytes from the `statvfs` fields. Some file systems (network,
+/// FUSE) leave `f_frsize` at 0: `f_bsize` is used. A volume that claims 0
+/// blocks in total does not know how much space it has: `None`, never a fake
+/// 0 that would block an import.
 #[cfg_attr(not(unix), allow(dead_code))]
 fn space_from_statvfs(blocks: u64, avail: u64, frsize: u64, bsize: u64) -> Option<u64> {
     let unit = if frsize > 0 { frsize } else { bsize };
@@ -846,15 +857,15 @@ fn space_from_statvfs(blocks: u64, avail: u64, frsize: u64, bsize: u64) -> Optio
     Some(avail.saturating_mul(unit))
 }
 
-/// Spazio libero (byte disponibili per questo utente) sul volume di `path`;
-/// `None` se non si riesce a saperlo.
+/// Free space (bytes available to this user) on the volume of `path`;
+/// `None` if it cannot be determined.
 pub fn free_space(path: &Path) -> Option<u64> {
     let existing = path.ancestors().find(|p| p.exists())?;
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
         let c = std::ffi::CString::new(existing.as_os_str().as_bytes()).ok()?;
-        // SAFETY: `c` è una stringa C valida, `st` una struttura da riempire.
+        // SAFETY: `c` is a valid C string, `st` a struct to be filled.
         let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
         if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
             return None;
@@ -877,7 +888,7 @@ pub fn free_space(path: &Path) -> Option<u64> {
             .chain(std::iter::once(0))
             .collect();
         let mut avail: u64 = 0;
-        // SAFETY: stringa terminata da zero, puntatori validi o nulli.
+        // SAFETY: zero-terminated string, pointers valid or null.
         let ok = unsafe {
             windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
                 wide.as_ptr(),
@@ -895,11 +906,11 @@ pub fn free_space(path: &Path) -> Option<u64> {
     }
 }
 
-/// Vero se `path` sta sullo stesso volume della cartella personale (il disco
-/// di sistema). Falso per dischi esterni e di rete, che possono sparire
-/// mentre l'app lavora. Nel dubbio vero.
+/// True if `path` is on the same volume as the home folder (the system
+/// disk). False for external and network disks, which can disappear while
+/// the app is working. When in doubt, true.
 pub fn on_boot_volume(path: &Path) -> bool {
-    // Il primo antenato esistente (il file può non esserci ancora).
+    // The first existing ancestor (the file may not exist yet).
     let existing = path.ancestors().find(|p| p.exists()).unwrap_or(path);
     #[cfg(unix)]
     {
@@ -925,12 +936,12 @@ pub fn on_boot_volume(path: &Path) -> bool {
     }
 }
 
-/// Parte di Windows di [`on_boot_volume`], su un percorso come testo (così
-/// si prova su ogni sistema): vero se il percorso è sull'unità di sistema
-/// (`system_drive`, es. "C:"), anche nella forma estesa `\\?\C:\…`. Falso
-/// per i percorsi di rete (`\\server\…`, `\\?\UNC\…`) e per gli altri
-/// volumi (`\\?\Volume{…}\`). Un percorso senza unità (relativo) conta
-/// come sull'unità di sistema.
+/// Windows part of [`on_boot_volume`], on a path as text (so it can be
+/// tested on every system): true if the path is on the system drive
+/// (`system_drive`, e.g. "C:"), also in the extended form `\\?\C:\…`.
+/// False for network paths (`\\server\…`, `\\?\UNC\…`) and for other
+/// volumes (`\\?\Volume{…}\`). A path without a drive (relative) counts
+/// as on the system drive.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn windows_on_system_drive(path: &str, system_drive: &str) -> bool {
     let sys = system_drive.chars().next().map(|c| c.to_ascii_uppercase());
@@ -941,7 +952,7 @@ fn windows_on_system_drive(path: &str, system_drive: &str) -> bool {
     let mut chars = rest.chars();
     match (chars.next(), chars.next()) {
         (Some(l), Some(':')) if l.is_ascii_alphabetic() => Some(l.to_ascii_uppercase()) == sys,
-        // Rete, volumi senza lettera, altre forme estese.
+        // Network, volumes without a letter, other extended forms.
         _ if path.starts_with(r"\\") || path.starts_with("//") => false,
         _ => true,
     }
@@ -952,25 +963,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hash_copy_counts_and_hashes_across_chunks() {
+        let data: Vec<u8> = (0..COPY_CHUNK * 2 + 17).map(|i| (i % 251) as u8).collect();
+        let mut out = Vec::new();
+        let (n, h) = hash_copy(&mut &data[..], &mut out).unwrap();
+        assert_eq!(n, data.len() as u64);
+        assert_eq!(out, data);
+        assert_eq!(h, blake3::hash(&data).to_hex().to_string());
+    }
+
+    #[test]
+    fn persist_synced_keeps_or_replaces_existing() {
+        let d = tempfile::tempdir().unwrap();
+        let dest = d.path().join("blob");
+        let write_tmp = |b: &[u8]| {
+            let mut t = tempfile::NamedTempFile::new_in(d.path()).unwrap();
+            t.write_all(b).unwrap();
+            t
+        };
+        assert!(persist_synced(write_tmp(b"one"), d.path(), &dest, false, None).unwrap());
+        // Someone else's file stays: false, content untouched.
+        assert!(!persist_synced(write_tmp(b"two"), d.path(), &dest, false, None).unwrap());
+        assert_eq!(fs::read(&dest).unwrap(), b"one");
+        // Replace overwrites.
+        assert!(persist_synced(write_tmp(b"three"), d.path(), &dest, true, None).unwrap());
+        assert_eq!(fs::read(&dest).unwrap(), b"three");
+    }
+
+    #[test]
     fn windows_system_drive_from_path_text() {
         for (p, on) in [
             (r"C:\Users\a\L.photoapp", true),
             (r"c:\x", true),
-            (r"\\?\C:\Foto\L.photoapp", true),
-            (r"D:\Foto", false),
-            (r"\\?\E:\Foto", false),
-            (r"\\nas\foto\L.photoapp", false),
-            (r"\\?\UNC\nas\foto", false),
-            (r"\\?\Volume{0a1b}\Foto", false),
-            (r"relativo\L.photoapp", true),
+            (r"\\?\C:\Photos\L.photoapp", true),
+            (r"D:\Photos", false),
+            (r"\\?\E:\Photos", false),
+            (r"\\nas\photos\L.photoapp", false),
+            (r"\\?\UNC\nas\photos", false),
+            (r"\\?\Volume{0a1b}\Photos", false),
+            (r"relative\L.photoapp", true),
         ] {
             assert_eq!(windows_on_system_drive(p, "C:"), on, "{p}");
         }
-        assert!(windows_on_system_drive(r"D:\Foto", "d:"));
+        assert!(windows_on_system_drive(r"D:\Photos", "d:"));
     }
 
-    /// Firma non valida e flusso rifiutato da libjxl sono un contenuto
-    /// rovinato; gli errori della libreria no.
+    /// Invalid signature and a stream rejected by libjxl are corrupt
+    /// content; library errors are not.
     #[test]
     fn jxl_decode_errors_are_classified() {
         use jpegxl_rs::DecodeError;
@@ -985,8 +1024,8 @@ mod tests {
         )));
     }
 
-    /// Stesso contenuto scritto nel frattempo da un altro con un altro
-    /// codec: chi arriva dopo restituisce ciò che è sul disco, non nuovo.
+    /// Same content written meanwhile by someone else with another codec:
+    /// whoever comes later returns what is on disk, not new.
     #[test]
     fn losing_a_write_race_returns_what_is_on_disk() {
         let dir = tempfile::tempdir().unwrap();
@@ -994,13 +1033,13 @@ mod tests {
         let data: Vec<u8> = (0..200_000u32).map(|i| (i % 7) as u8).collect();
         let hash = BlobStore::hash_bytes(&data);
         let dest = store.path_for(&hash);
-        // Il primo lo salva così com'è (estensione senza compressione).
+        // The first saves it as it is (extension without compression).
         let first = store
             .store_bytes(&data, "bin", hash.clone(), &dest, false)
             .unwrap();
         assert_eq!(first.codec, Codec::Raw);
         assert!(first.new);
-        // Il secondo comprimerebbe con zstd, ma il file c'è già.
+        // The second would compress with zstd, but the file already exists.
         let second = store
             .store_bytes(&data, "tiff", hash.clone(), &dest, false)
             .unwrap();
@@ -1008,8 +1047,8 @@ mod tests {
         assert!(!second.new);
         assert_eq!(second.stored_size, data.len() as u64);
         assert!(store.verify(&hash, second.codec).unwrap());
-        // Lo stesso in streaming.
-        let src = dir.path().join("sorgente.tiff");
+        // The same, streaming.
+        let src = dir.path().join("source.tiff");
         std::fs::write(&src, &data).unwrap();
         let (tmp, h, total) = store.stream_to_temp(&src).unwrap();
         assert_eq!(h, hash);
@@ -1038,7 +1077,7 @@ mod tests {
     fn jpeg_to_jxl_is_bit_exact() {
         let dir = tempfile::tempdir().unwrap();
         let store = BlobStore::new(dir.path()).unwrap();
-        // JPEG di prova con contenuto realistico (gradienti + rumore).
+        // Test JPEG with realistic content (gradients + noise).
         let img = image::RgbImage::from_fn(640, 480, |x, y| {
             let n = ((x * 7919 + y * 104729) % 97) as u8;
             image::Rgb([(x / 3) as u8 ^ n, (y / 2) as u8, ((x + y) / 4) as u8])
@@ -1048,14 +1087,10 @@ mod tests {
             .encode_image(&img)
             .unwrap();
         let a = store.put_bytes(&jpeg, "jpg").unwrap();
-        assert_eq!(
-            a.codec,
-            Codec::JxlJpeg,
-            "il JPEG dovrebbe essere ricompresso"
-        );
+        assert_eq!(a.codec, Codec::JxlJpeg, "the JPEG should be recompressed");
         assert!(a.stored_size < a.orig_size);
         assert_eq!(store.read(&a.hash, a.codec).unwrap(), jpeg);
-        // Rilevamento del codec su un blob già presente.
+        // Codec detection on an already present blob.
         assert_eq!(store.put_bytes(&jpeg, "jpg").unwrap().codec, Codec::JxlJpeg);
     }
 
@@ -1065,25 +1100,22 @@ mod tests {
         let store = BlobStore::new(dir.path()).unwrap();
         let data: Vec<u8> = (0..200_000u32).map(|i| (i % 7) as u8).collect();
         let hash = BlobStore::hash_bytes(&data);
-        // Al posto giusto c'è un file con un contenuto sbagliato (scrittura
-        // interrotta, settore rovinato): non va adottato.
+        // In the right place there is a file with wrong content (interrupted
+        // write, bad sector): it must not be adopted.
         let path = store.path_for(&hash);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, b"spazzatura").unwrap();
+        std::fs::write(&path, b"garbage").unwrap();
         let b = store.put_bytes(&data, "tiff").unwrap();
-        assert!(
-            b.new,
-            "riscritto, quindi da verificare e registrare come nuovo"
-        );
+        assert!(b.new, "rewritten, so to be verified and recorded as new");
         assert_eq!(b.codec, Codec::Zstd);
         assert_eq!(store.read(&hash, b.codec).unwrap(), data);
 
-        // Un blob corretto ma sconosciuto al catalogo si adotta col suo codec.
+        // A correct blob unknown to the catalog is adopted with its codec.
         let again = store.put_bytes(&data, "tiff").unwrap();
         assert!(!again.new);
         assert_eq!(again.codec, Codec::Zstd);
 
-        // Un originale non compresso che comincia con la firma di zstd resta Raw.
+        // An uncompressed original starting with the zstd signature stays Raw.
         let mut tricky = vec![0x28, 0xB5, 0x2F, 0xFD];
         tricky.extend((0..5000u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8));
         let h = BlobStore::hash_bytes(&tricky);
@@ -1094,10 +1126,10 @@ mod tests {
         let b = store.put_bytes(&tricky, "bin").unwrap();
         assert_eq!((b.new, b.codec), (false, Codec::Raw));
 
-        // Lo stesso per i file copiati in streaming.
+        // The same for streamed files.
         let src = dir.path().join("video.mov");
         std::fs::write(&src, &data).unwrap();
-        std::fs::write(&path, b"ancora sbagliato").unwrap();
+        std::fs::write(&path, b"still wrong").unwrap();
         let b = store.put_file_streaming_known(&src, &|_| None).unwrap();
         assert!(b.new && b.codec == Codec::Raw);
         assert!(store.verify(&hash, Codec::Raw).unwrap());
@@ -1111,7 +1143,7 @@ mod tests {
         let data: Vec<u8> = (0..100_000u32).map(|i| (i % 11) as u8).collect();
         std::fs::write(&src, &data).unwrap();
         let b = store.put_bytes(&data, "tif").unwrap();
-        std::fs::write(store.path_for(&b.hash), b"rovinato").unwrap();
+        std::fs::write(store.path_for(&b.hash), b"damaged").unwrap();
         for streaming in [false, true] {
             let r = store
                 .rewrite_from(&src, "tif", &b.hash, streaming)
@@ -1119,8 +1151,8 @@ mod tests {
                 .unwrap();
             assert!(store.verify(&b.hash, r.codec).unwrap());
         }
-        // Sorgente cambiata nel frattempo: niente scrittura, niente orfani.
-        std::fs::write(&src, b"altro").unwrap();
+        // Source changed meanwhile: no write, no orphans.
+        std::fs::write(&src, b"other").unwrap();
         let before = store.list().len();
         assert!(store
             .rewrite_from(&src, "tif", &b.hash, true)
@@ -1139,7 +1171,7 @@ mod tests {
         let f = dir.path().join("x");
         std::fs::write(&f, b"1").unwrap();
         full_sync_path(&f).unwrap();
-        // Le cartelle si possono aprire e sincronizzare solo su Unix.
+        // Folders can be opened and synced only on Unix.
         #[cfg(unix)]
         full_sync(&File::open(dir.path()).unwrap()).unwrap();
     }
@@ -1157,13 +1189,13 @@ mod tests {
             stored_size: a.stored_size,
             damaged: None,
         };
-        // Rovinato con la stessa dimensione, non segnato: ci si fida (nessuna rilettura).
+        // Corrupt with the same size, not marked: trusted (no re-read).
         let mut bad = data.clone();
         bad[10] ^= 0xFF;
         std::fs::write(store.path_for(&a.hash), &bad).unwrap();
         let b = store.put_bytes_known(&data, "bin", &|_| Some(k)).unwrap();
         assert!(!b.new && !b.repaired);
-        // Segnato come rovinato dalla verifica: si ricontrolla e si ripara.
+        // Marked corrupt by verification: checked again and repaired.
         let b = store
             .put_bytes_known(&data, "bin", &|_| {
                 Some(KnownBlob {
@@ -1174,14 +1206,14 @@ mod tests {
             .unwrap();
         assert!(b.new && b.repaired && !b.reverified);
         assert!(store.verify(&a.hash, b.codec).unwrap());
-        // Dimensione diversa da quella del catalogo: anche senza verifica.
-        std::fs::write(store.path_for(&a.hash), b"corto").unwrap();
+        // Size differs from the catalog's: even without verification.
+        std::fs::write(store.path_for(&a.hash), b"short").unwrap();
         let src = dir.path().join("v.mov");
         std::fs::write(&src, &data).unwrap();
         let b = store.put_file_streaming_known(&src, &|_| Some(k)).unwrap();
         assert!(b.new && b.repaired);
         assert!(store.verify(&a.hash, Codec::Raw).unwrap());
-        // Segnato ma integro: nessuna scrittura, ma il segno va tolto.
+        // Marked but intact: no write, but the mark must be removed.
         let b = store
             .put_bytes_known(&data, "bin", &|_| {
                 Some(KnownBlob {
@@ -1191,7 +1223,7 @@ mod tests {
             })
             .unwrap();
         assert!(!b.new && !b.repaired && b.reverified);
-        // Integro ma con un'altra dimensione nel catalogo: idem, con quella vera.
+        // Intact but with another size in the catalog: same, with the real one.
         let b = store
             .put_bytes_known(&data, "bin", &|_| {
                 Some(KnownBlob {
@@ -1234,9 +1266,9 @@ mod tests {
     #[test]
     fn statvfs_fields_never_give_a_bogus_zero() {
         assert_eq!(space_from_statvfs(100, 10, 4096, 512), Some(40960));
-        // f_frsize a 0: si usa f_bsize.
+        // f_frsize at 0: f_bsize is used.
         assert_eq!(space_from_statvfs(100, 10, 0, 512), Some(5120));
-        // Nessun blocco in tutto: sconosciuto, non 0.
+        // No blocks at all: unknown, not 0.
         assert_eq!(space_from_statvfs(0, 0, 4096, 4096), None);
         assert_eq!(space_from_statvfs(100, 10, 0, 0), None);
         assert_eq!(space_from_statvfs(1, u64::MAX, u64::MAX, 0), Some(u64::MAX));
@@ -1250,7 +1282,7 @@ mod tests {
         assert!(exclusive_rename_unsupported(
             &std::io::Error::from_raw_os_error(45)
         ));
-        // EPERM dal collegamento di ripiego: solo su Linux.
+        // EPERM from the fallback link: only on Linux.
         assert_eq!(
             exclusive_rename_unsupported(&std::io::Error::from_raw_os_error(1)),
             cfg!(target_os = "linux")
@@ -1263,14 +1295,14 @@ mod tests {
     #[test]
     fn free_space_is_known_for_temp_dirs() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(free_space(&dir.path().join("non/ancora")).is_some_and(|b| b > 0));
+        assert!(free_space(&dir.path().join("not/yet")).is_some_and(|b| b > 0));
     }
 
     #[test]
     fn home_is_on_boot_volume() {
         if let Some(h) = std::env::var_os("HOME") {
             assert!(on_boot_volume(Path::new(&h)));
-            assert!(on_boot_volume(&Path::new(&h).join("non-esiste/ancora")));
+            assert!(on_boot_volume(&Path::new(&h).join("does-not-exist/yet")));
         }
     }
 

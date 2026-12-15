@@ -1,10 +1,11 @@
-//! Stato della copia di sicurezza, in `<libreria>/backup/state.db`: fuori
-//! dal catalogo (non entra nei suoi backup e non si sfasa dopo un
-//! ripristino). Contiene le destinazioni configurate, lo storico dei giri e
-//! l'elenco di ciò che è già copiato e verificato. Se si perde, le
-//! destinazioni vanno riaggiunte: la copia esistente si riconosce (il
-//! primo giro chiede di subentrare, perché l'identificativo `writer` è
-//! nuovo) e i file già presenti e identici si adottano senza ricaricarli.
+//! Backup state, in `<library>/backup/state.db`: outside the catalog (it is
+//! not part of the catalog's backups and does not get out of step after a
+//! restore). It holds the configured destinations, the history of runs and
+//! the list of what is already copied and verified. If it is lost, the
+//! destinations must be added again: the existing backup is recognized (the
+//! first run asks to take over, because the `writer` identifier is new) and
+//! files already present and identical are adopted without uploading them
+//! again.
 
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -12,8 +13,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-/// Versione dello schema di `state.db` (`PRAGMA user_version`): una
-/// versione più nuova, scritta da un'app più recente, non si apre.
+/// Schema version of `state.db` (`PRAGMA user_version`): a newer version,
+/// written by a more recent app, is not opened.
 const STATE_VERSION: i64 = 2;
 
 const SCHEMA: &str = r#"
@@ -22,34 +23,34 @@ PRAGMA synchronous = NORMAL;
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS destinations (
     id            TEXT PRIMARY KEY,
-    kind          TEXT NOT NULL,          -- folder (poi s3, ftp, sftp)
-    name          TEXT NOT NULL,          -- nome mostrato
-    config        TEXT NOT NULL,          -- JSON, senza segreti
+    kind          TEXT NOT NULL,          -- folder (later s3, ftp, sftp)
+    name          TEXT NOT NULL,          -- display name
+    config        TEXT NOT NULL,          -- JSON, without secrets
     cloud         INTEGER NOT NULL DEFAULT 0,
     enabled       INTEGER NOT NULL DEFAULT 1,
     created_at    INTEGER NOT NULL,
-    last_ok       INTEGER,                -- fine dell'ultimo giro completo
+    last_ok       INTEGER,                -- end of the last complete run
     last_error    TEXT,
     last_error_at INTEGER,
     failures      INTEGER NOT NULL DEFAULT 0,
-    remaining     INTEGER,                -- originali ancora da copiare
-    -- Eliminazioni sospese in attesa di conferma (troppe in un giro).
+    remaining     INTEGER,                -- originals still to copy
+    -- Deletions held back awaiting confirmation (too many in one run).
     pending_deletes INTEGER NOT NULL DEFAULT 0,
-    -- Impronta del catalogo copiato per ultimo (vedi `Library::catalog_mark`):
-    -- se non è cambiato e la copia è completa, il giro non lo ricarica.
+    -- Fingerprint of the catalog copied last (see `Library::catalog_mark`):
+    -- if it has not changed and the copy is complete, the run does not upload it again.
     catalog_mark  TEXT,
-    -- Ultimo controllo degli originali presenti sulla destinazione.
+    -- Last check of the originals present on the destination.
     checked_at    INTEGER
 );
 CREATE TABLE IF NOT EXISTS objects (
     dest_id       TEXT NOT NULL REFERENCES destinations(id) ON DELETE CASCADE,
-    name          TEXT NOT NULL,          -- percorso nella destinazione
+    name          TEXT NOT NULL,          -- path on the destination
     size          INTEGER NOT NULL,
-    hash          TEXT NOT NULL,          -- BLAKE3 dei byte sulla destinazione
-    stamp         TEXT,                   -- per riconoscere i cambi: copie di lavoro dimensione e data, originali formato e dimensione
-    -- (v2: colonna `plain`, vedi `migrate`)
+    hash          TEXT NOT NULL,          -- BLAKE3 of the bytes on the destination
+    stamp         TEXT,                   -- to detect changes: working copies size and date, originals format and size
+    -- (v2: `plain` column, see `migrate`)
     done_at       INTEGER NOT NULL,
-    missing_since INTEGER,                -- non più nella libreria da allora
+    missing_since INTEGER,                -- no longer in the library since then
     PRIMARY KEY (dest_id, name)
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS runs (
@@ -65,16 +66,16 @@ CREATE TABLE IF NOT EXISTS runs (
 CREATE INDEX IF NOT EXISTS runs_dest ON runs(dest_id, started_at DESC);
 "#;
 
-/// Destinazione configurata.
+/// Configured destination.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Destination {
     pub id: String,
     pub kind: String,
     pub name: String,
-    /// Configurazione (per `folder`: `{"path": ...}`), mai con password.
+    /// Configuration (for `folder`: `{"path": ...}`), never with passwords.
     pub config: serde_json::Value,
-    /// Cartella sincronizzata dal cloud: si rilegge solo subito dopo aver
-    /// scritto (vedi `cloud`).
+    /// Cloud-synced folder: read back only right after writing (see
+    /// `cloud`).
     pub cloud: bool,
     pub enabled: bool,
     pub created_at: i64,
@@ -90,48 +91,48 @@ pub struct Destination {
     pub checked_at: Option<i64>,
 }
 
-/// Come è finito un giro (vedi [`State::run_ended`]).
+/// How a run ended (see [`State::run_ended`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunEnd<'a> {
-    /// Tutto copiato e verificato: la copia è aggiornata.
+    /// Everything copied and verified: the backup is up to date.
     Complete,
-    /// Arrivato in fondo, ma qualcosa non è copiato (codice per
-    /// l'interfaccia). Non fa scattare le attese tra i tentativi, ma la
-    /// copia non conta come aggiornata.
+    /// Reached the end, but something is not copied (code for the UI). It
+    /// does not trigger the waits between attempts, but the backup does not
+    /// count as up to date.
     Incomplete(&'a str),
-    /// Fermato dall'utente o dalla chiusura dell'app: non è un errore.
+    /// Stopped by the user or by the app closing: not an error.
     Cancelled,
-    /// Serve la conferma per subentrare: non è un errore della destinazione.
+    /// Confirmation to take over is needed: not a destination error.
     TakeOver,
     Failed(&'a str),
 }
 impl Destination {
-    /// Cartella della copia per una destinazione `folder`.
+    /// Backup folder for a `folder` destination.
     pub fn folder(&self) -> Option<PathBuf> {
         self.config.get("path")?.as_str().map(PathBuf::from)
     }
 }
 
-/// Oggetto già copiato e verificato.
+/// Object already copied and verified.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Object {
     pub size: u64,
     pub hash: String,
     pub stamp: Option<String>,
     pub missing_since: Option<i64>,
-    /// Hash dell'originale o percorso della copia di lavoro (`edits/…`);
-    /// `None` per gli oggetti registrati prima della v2.
+    /// Hash of the original or path of the working copy (`edits/…`);
+    /// `None` for objects recorded before v2.
     pub plain: Option<String>,
 }
 
-/// Oggetto da registrare come copiato (vedi [`State::mark_done_many`]).
+/// Object to record as copied (see [`State::mark_done_many`]).
 #[derive(Debug, Clone)]
 pub struct Done {
     pub name: String,
     pub size: u64,
     pub hash: String,
     pub stamp: Option<String>,
-    /// Vedi [`Object::plain`].
+    /// See [`Object::plain`].
     pub plain: Option<String>,
 }
 
@@ -139,16 +140,14 @@ pub struct State {
     conn: Connection,
 }
 
-pub fn now() -> i64 {
-    chrono::Utc::now().timestamp()
-}
+pub use photocore::now_secs as now;
 
-/// Percorso di `state.db` nella libreria.
+/// Path of `state.db` in the library.
 pub fn state_path(library_root: &Path) -> PathBuf {
     library_root.join("backup").join("state.db")
 }
 
-/// Chiave in `meta` del numero dell'ultimo marcatore scritto su `dest`.
+/// Key in `meta` of the number of the last marker written to `dest`.
 fn seq_key(dest: &str) -> String {
     format!("seq:{dest}")
 }
@@ -157,15 +156,16 @@ fn new_id(conn: &Connection) -> Result<String> {
     Ok(conn.query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))?)
 }
 
-/// Porta lo schema all'ultima versione, un passo alla volta. In una
-/// transazione che prende subito il blocco: se l'app e il comando
-/// `photobackup` aprono insieme, il secondo trova la versione già aggiornata.
+/// Brings the schema to the latest version, one step at a time. In a
+/// transaction that takes the lock right away: if the app and the
+/// `photobackup` command open together, the second finds the version already
+/// updated.
 fn migrate(conn: &Connection) -> Result<()> {
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
     let v: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if v < 2 {
-        // Cosa contiene un oggetto: l'hash dell'originale o il percorso della
-        // copia di lavoro. Nel formato repository il nome non lo dice.
+        // What an object contains: the hash of the original or the path of
+        // the working copy. In the repository format the name does not say.
         tx.execute_batch("ALTER TABLE objects ADD COLUMN plain TEXT;")?;
     }
     if v < STATE_VERSION {
@@ -188,17 +188,17 @@ impl State {
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         anyhow::ensure!(
             v <= STATE_VERSION,
-            "stato della copia di sicurezza di una versione più recente ({v})"
+            "backup state from a newer version ({v})"
         );
         conn.execute_batch(SCHEMA)?;
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
-        // Solo se serve: ogni scrittura prende il blocco, e l'app e il
-        // comando `photobackup` possono aprire insieme.
+        // Only if needed: every write takes the lock, and the app and the
+        // `photobackup` command may open together.
         if v < STATE_VERSION {
             migrate(&conn)?;
         }
-        // Se l'app e il comando `photobackup` aprono insieme per la prima
-        // volta, vince il primo identificativo scritto e lo leggono entrambi.
+        // If the app and the `photobackup` command open together for the
+        // first time, the first identifier written wins and both read it.
         conn.execute(
             "INSERT OR IGNORE INTO meta VALUES ('writer', lower(hex(randomblob(16))))",
             [],
@@ -213,29 +213,29 @@ impl State {
             .optional()?)
     }
 
-    /// Identificativo di questa installazione per questa libreria: si scrive
-    /// nel marcatore della destinazione. Se lo trova diverso, qualcun altro
-    /// (un altro computer, una copia della libreria) ci ha scritto.
+    /// Identifier of this installation for this library: it is written into
+    /// the destination's marker. If it is found different, someone else
+    /// (another computer, a copy of the library) has written there.
     pub fn writer(&self) -> Result<String> {
         self.meta("writer")?.context("writer")
     }
 
-    /// Numero dell'ultimo marcatore scritto da qui su `dest` (0 se mai).
-    /// Una copia della cartella della libreria ha lo stesso `writer`: questo
-    /// numero, che il marcatore porta con sé e cresce a ogni scrittura, è ciò
-    /// che la tradisce quando l'altra copia scrive sulla stessa destinazione.
+    /// Number of the last marker written from here to `dest` (0 if never).
+    /// A copy of the library folder has the same `writer`: this number,
+    /// which the marker carries and which grows at every write, is what gives
+    /// it away when the other copy writes to the same destination.
     pub fn marker_seq(&self, dest: &str) -> Result<u64> {
         match self.meta(&seq_key(dest))? {
             None => Ok(0),
             Some(v) => v
                 .parse()
-                .with_context(|| format!("numero del marcatore non valido: {v:?}")),
+                .with_context(|| format!("invalid marker number: {v:?}")),
         }
     }
 
-    /// Durevole prima di scrivere il marcatore (che lo è): dopo un'interruzione
-    /// di corrente lo stato non deve restare indietro rispetto al marcatore,
-    /// o il giro dopo chiederebbe un subentro che non serve.
+    /// Durable before writing the marker (which is durable): after a power
+    /// failure the state must not lag behind the marker, or the next run
+    /// would ask for a take-over that is not needed.
     pub fn set_marker_seq(&self, dest: &str, seq: u64) -> Result<()> {
         self.conn.execute_batch("PRAGMA synchronous = FULL;")?;
         let res = self.conn.execute(
@@ -259,16 +259,16 @@ impl State {
             "INSERT INTO destinations(id, kind, name, config, cloud, created_at) VALUES (?1,?2,?3,?4,?5,?6)",
             params![id, kind, name, config.to_string(), cloud, now()],
         )?;
-        self.destination(&id)?.context("destinazione appena creata")
+        self.destination(&id)?.context("destination just created")
     }
 
     fn row(r: &rusqlite::Row) -> rusqlite::Result<Destination> {
         let config: String = r.get(3)?;
-        // Una configurazione illeggibile non nasconde le altre destinazioni:
-        // questa resta in elenco e il suo giro fallisce con un errore
-        // visibile (percorso mancante).
+        // An unreadable configuration does not hide the other destinations:
+        // this one stays in the list and its run fails with a visible error
+        // (missing path).
         let config = serde_json::from_str(&config).unwrap_or_else(|e| {
-            log::warn!("configurazione di una destinazione illeggibile: {e}");
+            log::warn!("unreadable destination configuration: {e}");
             serde_json::Value::Null
         });
         Ok(Destination {
@@ -315,8 +315,8 @@ impl State {
             .optional()?)
     }
 
-    /// Toglie la destinazione dall'elenco. I dati sulla destinazione restano
-    /// dove sono: rimuovere una destinazione non cancella mai la copia.
+    /// Removes the destination from the list. The data on the destination
+    /// stays where it is: removing a destination never deletes the backup.
     pub fn remove_destination(&self, id: &str) -> Result<()> {
         self.conn
             .execute("DELETE FROM destinations WHERE id=?1", [id])?;
@@ -343,11 +343,11 @@ impl State {
         self.objects_where(dest, "")
     }
 
-    /// Solo le copie di lavoro e gli oggetti già segnati come mancanti:
-    /// quanto serve a un giro in cui il catalogo non è cambiato.
+    /// Only the working copies and the objects already marked as missing:
+    /// what a run needs when the catalog has not changed.
     pub fn objects_light(&self, dest: &str) -> Result<HashMap<String, Object>> {
-        // Intervallo sul nome (usa la chiave primaria) invece di LIKE, che
-        // ignorerebbe le maiuscole e leggerebbe tutte le righe.
+        // Range on the name (uses the primary key) instead of LIKE, which
+        // would ignore case and read every row.
         let mut m = self.objects_where(dest, "AND name >= 'edits/' AND name < 'edits0'")?;
         m.extend(self.objects_where(dest, "AND missing_since IS NOT NULL")?);
         Ok(m)
@@ -383,7 +383,7 @@ impl State {
         Ok(v)
     }
 
-    /// Oggetto copiato e verificato sulla destinazione.
+    /// Object copied and verified on the destination.
     pub fn mark_done(
         &self,
         dest: &str,
@@ -405,7 +405,7 @@ impl State {
         )
     }
 
-    /// Più oggetti copiati e verificati, in una sola transazione.
+    /// Several objects copied and verified, in a single transaction.
     pub fn mark_done_many(&self, dest: &str, items: &[Done]) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
         {
@@ -417,14 +417,22 @@ impl State {
             )?;
             let t = now();
             for d in items {
-                st.execute(params![dest, d.name, d.size as i64, d.hash, d.stamp, t, d.plain])?;
+                st.execute(params![
+                    dest,
+                    d.name,
+                    d.size as i64,
+                    d.hash,
+                    d.stamp,
+                    t,
+                    d.plain
+                ])?;
             }
         }
         tx.commit()?;
         Ok(())
     }
 
-    /// Dimentica gli oggetti indicati (non più sulla destinazione).
+    /// Forgets the given objects (no longer on the destination).
     pub fn forget_many(&self, dest: &str, names: &[String]) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
         {
@@ -453,7 +461,7 @@ impl State {
         Ok(())
     }
 
-    /// Segna (o toglie il segno) degli oggetti non più nella libreria.
+    /// Marks (or unmarks) objects no longer in the library.
     pub fn set_missing(&self, dest: &str, names: &[String], since: Option<i64>) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
         {
@@ -476,17 +484,17 @@ impl State {
         Ok(())
     }
 
-    /// La destinazione è stata svuotata (o non è più quella di prima): si
-    /// dimentica tutto ciò che si credeva copiato.
+    /// The destination was emptied (or is no longer the same one): forget
+    /// everything that was believed to be copied.
     pub fn forget_all(&self, dest: &str) -> Result<()> {
-        // Insieme: mai un segno di "catalogo già copiato" senza oggetti.
+        // Together: never a "catalog already copied" mark without objects.
         let tx = self.conn.unchecked_transaction()?;
         tx.execute(
             "UPDATE destinations SET catalog_mark=NULL, checked_at=NULL WHERE id=?1",
             [dest],
         )?;
         tx.execute("DELETE FROM objects WHERE dest_id=?1", [dest])?;
-        // Il numero del marcatore riparte da quello che si troverà.
+        // The marker number restarts from whatever will be found.
         tx.execute("DELETE FROM meta WHERE key=?1", [seq_key(dest)])?;
         tx.commit()?;
         Ok(())
@@ -498,7 +506,7 @@ impl State {
             params![dest, now()],
         )?;
         let id = self.conn.last_insert_rowid();
-        // Si tiene la storia degli ultimi 200 giri per destinazione.
+        // Keep the history of the last 200 runs per destination.
         self.conn.execute(
             "DELETE FROM runs WHERE dest_id=?1 AND id NOT IN
                (SELECT id FROM runs WHERE dest_id=?1 ORDER BY id DESC LIMIT 200)",
@@ -507,8 +515,8 @@ impl State {
         Ok(id)
     }
 
-    /// Fine di un giro. `remaining`: originali ancora da copiare, `None` se
-    /// il giro si è fermato prima di contarli (resta il valore di prima).
+    /// End of a run. `remaining`: originals still to copy, `None` if the run
+    /// stopped before counting them (the previous value stays).
     #[allow(clippy::too_many_arguments)]
     pub fn run_ended(
         &self,
@@ -529,7 +537,14 @@ impl State {
         };
         self.conn.execute(
             "UPDATE runs SET ended_at=?2, uploaded=?3, bytes=?4, deleted=?5, error=?6 WHERE id=?1",
-            params![run, t, uploaded as i64, bytes as i64, deleted as i64, run_error],
+            params![
+                run,
+                t,
+                uploaded as i64,
+                bytes as i64,
+                deleted as i64,
+                run_error
+            ],
         )?;
         if let Some(r) = remaining {
             self.conn.execute(
@@ -591,7 +606,7 @@ mod tests {
         let p = state_path(dir.path());
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         let c = Connection::open(&p).unwrap();
-        // Schema della v1 (senza `plain`) con un oggetto copiato.
+        // v1 schema (without `plain`) with one copied object.
         c.execute_batch(SCHEMA).unwrap();
         c.execute_batch(
             "PRAGMA user_version = 1;
@@ -603,10 +618,14 @@ mod tests {
         let s = State::open(dir.path()).unwrap();
         let o = &s.objects("d").unwrap()["originals/ab/x"];
         assert_eq!((o.size, o.plain.as_deref()), (3, None));
-        s.mark_done("d", "blobs/cd/y", 4, "h2", None, Some("hash")).unwrap();
-        assert_eq!(s.objects("d").unwrap()["blobs/cd/y"].plain.as_deref(), Some("hash"));
+        s.mark_done("d", "blobs/cd/y", 4, "h2", None, Some("hash"))
+            .unwrap();
+        assert_eq!(
+            s.objects("d").unwrap()["blobs/cd/y"].plain.as_deref(),
+            Some("hash")
+        );
         drop(s);
-        // Riaprire non migra di nuovo.
+        // Reopening does not migrate again.
         let s = State::open(dir.path()).unwrap();
         assert_eq!(s.object_count("d").unwrap(), 2);
     }
@@ -620,51 +639,66 @@ mod tests {
         let d = s
             .add_destination(
                 "folder",
-                "Disco",
+                "Disk",
                 &serde_json::json!({"path": "/Volumes/X/L.photoapp"}),
                 false,
             )
             .unwrap();
         assert_eq!(d.folder().unwrap(), PathBuf::from("/Volumes/X/L.photoapp"));
-        s.mark_done(&d.id, "originals/ab/x", 3, "h", None, Some("x")).unwrap();
+        s.mark_done(&d.id, "originals/ab/x", 3, "h", None, Some("x"))
+            .unwrap();
         s.set_missing(&d.id, &["originals/ab/x".into()], Some(5))
             .unwrap();
         assert_eq!(
             s.objects(&d.id).unwrap()["originals/ab/x"].missing_since,
             Some(5)
         );
-        // Ricopiato: il segno di mancanza sparisce.
-        s.mark_done(&d.id, "originals/ab/x", 3, "h", None, Some("x")).unwrap();
+        // Copied again: the missing mark goes away.
+        s.mark_done(&d.id, "originals/ab/x", 3, "h", None, Some("x"))
+            .unwrap();
         assert_eq!(
             s.objects(&d.id).unwrap()["originals/ab/x"].missing_since,
             None
         );
         let run = s.run_started(&d.id).unwrap();
-        s.run_ended(run, &d.id, 1, 3, 0, Some(0), RunEnd::Failed("rete"))
+        s.run_ended(run, &d.id, 1, 3, 0, Some(0), RunEnd::Failed("network"))
             .unwrap();
         let d2 = s.destination(&d.id).unwrap().unwrap();
-        assert_eq!((d2.failures, d2.last_error.as_deref()), (1, Some("rete")));
+        assert_eq!(
+            (d2.failures, d2.last_error.as_deref()),
+            (1, Some("network"))
+        );
         let run = s.run_started(&d.id).unwrap();
         s.run_ended(run, &d.id, 0, 0, 0, Some(0), RunEnd::Complete)
             .unwrap();
         let d3 = s.destination(&d.id).unwrap().unwrap();
         assert!(d3.last_ok.is_some() && d3.failures == 0 && d3.last_error.is_none());
-        // Incompleto: niente "ultimo giro riuscito" nuovo, niente attese.
+        // Incomplete: no new "last successful run", no waits.
         let ok = d3.last_ok;
         std::thread::sleep(std::time::Duration::from_millis(1100));
         let run = s.run_started(&d.id).unwrap();
-        s.run_ended(run, &d.id, 0, 0, 0, Some(2), RunEnd::Incomplete("incomplete"))
-            .unwrap();
+        s.run_ended(
+            run,
+            &d.id,
+            0,
+            0,
+            0,
+            Some(2),
+            RunEnd::Incomplete("incomplete"),
+        )
+        .unwrap();
         let d4 = s.destination(&d.id).unwrap().unwrap();
         assert_eq!((d4.last_ok, d4.failures, d4.remaining), (ok, 0, Some(2)));
-        // Subentro e annullamento non sono errori; `None` non tocca `remaining`.
+        // Take-over and cancellation are not errors; `None` leaves `remaining`
+        // alone.
         for end in [RunEnd::TakeOver, RunEnd::Cancelled] {
             let run = s.run_started(&d.id).unwrap();
             s.run_ended(run, &d.id, 0, 0, 0, None, end).unwrap();
         }
         let d5 = s.destination(&d.id).unwrap().unwrap();
         assert_eq!((d5.failures, d5.remaining), (0, Some(2)));
-        // Stesso writer alla riapertura.
+        // Same writer on reopening.
+
         drop(s);
         let s = State::open(dir.path()).unwrap();
         assert_eq!(s.writer().unwrap(), w);

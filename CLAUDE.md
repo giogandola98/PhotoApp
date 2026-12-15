@@ -1,16 +1,16 @@
-# PhotoApp — regole di progetto
+# PhotoApp — project rules
 
-## Review obbligatoria prima di ogni pubblicazione
+## Mandatory review before every publication
 
-Dopo ogni feature e **prima di ogni pubblicazione** (tag, release, anche in
-bozza) va fatta una **full code review completa** di quanto cambiato e del suo
-impatto sul resto del progetto, sia sulla **sicurezza** sia sulla **qualità del
-codice**. Usare tutti gli agenti di review disponibili, in parallelo, ognuno con
-il diff e i file toccati:
+After every feature and **before every publication** (tag, release, even a
+draft) a **complete, full code review** must be done of what changed and of
+its impact on the rest of the project, covering both **security** and **code
+quality**. Use all available review agents, in parallel, each one given the
+diff and the touched files:
 
-- review indipendente con il modello Fable (agente general-purpose, `model: fable`):
-  correttezza, sicurezza dei dati, differenze tra piattaforme (macOS/Windows/Linux);
-- agenti ECC:
+- independent review with the Fable model (general-purpose agent, `model: fable`):
+  correctness, data safety, platform differences (macOS/Windows/Linux);
+- ECC agents:
   - `ecc:security-reviewer`
   - `ecc:code-reviewer`
   - `ecc:rust-reviewer`
@@ -18,14 +18,14 @@ il diff e i file toccati:
   - `ecc:silent-failure-hunter`
   - `ecc:pr-test-analyzer`
   - `ecc:type-design-analyzer`
-  - `ecc:performance-optimizer`, in sola analisi
-  - `ecc:database-reviewer`, per schema, migrazioni e query SQLite
-  - `ecc:a11y-architect`, se cambia l'interfaccia
+  - `ecc:performance-optimizer`, analysis only
+  - `ecc:database-reviewer`, for SQLite schema, migrations and queries
+  - `ecc:a11y-architect`, if the interface changes
   - `ecc:comment-analyzer`
-  - più qualunque altro agente di review presente nella sessione;
-- **tutti gli skill di review e sicurezza disponibili**:
+  - plus any other review agent present in the session;
+- **all available review and security skills**:
   - `security-review`
-  - `code-review` (a livello `high` o superiore)
+  - `code-review` (at level `high` or above)
   - `ecc:security-review`
   - `ecc:security-scan`
   - `ecc:code-review`
@@ -34,48 +34,50 @@ il diff e i file toccati:
   - `ecc:orch-review`
   - `ecc:test-coverage`
   - `ecc:production-audit`
-  - `ecc:web-perimeter-owasp-2025-audit`, per CSP, protocollo media e updater
-  - `ecc:mcp-dependency-review`, se cambiano le dipendenze
-  - più qualunque nuovo skill di review o sicurezza installato.
+  - `ecc:web-perimeter-owasp-2025-audit`, for CSP, media protocol and updater
+  - `ecc:mcp-dependency-review`, if dependencies change
+  - plus any new review or security skill installed.
 
-  La regola è "agenti, skill, tutto": in caso di dubbio uno strumento di review
-  si usa, non si salta.
+  The rule is "agents, skills, everything": when in doubt, a review tool is
+  used, not skipped.
 
-Ogni segnalazione va verificata sul codice prima di correggerla. Si pubblica
-solo quando:
+Every finding must be verified against the code before fixing it. Publish
+only when:
 
-- i problemi alti e critici sono corretti;
+- high and critical issues are fixed;
 - `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`,
-  `npx tsc --noEmit` e `npm run check:i18n` sono verdi;
-- la CI è verde su macOS, Windows e Linux.
+  `npx tsc --noEmit` and `npm run check:i18n` are green;
+- CI is green on macOS, Windows and Linux.
 
-## Risparmio token: Caveman
+## Token saving: Caveman
 
-Il plugin Caveman (`caveman@caveman`, scope utente, da
-github.com/JuliusBrussee/caveman) va usato in ogni sessione per ridurre il
-consumo di token. I suoi hook lo attivano da soli in sessione e nei subagenti; se
-non è attivo, attivarlo con `/caveman`.
+The Caveman plugin (`caveman@caveman`, user scope, from
+github.com/JuliusBrussee/caveman) must be used in every session to reduce
+token consumption. Its hooks activate it by themselves in the session and in
+subagents; if it is not active, activate it with `/caveman`.
 
-- **Risposte all'utente:** in italiano, stile caveman: prima la risposta, niente
-  preamboli né riassunti finali. Restano in frasi complete gli avvisi di
-  sicurezza, le azioni irreversibili, le domande e le scelte da sottoporre
-  all'utente.
-- **Prompt e report dei subagenti:** brevi e densi. Ai revisori si chiedono
-  risultati in forma compatta: gravità, file:riga, problema, correzione.
-- **Mai in stile caveman** ciò che resta fuori dalla chat: codice, commenti,
-  testi dell'app e traduzioni, README e documenti, messaggi di commit, note di
-  rilascio, memoria.
-- Non installare le altre parti di Caveman (proxy locale, "Auto", account cloud)
-  senza chiedere all'utente.
+- **Replies to the user:** in Italian, caveman style: answer first, no
+  preambles or closing summaries. Security warnings, irreversible actions,
+  questions and choices to put to the user stay in full sentences.
+- **Subagent prompts and reports:** short and dense. Reviewers are asked for
+  results in compact form: severity, file:line, problem, fix.
+- **Never in caveman style** whatever stays outside the chat: code, comments,
+  app text and translations, README and documents, commit messages, release
+  notes, memory.
+- Do not install the other parts of Caveman (local proxy, "Auto", cloud
+  account) without asking the user.
 
-## Altre regole
+## Other rules
 
-- Molti utenti hanno qui l'unica copia delle loro foto: la sicurezza dei dati
-  viene prima di tutto. Gli originali non si modificano mai.
-- Tutti i testi visibili passano dall'i18n, in 8 lingue (en, it, fr, de, es, pt,
+- Many users keep their only copy of their photos here: data safety comes
+  first. Originals are never modified.
+- Language: code comments, docs, identifiers, commit messages and release
+  notes in English. Replies to the user in chat stay in Italian (caveman
+  style, see above). App UI text still goes through i18n in 8 languages
+  (see next rule).
+- All visible text goes through i18n, in 8 languages (en, it, fr, de, es, pt,
   uk, ru): Rust in `crates/photocore/src/i18n.rs`, frontend in `src/locales/`.
-- Commenti nel codice in italiano.
-- Compilare con `CARGO_INCREMENTAL=0`. Il disco della macchina di sviluppo è
-  piccolo: niente copie del repo (usare `git worktree`) e pulire ciò che si genera.
-- Non provare mai sulla libreria reale dell'utente: usare librerie di prova.
-- Piano delle prossime versioni (sottorelease 0.1.6–0.1.17): `docs/plan-0.1.6.md`.
+- Build with `CARGO_INCREMENTAL=0`. The development machine's disk is small:
+  no copies of the repo (use `git worktree`) and clean up what you generate.
+- Never test on the user's real library: use test libraries.
+- Plan for the next versions (sub-releases 0.1.6–0.1.17): `docs/plan-0.1.6.md`.

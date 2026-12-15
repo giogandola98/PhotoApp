@@ -1,10 +1,11 @@
-//! Export configurabile: originali identici o foto convertite (JPEG/PNG, con
-//! le modifiche), sottocartelle per data o album, file XMP con i metadati che
-//! vivono solo nel catalogo, data del file uguale alla data di scatto.
+//! Configurable export: identical originals or converted photos (JPEG/PNG,
+//! with the edits), subfolders by date or album, XMP files with the metadata
+//! that lives only in the catalog, file date equal to the capture date.
 
 use crate::db::AssetDetail;
 use crate::edits::{self, Adjustments};
 use crate::library::Library;
+use crate::sync::{guarded, MutexExt};
 use crate::tr;
 use anyhow::Result;
 use image::DynamicImage;
@@ -17,7 +18,7 @@ use std::sync::Mutex;
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Format {
-    /// Il file originale, identico bit per bit (verificato).
+    /// The original file, bit-for-bit identical (verified).
     #[default]
     Original,
     Jpeg,
@@ -29,47 +30,59 @@ pub enum Format {
 pub enum Folders {
     #[default]
     Flat,
-    /// AAAA/MM
+    /// YYYY/MM
     Date,
-    /// Una cartella per album (il primo in ordine alfabetico), "Senza album" per gli altri.
+    /// One folder per album (the first in alphabetical order), "No album" for the rest.
     Album,
+}
+
+/// Which version of each item to export.
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Version {
+    /// The original, without any edit (in the chosen format).
+    #[default]
+    Original,
+    /// The edited version where there is one (the app's adjustments applied,
+    /// or the render made in Apple Photos), the original elsewhere.
+    Edited,
+    /// The original and, next to it, the edited version where there is one,
+    /// as "<name> (edited).<ext>" in the app's language. Items without
+    /// edits give only the original.
+    Both,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct ExportOptions {
     pub format: Format,
-    /// Con `Original`: le foto modificate escono come JPEG con le modifiche.
-    pub apply_edits: bool,
-    /// Qualità JPEG (1-100).
+    /// Original, edited version or both. With `Format::Original` an edited
+    /// photo whose edits are the app's adjustments comes out as JPEG.
+    pub version: Version,
+    /// JPEG quality (1-100).
     pub quality: u8,
-    /// Lato lungo massimo in pixel (solo per le foto convertite).
+    /// Maximum long side in pixels (only for converted photos).
     pub max_side: Option<u32>,
     pub folders: Folders,
-    /// File .xmp accanto a ogni foto con titolo, didascalia, posizione, preferito, album.
+    /// .xmp file next to each photo with title, caption, location, favorite, albums.
     pub xmp: bool,
-    /// Data di modifica del file = data di scatto.
+    /// File modification date = capture date.
     pub set_mtime: bool,
-    /// Esporta anche il video delle Live Photo.
+    /// Also export the Live Photo video.
     pub live_video: bool,
-    /// Accanto all'originale anche la versione modificata (quella fatta in
-    /// Apple Foto o le regolazioni dell'app applicate), come
-    /// "<nome> (modificata).<ext>" nella lingua dell'app.
-    pub edited_copy: bool,
 }
 
 impl Default for ExportOptions {
     fn default() -> Self {
         Self {
             format: Format::Original,
-            apply_edits: false,
+            version: Version::Original,
             quality: 92,
             max_side: None,
             folders: Folders::Flat,
             xmp: false,
             set_mtime: true,
             live_video: true,
-            edited_copy: false,
         }
     }
 }
@@ -78,38 +91,38 @@ impl Default for ExportOptions {
 pub struct ExportProgress {
     pub total: usize,
     pub done: usize,
-    /// Fase di preparazione (scelta dei nomi, con la lettura del catalogo per
-    /// ogni elemento): `done` conta gli elementi preparati. Poi torna falso e
-    /// `done` conta quelli scritti.
+    /// Preparation phase (choosing the names, reading the catalog for each
+    /// item): `done` counts the prepared items. Then it goes back to false
+    /// and `done` counts the written ones.
     pub preparing: bool,
     pub current: String,
-    /// I primi errori (al massimo 500): solo nel resoconto finale, non negli
-    /// aggiornamenti durante l'export.
+    /// The first errors (at most 500): only in the final report, not in the
+    /// updates during the export.
     pub errors: Vec<String>,
-    /// Elementi non riusciti in tutto (anche oltre quelli in `errors`).
+    /// Total failed items (including beyond those in `errors`).
     pub failed: usize,
     pub cancelled: bool,
 }
 
-/// Al massimo un aggiornamento dell'avanzamento ogni tanto (più il primo e
-/// l'ultimo), come nella verifica della libreria.
+/// At most one progress update every so often (plus the first and the
+/// last), as in the library verification.
 const PROGRESS_EVERY: std::time::Duration = std::time::Duration::from_millis(100);
 
-/// Manda l'avanzamento senza l'elenco degli errori (arriva con il resoconto
-/// finale): eventi piccoli anche con molti errori.
+/// Sends the progress without the list of errors (it comes with the final
+/// report): small events even with many errors.
 fn report_light(p: &mut ExportProgress, on_progress: &mut (dyn FnMut(&ExportProgress) + Send)) {
     let errors = std::mem::take(&mut p.errors);
     on_progress(p);
     p.errors = errors;
 }
 
-/// Funzione di avanzamento dell'export (chiamata da più thread, una alla volta).
+/// Export progress callback (called from several threads, one at a time).
 pub type OnExportProgress<'a> = &'a mut (dyn FnMut(&ExportProgress) + Send);
 
-/// Esporta gli elementi in parallelo: un errore non ferma gli altri. Prima
-/// si scelgono (e prenotano) i nomi di tutti i file, uno alla volta e
-/// nell'ordine degli elementi, così l'esito non dipende dai thread; poi si
-/// scrive in parallelo. Nessun file esistente viene mai sovrascritto.
+/// Exports the items in parallel: an error does not stop the others. First
+/// the names of all files are chosen (and reserved), one at a time and in
+/// item order, so the result does not depend on the threads; then writing
+/// happens in parallel. No existing file is ever overwritten.
 pub fn export(
     lib: &Library,
     ids: &[i64],
@@ -137,7 +150,7 @@ pub fn export(
             p.errors.push(format!("{name}: {err:#}"));
         }
     };
-    // Nomi, in ordine (con l'avanzamento: su librerie grandi dura).
+    // Names, in order (with progress: on large libraries it takes a while).
     let mut plans = Vec::with_capacity(ids.len());
     let mut failed = 0;
     let mut last = std::time::Instant::now();
@@ -145,10 +158,7 @@ pub fn export(
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            plan_one(lib, id, dest, opts, &reserved)
-        }))
-        .unwrap_or_else(|_| Err(anyhow::anyhow!(tr!(InternalError))));
+        let r = guarded(|| plan_one(lib, id, dest, opts, &reserved));
         match r {
             Ok(plan) => plans.push(plan),
             Err(err) => {
@@ -162,13 +172,13 @@ pub fn export(
             report_light(&mut p, on_progress);
         }
     }
-    // Scrittura: `done` riparte dagli elementi già non riusciti.
+    // Writing: `done` restarts from the items that already failed.
     p.preparing = false;
     p.done = failed;
     report_light(&mut p, on_progress);
     let state = Mutex::new((p, on_progress, std::time::Instant::now()));
-    // Pochi thread: gli originali sono lavoro su disco, le conversioni
-    // tengono in memoria una foto intera ciascuna.
+    // Few threads: originals are disk work, conversions each keep a whole
+    // photo in memory.
     let threads = std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(1, 4));
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
@@ -179,11 +189,8 @@ pub fn export(
             if cancel.load(Ordering::Relaxed) {
                 return;
             }
-            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                write_one(lib, plan, opts)
-            }))
-            .unwrap_or_else(|_| Err(anyhow::anyhow!(tr!(InternalError))));
-            let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
+            let res = guarded(|| write_one(lib, plan, opts));
+            let mut g = state.lock_ok();
             let (p, report, last) = &mut *g;
             match res {
                 Ok(()) => p.current = plan.a.filename.clone(),
@@ -201,26 +208,25 @@ pub fn export(
     Ok(p)
 }
 
-/// Opzioni dell'export di tutta la libreria: originali identici bit per
-/// bit, cartelle anno/mese, XMP con i metadati del catalogo, data dei file,
-/// video delle Live Photo.
+/// Options for exporting the whole library: bit-for-bit identical
+/// originals, year/month folders, XMP with the catalog metadata, file dates,
+/// Live Photo videos.
 pub fn library_options() -> ExportOptions {
     ExportOptions {
         format: Format::Original,
-        apply_edits: false,
+        version: Version::Both,
         folders: Folders::Date,
         xmp: true,
         set_mtime: true,
         live_video: true,
-        edited_copy: true,
         ..Default::default()
     }
 }
 
-/// Esporta tutta la libreria (tranne il cestino; nascosti compresi). I nomi
-/// già presenti non vengono sovrascritti ("nome (1).jpg"); un errore su un
-/// elemento non ferma gli altri. `edited_copy`: anche le versioni modificate,
-/// accanto agli originali.
+/// Exports the whole library (except the trash; hidden items included).
+/// Existing names are not overwritten ("name (1).jpg"); an error on one item
+/// does not stop the others. `edited_copy`: the edited versions too, next to
+/// the originals.
 pub fn export_library(
     lib: &Library,
     dest: &Path,
@@ -234,7 +240,11 @@ pub fn export_library(
         &ids,
         dest,
         &ExportOptions {
-            edited_copy,
+            version: if edited_copy {
+                Version::Both
+            } else {
+                Version::Original
+            },
             ..library_options()
         },
         cancel,
@@ -242,20 +252,20 @@ pub fn export_library(
     )
 }
 
-/// Byte massimi di un nome ripulito da [`safe`]: resta spazio per indice
-/// `(n)`, suffisso della versione modificata ed estensione entro i 255 byte
-/// dei file system più comuni.
+/// Maximum bytes of a name cleaned by [`safe`]: leaves room for the `(n)`
+/// index, the edited-version suffix and the extension within the 255 bytes
+/// of the most common file systems.
 const SAFE_NAME_MAX: usize = 200;
 
-/// Nome sicuro per un file o una cartella (niente separatori o ".."), valido
-/// anche su Windows: senza spazi e punti in fondo, mai un nome riservato
-/// (`CON`, `NUL`, `COM1`, …, con o senza estensione: diventa `_CON`), al
-/// massimo [`SAFE_NAME_MAX`] byte (tagliato tra un carattere e l'altro).
+/// Safe name for a file or folder (no separators or ".."), valid on Windows
+/// too: no trailing spaces and dots, never a reserved name (`CON`, `NUL`,
+/// `COM1`, …, with or without extension: it becomes `_CON`), at most
+/// [`SAFE_NAME_MAX`] bytes (cut between one character and the next).
 fn safe(name: &str) -> String {
     let s: String = name
         .chars()
         .map(|c| {
-            if c.is_control() || r#"/\:*?"<>|"#.contains(c) {
+            if crate::fsx::forbidden_name_char(c) {
                 '_'
             } else {
                 c
@@ -284,9 +294,9 @@ fn safe(name: &str) -> String {
     }
 }
 
-/// Nome riservato di Windows (dispositivi): `CON`, `PRN`, `AUX`, `NUL`,
-/// `COM1`…`COM9`, `LPT1`…`LPT9` (anche con ¹²³), senza distinguere
-/// maiuscole e minuscole, da soli o seguiti da un'estensione.
+/// Windows reserved name (devices): `CON`, `PRN`, `AUX`, `NUL`,
+/// `COM1`…`COM9`, `LPT1`…`LPT9` (also with ¹²³), case-insensitive, alone or
+/// followed by an extension.
 fn windows_reserved(name: &str) -> bool {
     let base = name.split('.').next().unwrap_or("").trim_end();
     let upper = base.to_uppercase();
@@ -324,29 +334,28 @@ fn folder_for(lib: &Library, a: &AssetDetail, dest: &Path, f: Folders) -> Result
     })
 }
 
-/// Nomi prenotati da un export (vedi [`free_base`]).
+/// Names reserved by an export (see [`free_base`]).
 #[derive(Default)]
 struct Names {
-    /// Percorsi prenotati, in minuscolo.
+    /// Reserved paths, lowercased.
     taken: HashSet<PathBuf>,
-    /// Per cartella e nome di base (in minuscolo): indici `(n)` già scelti.
-    /// `prefix`: tutti quelli sotto sono scelti (si riparte da lì); gli altri
-    /// scelti oltre un buco sono in `above`.
+    /// Per folder and base name (lowercased): `(n)` indexes already chosen.
+    /// `prefix`: all those below it are chosen (the search restarts from
+    /// there); the others chosen past a gap are in `above`.
     chosen: HashMap<PathBuf, (usize, HashSet<usize>)>,
 }
 
-/// Primo nome libero `stem`, `stem (1)`, … per tutti i file indicati
-/// (suffissi da aggiungere al nome, es. ".jpg", " (modificata).jpg") e il
-/// sidecar XMP, né su disco né prenotato per un altro elemento. I nomi
-/// scelti restano prenotati, senza distinguere maiuscole e minuscole su
-/// tutti i sistemi: "IMG.jpg" e "img.jpg" sono lo stesso file su macOS e
-/// Windows, e una destinazione può essere un disco di un altro sistema.
-/// Gli indici già scelti per lo stesso nome nella stessa cartella non si
-/// riprovano (il loro XMP è prenotato): con migliaia di file omonimi la
-/// scelta resta lineare.
+/// First free name `stem`, `stem (1)`, … for all the given files (suffixes
+/// to append to the name, e.g. ".jpg", " (edited).jpg") and the XMP
+/// sidecar, neither on disk nor reserved for another item. The chosen names
+/// stay reserved, case-insensitively on every system: "IMG.jpg" and
+/// "img.jpg" are the same file on macOS and Windows, and a destination may
+/// be a disk from another system. Indexes already chosen for the same name
+/// in the same folder are not retried (their XMP is reserved): with
+/// thousands of files with the same name the choice stays linear.
 fn free_base(dir: &Path, stem: &str, suffixes: &[String], reserved: &Mutex<Names>) -> String {
     let key = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
-    let mut names = reserved.lock().unwrap_or_else(|e| e.into_inner());
+    let mut names = reserved.lock_ok();
     let Names { taken, chosen } = &mut *names;
     let slot = chosen.entry(key(&dir.join(stem))).or_default();
     let mut i = slot.0;
@@ -381,9 +390,9 @@ fn free_base(dir: &Path, stem: &str, suffixes: &[String], reserved: &Mutex<Names
     }
 }
 
-/// Estensione da un valore del catalogo (che può essere rovinato o
-/// manomesso): solo lettere e cifre ASCII, al massimo 10, in minuscolo;
-/// altrimenti `fallback`. Mai separatori o ".." nel nome di un file esportato.
+/// Extension from a catalog value (which may be corrupted or tampered
+/// with): only ASCII letters and digits, at most 10, lowercased; otherwise
+/// `fallback`. Never separators or ".." in the name of an exported file.
 pub(crate) fn safe_ext(ext: &str, fallback: &str) -> String {
     if is_clean_ext(ext) {
         ext.to_ascii_lowercase()
@@ -392,16 +401,16 @@ pub(crate) fn safe_ext(ext: &str, fallback: &str) -> String {
     }
 }
 
-/// Estensione valida in un nome esportato: solo lettere e cifre ASCII, al
-/// massimo 10.
+/// Valid extension in an exported name: only ASCII letters and digits, at
+/// most 10.
 fn is_clean_ext(ext: &str) -> bool {
     !ext.is_empty() && ext.len() <= 10 && ext.chars().all(|c| c.is_ascii_alphanumeric())
 }
 
-/// Nome di base ed estensione di un file esportato dal suo nome originale.
-/// L'estensione del nome resta com'è (anche in maiuscolo, `IMG_0001.JPG`)
-/// se è pulita; altrimenti l'ultima parte del nome resta nel nome di base e
-/// si usa l'estensione del catalogo, in minuscolo (vedi `safe_ext`).
+/// Base name and extension of an exported file from its original name.
+/// The name's extension stays as is (uppercase too, `IMG_0001.JPG`) if it
+/// is clean; otherwise the last part of the name stays in the base name and
+/// the catalog extension is used, lowercased (see `safe_ext`).
 fn export_stem_and_ext(name: &str, catalog_ext: &str) -> (String, String) {
     let p = Path::new(name);
     let ext = p
@@ -420,33 +429,60 @@ fn export_stem_and_ext(name: &str, catalog_ext: &str) -> (String, String) {
     }
 }
 
-/// Suffisso del nome della versione modificata: " (modificata).<ext>".
+/// Name suffix of the edited version: " (edited).<ext>".
 fn edited_suffix(ext: &str) -> String {
     format!(" ({}).{ext}", tr!(EditedSuffix))
 }
 
-/// Versione modificata da esportare accanto all'originale.
+/// Edited version to export next to the original.
 enum EditedOut {
-    /// Render già pronta (Apple Foto): il file così com'è.
+    /// Ready-made render (Apple Photos): the file as is.
     Blob { hash: String, ext: String },
-    /// Regolazioni dell'app da applicare: JPEG.
+    /// Decoded and written in the output format, with the app's adjustments.
     Render,
 }
 
-/// Cosa scrivere per un elemento, con i nomi già scelti.
+/// The main file of an item.
+enum MainOut {
+    /// The original, bit-for-bit identical.
+    Original,
+    /// The render made in Apple Photos, as is.
+    EditedBlob { hash: String },
+    /// Decoded and written in the output format; `edited`: the edited
+    /// version (Apple Photos render and app adjustments), else the original.
+    Render { edited: bool },
+}
+
+/// What to write for an item, with the names already chosen.
 struct Plan {
     a: AssetDetail,
     dir: PathBuf,
     base: String,
     out_ext: String,
-    convert: bool,
+    main: MainOut,
     adj: Option<Adjustments>,
-    /// Video Live con la sua estensione (già ripulita).
+    /// Live video with its extension (already cleaned).
     live: Option<(AssetDetail, String)>,
     edited: Option<EditedOut>,
 }
 
-/// Prima fase (in sequenza): cartella e nomi liberi di un elemento.
+/// Format of the decoded files: the chosen one, JPEG when "original" is
+/// asked but there are edits to render.
+fn render_format(o: &ExportOptions) -> Format {
+    match o.format {
+        Format::Original => Format::Jpeg,
+        f => f,
+    }
+}
+
+fn format_ext(f: Format) -> &'static str {
+    match f {
+        Format::Png => "png",
+        _ => "jpg",
+    }
+}
+
+/// First phase (sequential): folder and free names of an item.
 fn plan_one(
     lib: &Library,
     id: i64,
@@ -464,12 +500,27 @@ fn plan_one(
     let (stem, orig_ext) = export_stem_and_ext(name, &a.ext);
     let adj = a.adjustments.as_deref().and_then(Adjustments::parse);
     let video = a.kind == "video";
-    // Si converte solo se richiesto (formato) o se ci sono modifiche da applicare.
-    let convert = !video && (o.format != Format::Original || (o.apply_edits && adj.is_some()));
-    let out_ext = match (convert, o.format) {
-        (false, _) => orig_ext.clone(),
-        (true, Format::Png) => "png".into(),
-        (true, _) => "jpg".into(),
+    let apple = match (&a.edited_hash, &a.edited_ext) {
+        (Some(h), Some(e)) => Some((h.clone(), safe_ext(e, "jpg"))),
+        _ => None,
+    };
+    // Edits that can be applied: videos only have the Apple Photos render.
+    let has_edits = (adj.is_some() && !video) || apple.is_some();
+    let render_ext = format_ext(render_format(o));
+    // An Apple Photos render is copied as is when no decoding is needed:
+    // a video, or original format with no app adjustment on top.
+    let apple_as_is = apple
+        .as_ref()
+        .filter(|_| video || (o.format == Format::Original && adj.is_none()));
+    let (main, out_ext) = if o.version == Version::Edited && has_edits {
+        match apple_as_is {
+            Some((h, e)) => (MainOut::EditedBlob { hash: h.clone() }, e.clone()),
+            None => (MainOut::Render { edited: true }, render_ext.into()),
+        }
+    } else if video || o.format == Format::Original {
+        (MainOut::Original, orig_ext.clone())
+    } else {
+        (MainOut::Render { edited: false }, render_ext.into())
     };
     let live = match (o.live_video, a.live_video_id) {
         (true, Some(v)) => {
@@ -479,19 +530,15 @@ fn plan_one(
         }
         _ => None,
     };
-    // La versione modificata a parte serve solo se il file principale è
-    // l'originale (convertendo con le modifiche sono già dentro).
-    let edited = if !o.edited_copy || convert {
+    let edited = if o.version != Version::Both || !has_edits {
         None
-    } else if adj.is_some() && !video {
-        Some(EditedOut::Render)
     } else {
-        match (&a.edited_hash, &a.edited_ext) {
-            (Some(h), Some(e)) => Some(EditedOut::Blob {
+        match apple_as_is {
+            Some((h, e)) => Some(EditedOut::Blob {
                 hash: h.clone(),
-                ext: safe_ext(e, "jpg"),
+                ext: e.clone(),
             }),
-            _ => None,
+            None => Some(EditedOut::Render),
         }
     };
     let mut suffixes = vec![format!(".{out_ext}")];
@@ -499,7 +546,7 @@ fn plan_one(
         suffixes.push(format!(".{ext}"));
     }
     match &edited {
-        Some(EditedOut::Render) => suffixes.push(edited_suffix("jpg")),
+        Some(EditedOut::Render) => suffixes.push(edited_suffix(render_ext)),
         Some(EditedOut::Blob { ext, .. }) => suffixes.push(edited_suffix(ext)),
         None => {}
     }
@@ -509,44 +556,64 @@ fn plan_one(
         dir,
         base,
         out_ext,
-        convert,
+        main,
         adj,
         live,
         edited,
     })
 }
 
-/// Seconda fase (in parallelo): scrive i file di un elemento.
+/// Decodes an item: the edited version (Apple Photos render, then the app's
+/// adjustments) or the untouched original; resized only for a converted
+/// export.
+fn render(
+    lib: &Library,
+    a: &AssetDetail,
+    adj: Option<&Adjustments>,
+    edited: bool,
+    o: &ExportOptions,
+) -> Result<DynamicImage> {
+    let mut img = if edited {
+        lib.full_image(a)?
+    } else {
+        lib.original_image(a)?
+    };
+    if let Some(adj) = adj.filter(|_| edited) {
+        img = DynamicImage::ImageRgb8(edits::apply(&img, adj));
+    }
+    if o.format != Format::Original {
+        if let Some(max) = o.max_side.filter(|&m| m > 0) {
+            if img.width().max(img.height()) > max {
+                img = img.resize(max, max, image::imageops::FilterType::Lanczos3);
+            }
+        }
+    }
+    Ok(img)
+}
+
+/// Second phase (parallel): writes the files of an item.
 fn write_one(lib: &Library, plan: &Plan, o: &ExportOptions) -> Result<()> {
     let Plan {
         a,
         dir,
         base,
         out_ext,
-        convert,
+        main,
         adj,
         live,
         edited,
     } = plan;
     std::fs::create_dir_all(dir)?;
     let target = dir.join(format!("{base}.{out_ext}"));
+    let fmt = render_format(o);
 
-    if *convert {
-        let mut img = lib.full_image(a)?;
-        if let Some(adj) = adj
-            .as_ref()
-            .filter(|_| o.apply_edits || o.format != Format::Original)
-        {
-            img = DynamicImage::ImageRgb8(edits::apply(&img, adj));
+    match main {
+        MainOut::Original => lib.export_blob(a, &target)?,
+        MainOut::EditedBlob { hash } => lib.export_hash(hash, &a.filename, &target)?,
+        MainOut::Render { edited } => {
+            let img = render(lib, a, adj.as_ref(), *edited, o)?;
+            write_image(&img, &target, fmt, o.quality)?;
         }
-        if let Some(max) = o.max_side.filter(|&m| m > 0) {
-            if img.width().max(img.height()) > max {
-                img = img.resize(max, max, image::imageops::FilterType::Lanczos3);
-            }
-        }
-        write_image(&img, &target, o.format, o.quality)?;
-    } else {
-        lib.export_blob(a, &target)?;
     }
     let mut written = vec![target.clone()];
     if let Some((v, ext)) = live {
@@ -556,12 +623,9 @@ fn write_one(lib: &Library, plan: &Plan, o: &ExportOptions) -> Result<()> {
     }
     match edited {
         Some(EditedOut::Render) => {
-            let t = dir.join(format!("{base}{}", edited_suffix("jpg")));
-            let mut img = lib.full_image(a)?;
-            if let Some(adj) = adj {
-                img = DynamicImage::ImageRgb8(edits::apply(&img, adj));
-            }
-            write_image(&img, &t, Format::Jpeg, o.quality)?;
+            let t = dir.join(format!("{base}{}", edited_suffix(format_ext(fmt))));
+            let img = render(lib, a, adj.as_ref(), true, o)?;
+            write_image(&img, &t, fmt, o.quality)?;
             written.push(t);
         }
         Some(EditedOut::Blob { hash, ext }) => {
@@ -574,7 +638,7 @@ fn write_one(lib: &Library, plan: &Plan, o: &ExportOptions) -> Result<()> {
     if o.xmp {
         let albums = lib.reader().albums_of(a.id)?;
         let x = dir.join(format!("{base}.xmp"));
-        // Mai sopra un file esistente.
+        // Never over an existing file.
         std::io::Write::write_all(
             &mut std::fs::OpenOptions::new()
                 .write(true)
@@ -613,8 +677,8 @@ fn write_image(img: &DynamicImage, target: &Path, f: Format, quality: u8) -> Res
     Ok(())
 }
 
-/// Istante dello scatto: la data del catalogo è ora locale "ingenua"; con il
-/// fuso noto si converte esattamente, altrimenti col fuso di questo computer.
+/// Capture instant: the catalog date is "naive" local time; with a known
+/// time zone it is converted exactly, otherwise with this computer's zone.
 fn shot_time(a: &AssetDetail) -> std::time::SystemTime {
     use chrono::TimeZone;
     let utc = match a.tz_offset {
@@ -627,9 +691,9 @@ fn shot_time(a: &AssetDetail) -> std::time::SystemTime {
     std::time::UNIX_EPOCH + std::time::Duration::from_secs(utc.max(0) as u64)
 }
 
-/// Testo per l'XML: caratteri speciali come entità, caratteri di controllo
-/// (non ammessi in XML 1.0, rendono il file illeggibile) tolti; restano a
-/// capo e tabulazioni.
+/// Text for XML: special characters as entities, control characters (not
+/// allowed in XML 1.0, they make the file unreadable) removed; newlines and
+/// tabs stay.
 fn esc(s: &str) -> String {
     s.chars()
         .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
@@ -640,7 +704,7 @@ fn esc(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
-/// Coordinata GPS in formato XMP: "45,27.852N".
+/// GPS coordinate in XMP format: "45,27.852N".
 fn xmp_coord(v: f64, pos: char, neg: char) -> String {
     let a = v.abs();
     let deg = a.trunc();
@@ -652,7 +716,7 @@ fn xmp_coord(v: f64, pos: char, neg: char) -> String {
     )
 }
 
-/// Sidecar XMP leggibile da Lightroom, darktable, digiKam e simili.
+/// XMP sidecar readable by Lightroom, darktable, digiKam and the like.
 pub fn xmp(a: &AssetDetail, albums: &[String]) -> String {
     let date = chrono::DateTime::from_timestamp(a.taken_at, 0)
         .unwrap_or_default()
@@ -735,23 +799,23 @@ mod tests {
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
         std::fs::write(dir.path().join("a.jpg"), b"x").unwrap();
         assert_eq!(free_base(dir.path(), "a", &s(&[".jpg"]), &r), "a (1)");
-        // Prenotato ma non ancora scritto: non si riusa.
+        // Reserved but not yet written: not reused.
         assert_eq!(free_base(dir.path(), "a", &s(&[".jpg"]), &r), "a (2)");
-        // Con un'altra estensione il nome di base è libero; poi è prenotato
-        // (anche tramite il suo sidecar XMP).
+        // With another extension the base name is free; then it is reserved
+        // (also through its XMP sidecar).
         assert_eq!(free_base(dir.path(), "a", &s(&[".mov"]), &r), "a");
         assert_eq!(free_base(dir.path(), "a", &s(&[".png"]), &r), "a (3)");
         assert_eq!(free_base(dir.path(), "b", &s(&[".jpg", ".mov"]), &r), "b");
-        // Anche il nome della versione modificata conta.
+        // The edited version's name counts too.
         std::fs::write(dir.path().join("c (edited).jpg"), b"x").unwrap();
         assert_eq!(
             free_base(dir.path(), "c", &s(&[".jpg", " (edited).jpg"]), &r),
             "c (1)"
         );
-        // Maiuscole e minuscole: lo stesso nome, anche su file system che le distinguono.
+        // Upper and lower case: the same name, even on case-sensitive file systems.
         assert_eq!(free_base(dir.path(), "D", &s(&[".JPG"]), &r), "D");
         assert_eq!(free_base(dir.path(), "d", &s(&[".jpg"]), &r), "d (1)");
-        // Molti omonimi: ognuno prende il successivo, senza riprovare gli altri.
+        // Many same-name files: each takes the next one, without retrying the others.
         for i in 0..2000 {
             let b = free_base(dir.path(), "e", &s(&[".jpg"]), &r);
             assert_eq!(
@@ -771,7 +835,7 @@ mod tests {
         );
     }
 
-    /// Estensioni dal catalogo (manomesso o rovinato): mai percorsi.
+    /// Extensions from the catalog (tampered with or corrupted): never paths.
     #[test]
     fn hostile_extensions_never_leave_the_folder() {
         for (bad, fb) in [
@@ -794,9 +858,9 @@ mod tests {
         let f = export_stem_and_ext;
         assert_eq!(f("IMG_0001.JPG", "jpg"), ("IMG_0001".into(), "JPG".into()));
         assert_eq!(f("a.heic", "heic"), ("a".into(), "heic".into()));
-        // Ultima parte non pulita: resta nel nome, estensione dal catalogo.
-        assert_eq!(f("foto.jp g", "JPG"), ("foto.jp g".into(), "jpg".into()));
-        assert_eq!(f("senza", "PNG"), ("senza".into(), "png".into()));
+        // Last part not clean: stays in the name, extension from the catalog.
+        assert_eq!(f("photo.jp g", "JPG"), ("photo.jp g".into(), "jpg".into()));
+        assert_eq!(f("noext", "PNG"), ("noext".into(), "png".into()));
         assert_eq!(
             f("x.verylongext1", "../x"),
             ("x.verylongext1".into(), "bin".into())
@@ -813,7 +877,7 @@ mod tests {
             ("LPT9.tar.gz", "_LPT9.tar.gz"),
             ("COM¹", "_COM¹"),
             ("aux ", "_aux"),
-            ("Vacanze. . ", "Vacanze"),
+            ("Holiday. . ", "Holiday"),
             ("COM0", "_COM0"),
             ("lpt0", "_lpt0"),
             ("CONIN$", "_CONIN$"),
@@ -824,7 +888,7 @@ mod tests {
         ] {
             assert_eq!(safe(bad), want, "{bad:?}");
         }
-        // Lungo: tagliato tra un carattere e l'altro, mai oltre il massimo.
+        // Long: cut between one character and the next, never past the maximum.
         let long = "è".repeat(300);
         let s = safe(&long);
         assert!(s.len() <= SAFE_NAME_MAX && s.len() >= SAFE_NAME_MAX - 1);

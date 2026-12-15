@@ -1,8 +1,8 @@
-//! Misura i tempi di un giro di copia di sicurezza su una libreria sintetica:
-//! `cargo run --release -p photobackup --example bench -- <cartella di lavoro> [originali] [byte]`
-//! Crea `<cartella>/Bench.photoapp` con originali casuali (codec raw) e copia
-//! in `<cartella>/Disco`. Primo giro completo, secondo senza modifiche, terzo
-//! con un originale nuovo. La cartella va cancellata a mano dopo.
+//! Times a backup round on a synthetic library:
+//! `cargo run --release -p photobackup --example bench -- <work folder> [originals] [bytes]`
+//! Creates `<folder>/Bench.photoapp` with random originals (raw codec) and
+//! backs up into `<folder>/Disco`. First round full, second with no changes,
+//! third with one new original. Delete the folder by hand afterwards.
 use photobackup::{FsRemote, Options, State};
 use photocore::Library;
 use std::path::PathBuf;
@@ -14,8 +14,8 @@ fn add_blobs(lib: &Library, from: usize, n: usize, size: usize) -> anyhow::Resul
     db.execute_raw("BEGIN")?;
     for i in from..from + n {
         let mut data = vec![0u8; size];
-        // Contenuto diverso per ogni originale (non comprimibile per davvero
-        // non serve: il codec è raw).
+        // Different content for each original (truly incompressible data is
+        // not needed: the codec is raw).
         for (k, b) in data.iter_mut().enumerate() {
             *b = ((i * 2654435761 + k * 40503) >> 7) as u8;
         }
@@ -36,7 +36,7 @@ fn add_blobs(lib: &Library, from: usize, n: usize, size: usize) -> anyhow::Resul
 
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
-    let work = PathBuf::from(args.get(1).expect("cartella di lavoro"));
+    let work = PathBuf::from(args.get(1).expect("work folder"));
     let n: usize = args.get(2).map(|s| s.parse().unwrap()).unwrap_or(20_000);
     let size: usize = args.get(3).map(|s| s.parse().unwrap()).unwrap_or(4096);
     let disk = work.join("Disco");
@@ -44,7 +44,10 @@ fn main() -> anyhow::Result<()> {
     let lib = Library::open(work.join("Bench.photoapp"))?;
     let t = Instant::now();
     add_blobs(&lib, 0, n, size)?;
-    println!("libreria sintetica: {n} originali da {size} byte in {:.1?}", t.elapsed());
+    println!(
+        "synthetic library: {n} originals of {size} bytes in {:.1?}",
+        t.elapsed()
+    );
     let state = State::open(&lib.root)?;
     let cfg = serde_json::json!({ "path": disk.join("Bench.photoapp") });
     let dest = state.add_destination("folder", "Disco", &cfg, false)?;
@@ -53,12 +56,20 @@ fn main() -> anyhow::Result<()> {
     let go = |label: &str| -> anyhow::Result<()> {
         let t = Instant::now();
         let mut phases: Vec<(String, Instant)> = vec![];
-        let out = photobackup::run(&lib, &state, &dest, &remote, Options::default(), &cancel, &mut |p| {
-            let ph = format!("{:?}", p.phase);
-            if phases.last().map(|(x, _)| x != &ph).unwrap_or(true) {
-                phases.push((ph, Instant::now()));
-            }
-        })?;
+        let out = photobackup::run(
+            &lib,
+            &state,
+            &dest,
+            &remote,
+            Options::default(),
+            &cancel,
+            &mut |p| {
+                let ph = format!("{:?}", p.phase);
+                if phases.last().map(|(x, _)| x != &ph).unwrap_or(true) {
+                    phases.push((ph, Instant::now()));
+                }
+            },
+        )?;
         let total = t.elapsed();
         let mut line = String::new();
         for (i, (ph, at)) in phases.iter().enumerate() {
@@ -66,17 +77,19 @@ fn main() -> anyhow::Result<()> {
             line.push_str(&format!("{ph} {:.2?}  ", end - *at));
         }
         let rep = match out {
-            photobackup::Outcome::Complete(r) => format!("copiati {} adottati {}", r.uploaded, r.adopted),
+            photobackup::Outcome::Complete(r) => {
+                format!("uploaded {} adopted {}", r.uploaded, r.adopted)
+            }
             o => format!("{o:?}"),
         };
         println!("{label}: {total:.2?}  ({rep})  {line}");
         Ok(())
     };
-    go("primo giro")?;
-    go("secondo giro, nessuna modifica")?;
+    go("first round")?;
+    go("second round, no changes")?;
     add_blobs(&lib, n, 1, size)?;
-    go("terzo giro, 1 originale nuovo")?;
+    go("third round, 1 new original")?;
     state.forget_all(&dest.id)?;
-    go("stato perso, adozione")?;
+    go("state lost, adoption")?;
     Ok(())
 }

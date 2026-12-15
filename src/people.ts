@@ -1,17 +1,18 @@
-// Vista Persone: elenco dei volti riconosciuti, attivazione del
-// riconoscimento e menu della persona (nome, unione, nascondi).
+// People view: list of recognized faces, enabling recognition and the
+// person menu (name, merge, hide).
 import { api, h, media, type FacesStatus, type Person } from "./api";
 import { dialog } from "./dialog";
 import { errorText } from "./errors";
 import { t } from "./i18n";
 import { menu, type MenuEntry } from "./menu";
 import type { View } from "./view";
+import { noop } from "./util";
 
-/** Ciò che la vista usa dell'app. */
+/** What the view uses from the app. */
 interface PeopleHost {
   readonly content: HTMLElement;
   readonly view: View;
-  /** Cambia la vista attuale senza ricaricarla. */
+  /** Changes the current view without reloading it. */
   setView(v: View): void;
   go(v: View): Promise<void>;
   act(fn: () => Promise<unknown>): Promise<void>;
@@ -31,12 +32,12 @@ export class People {
     return this.persons.find((p) => p.id === id)?.name;
   }
 
-  /** Durante l'analisi: al massimo un aggiornamento ogni 3 secondi. */
+  /** During analysis: at most one refresh every 3 seconds. */
   throttled() {
     if (this.timer) return;
     this.timer = window.setTimeout(() => {
       this.timer = 0;
-      if (this.host.view.kind === "people") this.show().catch(() => {});
+      if (this.host.view.kind === "people") this.show().catch(noop);
     }, 3000);
   }
 
@@ -44,7 +45,7 @@ export class People {
     this.persons = await api.persons().catch(() => this.persons);
   }
 
-  /** Elenco delle persone, oppure la spiegazione per attivare il riconoscimento. */
+  /** List of people, or the explanation to enable recognition. */
   async show() {
     const host = this.host;
     const view = host.view;
@@ -56,16 +57,16 @@ export class People {
       host.content.replaceChildren(this.intro(status));
       return;
     }
-    // Aggiornamento per chiave: durante l'analisi le persone cambiano di
-    // continuo, ma le schede esistenti (e le loro immagini) restano.
+    // Keyed update: during analysis people change continuously, but the
+    // existing tiles (and their images) stay.
     let people = host.content.querySelector<HTMLElement>(":scope > .people");
     if (!people) {
       this.tiles.clear();
       const head = h("div", { class: "people-head" }, h("span", { class: "people-progress muted" }),
         h("button", { class: "link", onclick: async () => {
           if (!(await dialog.confirm(t("people.disableQ"), t("people.disableMsg"), t("people.disableOk")))) return;
-          await api.facesEnable(false).catch((e) => dialog.alert(t("common.opFailed"), errorText(e)));
-          this.show().catch(() => {});
+          await api.facesEnable(false).catch((e) => dialog.fail(t("common.opFailed"), e));
+          this.show().catch(noop);
         } }, t("people.disable")));
       people = h("div", { class: "people" }, head, h("div", { class: "people-body" }));
       host.content.replaceChildren(people);
@@ -96,7 +97,7 @@ export class People {
         this.tiles.set(p.id, (tile = tl));
       }
       tile.p = p;
-      // Confronto sull'indirizzo: cambia anche quando si rinnova la cache.
+      // Compare by URL: it also changes when the cache is renewed.
       const src = media.face(p.face);
       if (tile.src !== src) { tile.src = src; tile.img.src = src; }
       const label = p.name ?? t("common.unnamed");
@@ -142,7 +143,7 @@ export class People {
         try {
           const id = await api.namePerson(p.id, n.trim() || null);
           if (host.view.kind === "person" && id !== p.id) host.setView({ kind: "person", id });
-        } catch (err) { void dialog.alert(t("common.opFailed"), errorText(err)); }
+        } catch (err) { void dialog.fail(t("common.opFailed"), err); }
         await this.reload();
         void host.go(host.view);
       }],

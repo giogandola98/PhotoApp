@@ -1,11 +1,10 @@
-//! Traduzione dei testi per l'utente prodotti in Rust (errori mostrati
-//! nell'interfaccia, fasi dell'import, registro dell'import, menu nativo di
-//! macOS).
+//! Translation of the user-facing texts produced in Rust (errors shown in
+//! the UI, import phases, import log, native macOS menu).
 //!
-//! La lingua si sceglie una volta all'avvio dalle preferenze del sistema
-//! (vedi `set_lang`); fino ad allora, e fuori dall'app (CLI, test), è
-//! l'inglese. Ogni chiave ha un testo per ogni lingua: le righe della tabella
-//! sono array di lunghezza fissa, quindi una traduzione mancante non compila.
+//! The language is chosen once at startup from the system preferences (see
+//! `set_lang`); until then, and outside the app (CLI, tests), it is English.
+//! Every key has a text for every language: the table rows are fixed-length
+//! arrays, so a missing translation does not compile.
 //!
 //! ```ignore
 //! tr!(NoLibraryOpen)                    // -> &'static str
@@ -15,7 +14,7 @@
 use std::fmt::{Display, Write as _};
 use std::sync::atomic::{AtomicU8, Ordering};
 
-/// Lingue supportate, nell'ordine delle colonne della tabella.
+/// Supported languages, in the order of the table columns.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Lang {
@@ -43,13 +42,13 @@ impl Lang {
         Lang::Ru,
     ];
 
-    /// Codice ISO 639-1 ("en", "it", …).
+    /// ISO 639-1 code ("en", "it", …).
     pub fn code(self) -> &'static str {
         ["en", "it", "fr", "de", "es", "pt", "uk", "ru"][self as usize]
     }
 
-    /// Lingua di un tag di localizzazione come "it-IT", "pt_BR.UTF-8" o "uk":
-    /// conta solo il primo sottotag. `None` se non è supportata.
+    /// Language of a locale tag such as "it-IT", "pt_BR.UTF-8" or "uk": only
+    /// the first subtag counts. `None` if it is not supported.
     pub fn from_tag(tag: &str) -> Option<Lang> {
         let primary = tag.split(['-', '_', '.', '@']).next()?.trim();
         Lang::ALL
@@ -57,9 +56,9 @@ impl Lang {
             .find(|l| primary.eq_ignore_ascii_case(l.code()))
     }
 
-    /// Prima lingua supportata in un elenco di preferenze (la preferita per
-    /// prima), come fa macOS stesso per scegliere la localizzazione dell'app;
-    /// l'inglese se nessuna è supportata.
+    /// First supported language in a preference list (the preferred one
+    /// first), as macOS itself does to choose the app's localization;
+    /// English if none is supported.
     pub fn pick<S: AsRef<str>>(tags: impl IntoIterator<Item = S>) -> Lang {
         tags.into_iter()
             .find_map(|t| Lang::from_tag(t.as_ref()))
@@ -69,12 +68,12 @@ impl Lang {
 
 static LANG: AtomicU8 = AtomicU8::new(Lang::En as u8);
 
-/// Imposta la lingua dei testi (una volta, all'avvio).
+/// Sets the language of the texts (once, at startup).
 pub fn set_lang(lang: Lang) {
     LANG.store(lang as u8, Ordering::Relaxed);
 }
 
-/// Lingua attuale.
+/// Current language.
 pub fn lang() -> Lang {
     Lang::ALL
         .get(LANG.load(Ordering::Relaxed) as usize)
@@ -82,17 +81,17 @@ pub fn lang() -> Lang {
         .unwrap_or(Lang::En)
 }
 
-/// Testo di una chiave nella lingua attuale.
+/// Text of a key in the current language.
 pub fn tr(key: Key) -> &'static str {
     tr_in(key, lang())
 }
 
-/// Testo di una chiave in una lingua data.
+/// Text of a key in a given language.
 pub fn tr_in(key: Key, lang: Lang) -> &'static str {
     TABLE[key as usize][lang as usize]
 }
 
-/// Testo di una chiave con i segnaposto `{name}` riempiti.
+/// Text of a key with the `{name}` placeholders filled in.
 pub fn fill(key: Key, args: &[(&str, &dyn Display)]) -> String {
     fill_template(tr(key), args)
 }
@@ -124,8 +123,8 @@ fn fill_template(t: &str, args: &[(&str, &dyn Display)]) -> String {
     out
 }
 
-/// Dimensione per un messaggio: "3.2 GB" / "850 MB" (con la virgola
-/// decimale dove la lingua la usa).
+/// Size for a message: "3.2 GB" / "850 MB" (with a decimal comma where
+/// the language uses it).
 pub fn fmt_bytes(n: u64) -> String {
     const MB: f64 = 1024.0 * 1024.0;
     let (v, unit) = if n as f64 >= 1024.0 * MB {
@@ -142,8 +141,8 @@ pub fn fmt_bytes(n: u64) -> String {
     format!("{s}\u{a0}{}", tr(unit))
 }
 
-/// `tr!(Key)` dà il testo (`&'static str`); `tr!(Key, name = value, …)` dà
-/// una `String` con i segnaposto `{name}` riempiti.
+/// `tr!(Key)` gives the text (`&'static str`); `tr!(Key, name = value, …)`
+/// gives a `String` with the `{name}` placeholders filled in.
 #[macro_export]
 macro_rules! tr {
     ($key:ident) => {
@@ -159,7 +158,7 @@ macro_rules! tr {
 
 macro_rules! table {
     ($($key:ident => [$($text:expr),* $(,)?],)*) => {
-        /// Testi traducibili. Colonne: en, it, fr, de, es, pt, uk, ru.
+        /// Translatable texts. Columns: en, it, fr, de, es, pt, uk, ru.
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub enum Key {
             $($key,)*
@@ -174,7 +173,7 @@ macro_rules! table {
 }
 
 table! {
-    // ---- Barra dei menu di macOS (le parole di AppKit in ogni lingua) ----
+    // ---- macOS menu bar (AppKit's words in every language) ----
     MenuAbout => ["About PhotoApp", "Informazioni su PhotoApp", "À propos de PhotoApp", "Über PhotoApp", "Acerca de PhotoApp", "Sobre o PhotoApp", "Про PhotoApp", "О приложении PhotoApp"],
     MenuServices => ["Services", "Servizi", "Services", "Dienste", "Servicios", "Serviços", "Служби", "Службы"],
     MenuHide => ["Hide PhotoApp", "Nascondi PhotoApp", "Masquer PhotoApp", "PhotoApp ausblenden", "Ocultar PhotoApp", "Ocultar PhotoApp", "Сховати PhotoApp", "Скрыть PhotoApp"],
@@ -216,6 +215,7 @@ table! {
     BackupRecoveryTitle => ["Save the backup recovery key", "Salva la chiave di recupero della copia", "Enregistrer la clé de récupération de la sauvegarde", "Wiederherstellungsschlüssel der Sicherung speichern", "Guardar la clave de recuperación de la copia", "Salvar a chave de recuperação da cópia", "Зберегти ключ відновлення копії", "Сохранить ключ восстановления копии"],
     BackupRecoveryNotSaved => ["Without saving the recovery key the encrypted backup is not created", "Senza salvare la chiave di recupero la copia cifrata non viene creata", "Sans enregistrer la clé de récupération, la sauvegarde chiffrée n’est pas créée", "Ohne gespeicherten Wiederherstellungsschlüssel wird die verschlüsselte Sicherung nicht angelegt", "Sin guardar la clave de recuperación no se crea la copia cifrada", "Sem salvar a chave de recuperação a cópia criptografada não é criada", "Без збереження ключа відновлення зашифровану копію не буде створено", "Без сохранения ключа восстановления зашифрованная копия не будет создана"],
     BackupKeychainUnavailable => ["The system keychain is not available: the backup password cannot be stored safely", "Il portachiavi del sistema non è disponibile: la password della copia non si può conservare in modo sicuro", "Le trousseau du système n’est pas disponible : le mot de passe de la sauvegarde ne peut pas être conservé en sécurité", "Der Schlüsselbund des Systems ist nicht verfügbar: Das Passwort der Sicherung kann nicht sicher gespeichert werden", "El llavero del sistema no está disponible: la contraseña de la copia no se puede guardar de forma segura", "O chaveiro do sistema não está disponível: a senha da cópia não pode ser guardada com segurança", "Системне сховище ключів недоступне: пароль копії не можна зберегти безпечно", "Системное хранилище ключей недоступно: пароль копии нельзя сохранить безопасно"],
+    EnhanceBusy => ["Automatic enhancement is already running", "Un miglioramento automatico è già in corso", "Une amélioration automatique est déjà en cours", "Eine automatische Verbesserung läuft bereits", "Ya hay una mejora automática en curso", "Já há uma melhoria automática em andamento", "Автоматичне покращення вже триває", "Автоматическое улучшение уже выполняется"],
     RestoreBusy => ["A restore is already in progress", "Un ripristino è già in corso", "Une restauration est déjà en cours", "Eine Wiederherstellung läuft bereits", "Ya hay una restauración en curso", "Já há uma restauração em andamento", "Відновлення вже триває", "Восстановление уже выполняется"],
     BackupS3NeedsHttps => ["The S3 address must start with https:// (http only for a server on the local network, with the option turned on)", "L’indirizzo S3 deve cominciare con https:// (http solo per un server nella rete locale, con l’opzione attiva)", "L’adresse S3 doit commencer par https:// (http uniquement pour un serveur du réseau local, avec l’option activée)", "Die S3-Adresse muss mit https:// beginnen (http nur für einen Server im lokalen Netzwerk, mit aktivierter Option)", "La dirección S3 debe empezar por https:// (http solo para un servidor de la red local, con la opción activada)", "O endereço S3 deve começar com https:// (http apenas para um servidor na rede local, com a opção ativada)", "Адреса S3 має починатися з https:// (http лише для сервера в локальній мережі, з увімкненим параметром)", "Адрес S3 должен начинаться с https:// (http только для сервера в локальной сети, с включённым параметром)"],
     BackupRecoveryUnreadable => ["The recovery key file cannot be read", "Il file della chiave di recupero non si legge", "Le fichier de clé de récupération est illisible", "Die Datei mit dem Wiederherstellungsschlüssel ist nicht lesbar", "No se puede leer el archivo de la clave de recuperación", "Não é possível ler o arquivo da chave de recuperação", "Не вдається прочитати файл ключа відновлення", "Не удаётся прочитать файл ключа восстановления"],
@@ -299,7 +299,7 @@ table! {
     ModelTooLarge => ["{name}: the downloaded file is too large", "{name}: il file scaricato è troppo grande", "{name} : le fichier téléchargé est trop volumineux", "{name}: Die geladene Datei ist zu groß", "{name}: el archivo descargado es demasiado grande", "{name}: o arquivo baixado é grande demais", "{name}: завантажений файл завеликий", "{name}: загруженный файл слишком большой"],
     FaceModelsMissing => ["face models are missing", "modelli dei volti mancanti", "modèles de visages manquants", "Gesichtsmodelle fehlen", "faltan los modelos de caras", "modelos de rostos ausentes", "відсутні моделі облич", "отсутствуют модели лиц"],
 
-    // ---- Motore (photocore) ----
+    // ---- Engine (photocore) ----
     RestoreNotCompleted => [
         "The backup was not restored and the current catalog is unchanged. Close other programs that may be using the library folder (antivirus, backup or sync tools) and try again",
         "Il backup non è stato ripristinato e il catalogo attuale non è cambiato. Chiudi gli altri programmi che potrebbero usare la cartella della libreria (antivirus, backup o sincronizzazione) e riprova",
@@ -361,7 +361,7 @@ table! {
     ],
     PhaseDone => ["Done", "Completato", "Terminé", "Fertig", "Completado", "Concluído", "Завершено", "Завершено"],
     LogSourceApple => ["Apple Photos: {path}", "Apple Foto: {path}", "Photos d’Apple : {path}", "Apple Fotos: {path}", "Fotos de Apple: {path}", "Fotos da Apple: {path}", "Фото Apple: {path}", "Apple «Фото»: {path}"],
-    // Formato chrono della data nel registro dell'import.
+    // chrono format of the date in the import log.
     LogDateFormat => ["%Y-%m-%d %H:%M", "%d/%m/%Y %H:%M", "%d/%m/%Y %H:%M", "%d.%m.%Y %H:%M", "%d/%m/%Y %H:%M", "%d/%m/%Y %H:%M", "%d.%m.%Y %H:%M", "%d.%m.%Y %H:%M"],
     LogHeader => [
         "PhotoApp {version} — import of {date}\nSource: {source}\nNew: {imported}  Already in library: {duplicates}  Restored from the trash: {restored}  Previously deleted: {skipped}  Errors: {failed}  Repaired: {repaired}\n\n",
@@ -386,7 +386,7 @@ table! {
     ],
     CannotMoveHere => ["it can’t be moved here", "non si può spostare qui", "impossible de déplacer ici", "kann nicht hierher bewegt werden", "no se puede mover aquí", "não é possível mover para cá", "сюди не можна перемістити", "сюда нельзя переместить"],
     EmptyName => ["empty name", "nome vuoto", "nom vide", "leerer Name", "nombre vacío", "nome vazio", "порожнє ім’я", "пустое имя"],
-    // Cartella creata da un export per album, per gli elementi in nessun album.
+    // Folder created by an export by album, for items in no album.
     NoAlbumFolder => ["No Album", "Senza album", "Sans album", "Ohne Album", "Sin álbum", "Sem Álbum", "Без альбому", "Без альбома"],
     UnknownCodec => ["unknown codec: {codec}", "codec sconosciuto: {codec}", "codec inconnu : {codec}", "unbekannter Codec: {codec}", "códec desconocido: {codec}", "codec desconhecido: {codec}", "невідомий кодек: {codec}", "неизвестный кодек: {codec}"],
     JxlNoReconstruction => ["the JPEG XL file has no JPEG reconstruction data", "il file JPEG XL non contiene i dati di ricostruzione JPEG", "le fichier JPEG XL ne contient pas les données de reconstruction JPEG", "die JPEG-XL-Datei enthält keine JPEG-Rekonstruktionsdaten", "el archivo JPEG XL no contiene los datos de reconstrucción JPEG", "o arquivo JPEG XL não contém os dados de reconstrução JPEG", "файл JPEG XL не містить даних для відновлення JPEG", "файл JPEG XL не содержит данных для восстановления JPEG"],
@@ -401,6 +401,10 @@ table! {
     InvalidBackup => ["invalid backup", "backup non valido", "sauvegarde non valide", "ungültiges Backup", "copia de seguridad no válida", "backup inválido", "недійсна резервна копія", "недопустимая резервная копия"],
     BackupNotFound => ["backup “{name}” not found", "backup «{name}» non trovato", "sauvegarde « {name} » introuvable", "Backup „{name}“ nicht gefunden", "copia de seguridad «{name}» no encontrada", "backup “{name}” não encontrado", "резервну копію «{name}» не знайдено", "резервная копия «{name}» не найдена"],
     BackupNotCatalog => ["the backup is not a valid catalog", "il backup non è un catalogo valido", "la sauvegarde n’est pas un catalogue valide", "das Backup ist kein gültiger Katalog", "la copia de seguridad no es un catálogo válido", "o backup não é um catálogo válido", "резервна копія не є дійсним каталогом", "резервная копия не является допустимым каталогом"],
+    AdjustmentsUnreadable => ["the saved adjustments can’t be read: they were left as they are", "le regolazioni salvate non si leggono: sono rimaste com’erano", "les réglages enregistrés sont illisibles : ils ont été laissés tels quels", "die gespeicherten Anpassungen sind nicht lesbar: sie bleiben unverändert", "los ajustes guardados no se pueden leer: se han dejado como estaban", "os ajustes salvos não podem ser lidos: foram mantidos como estavam", "збережені налаштування не читаються: їх залишено як були", "сохранённые настройки не читаются: они оставлены как были"],
+    AutoNotMeasurable => ["there is nothing in the photo to measure", "nella foto non c’è niente da misurare", "il n’y a rien à mesurer dans la photo", "im Foto gibt es nichts zu messen", "no hay nada que medir en la foto", "não há nada para medir na foto", "у фото немає чого вимірювати", "на фото нечего измерять"],
+    AdjustmentsBusy => ["the adjustments kept changing during the calculation: try again", "le regolazioni cambiavano durante il calcolo: riprova", "les réglages changeaient pendant le calcul : réessayez", "die Anpassungen haben sich während der Berechnung geändert: erneut versuchen", "los ajustes cambiaban durante el cálculo: inténtalo de nuevo", "os ajustes mudavam durante o cálculo: tente novamente", "налаштування змінювалися під час обчислення: спробуйте ще раз", "настройки менялись во время вычисления: попробуйте ещё раз"],
+    AutoNotForVideo => ["automatic enhancement is for photos, not videos", "il miglioramento automatico è per le foto, non per i video", "l’amélioration automatique concerne les photos, pas les vidéos", "die automatische Verbesserung gilt für Fotos, nicht für Videos", "la mejora automática es para fotos, no para vídeos", "a melhoria automática é para fotos, não para vídeos", "автоматичне покращення — для фото, не для відео", "автоматическое улучшение — для фото, а не для видео"],
     LocationInvalid => ["invalid location: latitude must be between -90 and 90, longitude between -180 and 180", "posizione non valida: la latitudine va da -90 a 90, la longitudine da -180 a 180", "lieu non valide : la latitude doit être comprise entre -90 et 90, la longitude entre -180 et 180", "ungültiger Ort: Breitengrad zwischen -90 und 90, Längengrad zwischen -180 und 180", "ubicación no válida: la latitud debe estar entre -90 y 90 y la longitud entre -180 y 180", "localização inválida: a latitude deve estar entre -90 e 90 e a longitude entre -180 e 180", "недійсне місце: широта має бути від -90 до 90, довгота від -180 до 180", "недопустимое место: широта должна быть от -90 до 90, долгота от -180 до 180"],
     GridIdOutOfRange => ["item id {id} is out of range", "id dell'elemento {id} fuori intervallo", "l’identifiant d’élément {id} est hors limites", "Objekt-ID {id} außerhalb des gültigen Bereichs", "el id del elemento {id} está fuera de rango", "o id do item {id} está fora do intervalo", "ідентифікатор об’єкта {id} поза діапазоном", "идентификатор объекта {id} вне диапазона"],
     AssetNotFound => ["item {id} doesn’t exist", "asset {id} inesistente", "l’élément {id} n’existe pas", "Objekt {id} existiert nicht", "el elemento {id} no existe", "o item {id} não existe", "об’єкт {id} не існує", "объект {id} не существует"],
@@ -410,8 +414,8 @@ table! {
     FaceDetectionModel => ["face detection model", "modello rilevamento volti", "modèle de détection des visages", "Modell zur Gesichtsdetektion", "modelo de detección de caras", "modelo de detecção de rostos", "модель виявлення облич", "модель обнаружения лиц"],
     FaceRecognitionModel => ["face recognition model", "modello riconoscimento volti", "modèle de reconnaissance des visages", "Modell zur Gesichtserkennung", "modelo de reconocimiento de caras", "modelo de reconhecimento de rostos", "модель розпізнавання облич", "модель распознавания лиц"],
 
-    // ---- Spazio libero, cartelle non leggibili, recupero degli orfani,
-    // registro della verifica, blocco della libreria, nomi dei file ----
+    // ---- Free space, unreadable folders, orphan recovery, verification
+    // log, library lock, file names ----
     NotEnoughSpace => [
         "not enough free space on the library’s disk: the import needs about {needed}, but only {free} are free. Free up space or move the library to a larger disk.",
         "spazio libero insufficiente sul disco della libreria: l'import richiede circa {needed}, ma ne restano solo {free}. Libera spazio o sposta la libreria su un disco più grande.",
@@ -442,7 +446,7 @@ table! {
         "{path}: macOS заборонила доступ. Надайте PhotoApp повний доступ до диска (Системні параметри → Приватність і безпека → Повний доступ до диска) і повторіть імпорт.",
         "{path}: macOS запретила доступ. Предоставьте PhotoApp полный доступ к диску (Системные настройки → Конфиденциальность и безопасность → Полный доступ к диску) и повторите импорт.",
     ],
-    // Nome su disco di un file recuperato: "<prefisso>-<hash>.<ext>".
+    // On-disk name of a recovered file: "<prefix>-<hash>.<ext>".
     RecoveredPrefix => ["recovered", "recuperato", "récupéré", "wiederhergestellt", "recuperado", "recuperado", "відновлено", "восстановлено"],
     VerifyLogHeader => [
         "PhotoApp {version} — library verification of {date}\nOriginals checked: {checked}  Damaged: {corrupt}  Unreadable: {unreadable}\n",
@@ -488,9 +492,9 @@ table! {
     ],
     UnitMB => ["MB", "MB", "Mo", "MB", "MB", "MB", "МБ", "МБ"],
     UnitGB => ["GB", "GB", "Go", "GB", "GB", "GB", "ГБ", "ГБ"],
-    // Versione modificata esportata: "<nome> (modificata).jpg".
+    // Exported edited version: "<name> (edited).jpg".
     EditedSuffix => ["edited", "modificata", "modifiée", "bearbeitet", "editada", "editada", "змінено", "изменено"],
-    // Nome di un file esportato il cui nome è vuoto o non valido.
+    // Name of an exported file whose name is empty or invalid.
     PhotoFallbackName => ["photo", "foto", "photo", "Foto", "foto", "foto", "фото", "фото"],
     AppleUnmatched => [
         "{path}: not imported — this file in the Photos library doesn’t belong to any photo or video",
@@ -502,8 +506,8 @@ table! {
         "{path}: не імпортовано — цей файл медіатеки «Фото» не належить жодному фото чи відео",
         "{path}: не импортирован — этот файл медиатеки «Фото» не относится ни к одному фото или видео",
     ],
-    // ---- Indirizzi web, controllo di fine import, backup del catalogo,
-    // dischi senza blocchi, aggiornamenti ----
+    // ---- Web addresses, end-of-import check, catalog backup, disks
+    // without locking, updates ----
     AddressNotAllowed => ["only web addresses (http or https) can be opened", "si possono aprire solo indirizzi web (http o https)", "seules les adresses web (http ou https) peuvent être ouvertes", "nur Webadressen (http oder https) können geöffnet werden", "solo se pueden abrir direcciones web (http o https)", "só é possível abrir endereços web (http ou https)", "можна відкривати лише вебадреси (http або https)", "можно открывать только веб-адреса (http или https)"],
     ImportVerifyFailedNoBackup => [
         "{name}: the copy in the library doesn’t match the imported file (no catalog backup was made before this small import; the recent automatic backup is still available)",
@@ -606,8 +610,8 @@ table! {
         "дочекайтеся завершення імпорту, експорту чи перевірки перед оновленням",
         "дождитесь завершения импорта, экспорта или проверки перед обновлением",
     ],
-    // ---- Backup prima dell'import, esito del controllo finale, catalogo
-    // rovinato ----
+    // ---- Backup before import, result of the final check, damaged
+    // catalog ----
     PhaseBackup => ["Backing up the catalog", "Backup del catalogo", "Sauvegarde du catalogue", "Katalog wird gesichert", "Copia de seguridad del catálogo", "Backup do catálogo", "Резервне копіювання каталогу", "Резервное копирование каталога"],
     ImportWithoutBackup => [
         "No catalog backup was made before this import: {error}. The import went ahead because you chose “Import anyway”.",
@@ -678,7 +682,7 @@ table! {
 mod tests {
     use super::*;
 
-    /// Segnaposto `{name}` di un testo, in ordine.
+    /// `{name}` placeholders of a text, in order.
     fn placeholders(t: &str) -> Vec<&str> {
         let mut v: Vec<&str> = t
             .split('{')
@@ -691,7 +695,7 @@ mod tests {
 
     #[test]
     fn every_language_has_every_key() {
-        // Tante righe quante chiavi (le colonne le controlla il compilatore).
+        // As many rows as keys (the compiler checks the columns).
         assert_eq!(TABLE.len(), Key::ALL.len());
         for &key in Key::ALL {
             let reference = placeholders(tr_in(key, Lang::En));
@@ -726,8 +730,8 @@ mod tests {
 
     #[test]
     fn placeholders_are_filled() {
-        let s = fill_template("{a} e {b} {c} {", &[("a", &1), ("b", &"due")]);
-        assert_eq!(s, "1 e due {c} {");
+        let s = fill_template("{a} and {b} {c} {", &[("a", &1), ("b", &"two")]);
+        assert_eq!(s, "1 and two {c} {");
         assert_eq!(
             tr_in(Key::NoLibraryOpen, Lang::It),
             "Nessuna libreria aperta"

@@ -1,40 +1,42 @@
-//! Un giro di copia di sicurezza verso una destinazione.
+//! One backup round to a destination.
 //!
-//! Formato "specchio" (cartella non cifrata): la destinazione è una libreria
-//! apribile, `<Nome>.photoapp/` con
-//! - `originals/ab/<hash>`: i byte memorizzati, identici a quelli locali;
-//! - `library.db`: catalogo, scritto alla fine di ogni giro che arriva in
-//!   fondo (se il giro non ha copiato tutto, il marcatore lo dice con
-//!   `complete: false` e il catalogo può citare originali non ancora qui);
-//! - `backups/library-<UTC>.db`: un catalogo al giorno (conservazione a scalare);
-//! - `edits/`: copie di lavoro degli editor esterni;
-//! - `photoapp-backup.json`: il marcatore.
+//! "Mirror" format (unencrypted folder): the destination is an openable
+//! library, `<Name>.photoapp/` with
+//! - `originals/ab/<hash>`: the stored bytes, identical to the local ones;
+//! - `library.db`: catalog, written at the end of every round that gets to
+//!   the end (if the round did not copy everything, the marker says so with
+//!   `complete: false` and the catalog may name originals not here yet);
+//! - `backups/library-<UTC>.db`: one catalog a day (tiered retention);
+//! - `edits/`: working copies of external editors;
+//! - `photoapp-backup.json`: the marker.
 //!
-//! Regole di sicurezza:
-//! - si scrive solo in una cartella vuota o con il marcatore di questa
-//!   libreria e di questa installazione (subentrare va chiesto); una copia
-//!   che c'era e non si trova più non si rifà da capo senza conferma (può
-//!   essere un disco non collegato, con al suo posto una cartella vuota);
-//! - ogni originale si verifica prima o durante la copia (un file rovinato
-//!   non va a sostituire nulla) e si rilegge dopo averlo scritto; si
-//!   registra come copiato solo dopo che è durevole sulla destinazione;
-//! - un originale che non è più nella libreria si cancella dalla copia solo
-//!   dopo 30 giorni e se è sparito prima del catalogo conservato più vecchio
-//!   (vedi `apply_deletes`), mai finché il file è ancora sul disco locale, mai in un
-//!   giro con originali rovinati, e mai troppi in una volta senza conferma;
-//! - una volta al giorno si controlla che i file creduti copiati ci siano
-//!   ancora sulla destinazione (con la dimensione giusta).
+//! Safety rules:
+//! - write only into an empty folder or one with the marker of this library
+//!   and this installation (taking over must be asked); a backup that was
+//!   there and can no longer be found is not redone from scratch without
+//!   confirmation (it may be an unplugged disk, with an empty folder in its
+//!   place);
+//! - every original is verified before or during the copy (a damaged file
+//!   replaces nothing) and read back after writing it; it is recorded as
+//!   copied only once it is durable on the destination;
+//! - an original no longer in the library is deleted from the backup only
+//!   after 30 days and if it disappeared before the oldest kept catalog
+//!   (see `apply_deletes`), never while the file is still on the local disk,
+//!   never in a round with damaged originals, and never too many at once
+//!   without confirmation;
+//! - once a day, check that the files believed copied are still on the
+//!   destination (with the right size).
 //!
-//! Lo stesso giro scrive anche il formato repository (S3, cartella
-//! cifrata): vedi [`crate::layout`] per nomi, cifratura e manifesti.
+//! The same round also writes the repository format (S3, encrypted
+//! folder): see [`crate::layout`] for names, encryption and manifests.
 //!
-//! Prestazioni: se il catalogo non è cambiato dall'ultimo giro completo
-//! (vedi `Library::catalog_mark`) non si rifà la sua copia né la si
-//! ricarica; gli originali si rendono durevoli a blocchi (una barriera ogni
-//! [`BATCH_FILES`] file o [`BATCH_BYTES`] byte) invece che uno per uno.
+//! Performance: if the catalog has not changed since the last complete round
+//! (see `Library::catalog_mark`) its copy is not redone nor uploaded again;
+//! originals are made durable in batches (one barrier every [`BATCH_FILES`]
+//! files or [`BATCH_BYTES`] bytes) instead of one by one.
 
 use crate::layout::Layout;
-use crate::remote::{Remote, TEMP_PREFIX};
+use crate::remote::{is_temp_name, Remote};
 use crate::state::{now, Destination, Done, RunEnd, State};
 use anyhow::{bail, Context, Result};
 use photocore::store::{is_valid_hash, Codec, Damage};
@@ -45,36 +47,35 @@ use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Nome del marcatore nella destinazione (lo stesso che una libreria
-/// riconosce e "stacca" se la copia viene aperta).
+/// Name of the marker on the destination (the same one a library recognizes
+/// and "detaches" if the backup is opened).
 pub const MARKER: &str = photocore::library::BACKUP_MARKER;
-/// Marcatore di una copia aperta come libreria (e quindi staccata).
-const MARKER_DETACHED: &str = photocore::library::BACKUP_MARKER_DETACHED;
-/// Il marcatore si legge da una destinazione non fidata: oltre questa
-/// dimensione non è nostro.
+/// The marker is read from an untrusted destination: beyond this size it is
+/// not ours.
 const MARKER_MAX: u64 = 64 * 1024;
-/// Versione del formato della copia.
+/// Backup format version.
 pub const FORMAT: u32 = 1;
-/// Dopo quanto un originale tolto dalla libreria sparisce anche dalla copia,
-/// e solo quando nessun catalogo conservato in `backups/` può ancora citarlo.
+/// How long before an original removed from the library also disappears
+/// from the backup, and only when no catalog kept in `backups/` can still
+/// name it.
 pub const DELETE_AFTER_SECS: i64 = 30 * 86_400;
-/// Oltre questa quota (o [`MASS_DELETE_MAX`]) di originali spariti in un
-/// solo giro non si segna nulla senza conferma: può essere un catalogo
-/// sbagliato, non migliaia di eliminazioni volute. Sotto [`MASS_DELETE_MIN`]
-/// la conferma non serve mai (librerie piccole).
+/// Beyond this share (or [`MASS_DELETE_MAX`]) of originals gone in a single
+/// round nothing is marked without confirmation: it may be a wrong catalog,
+/// not thousands of intended deletions. Below [`MASS_DELETE_MIN`]
+/// confirmation is never needed (small libraries).
 pub const MASS_DELETE_FRACTION: f64 = 0.05;
 pub const MASS_DELETE_MAX: usize = 500;
 pub const MASS_DELETE_MIN: usize = 5;
-/// Originali scritti tra una barriera di durabilità e l'altra.
+/// Originals written between one durability barrier and the next.
 pub const BATCH_FILES: usize = 256;
 pub const BATCH_BYTES: u64 = 256 << 20;
-/// Ogni quanto si controllano i file presenti sulla destinazione.
+/// How often the files on the destination are checked.
 pub const CHECK_EVERY_SECS: i64 = 86_400;
-/// Un catalogo in `backups/` al massimo ogni tanto (la conservazione ne
-/// tiene comunque uno al giorno).
+/// At most one catalog in `backups/` every so often (retention keeps one a
+/// day anyway).
 pub const SNAPSHOT_EVERY_SECS: i64 = 20 * 3600;
 
-/// Byte letti a ogni passo dalle sorgenti locali.
+/// Bytes read at each step from local sources.
 const CHUNK: usize = 1 << 20;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -84,42 +85,42 @@ pub struct Marker {
     pub library_id: String,
     pub destination_id: String,
     pub writer: String,
-    /// Vero solo dopo un giro che ha copiato tutto: durante un giro, e dopo
-    /// uno che ha lasciato indietro qualcosa, la copia può avere originali
-    /// più nuovi di `library.db` o mancare di qualcuno che il catalogo cita.
+    /// True only after a round that copied everything: during a round, and
+    /// after one that left something behind, the backup may have originals
+    /// newer than `library.db` or lack some that the catalog names.
     pub complete: bool,
     pub updated_at: i64,
     pub app_version: String,
-    /// Cresce a ogni scrittura del marcatore (vedi [`State::marker_seq`]);
-    /// 0 nei marcatori scritti prima che esistesse.
+    /// Grows on every marker write (see [`State::marker_seq`]); 0 in markers
+    /// written before it existed.
     #[serde(default)]
     pub seq: u64,
-    /// Repository: catalogo più recente e impronta BLAKE3 dei suoi byte
-    /// sulla destinazione (il manifesto è autenticato, il catalogo così
-    /// anche).
+    /// Repository: latest catalog and BLAKE3 hash of its bytes on the
+    /// destination (the manifest is authenticated, and so is the catalog
+    /// this way).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub catalog: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub catalog_hash: Option<String>,
-    /// Repository: indice degli oggetti più recente e sua impronta.
+    /// Repository: latest object index and its hash.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index_hash: Option<String>,
-    /// Repository cifrato: MAC del manifesto (vedi `layout`).
+    /// Encrypted repository: MAC of the manifest (see `layout`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mac: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Options {
-    /// L'utente ha confermato di subentrare a un'altra installazione che
-    /// scriveva su questa destinazione.
+    /// The user confirmed taking over from another installation that was
+    /// writing to this destination.
     pub take_over: bool,
-    /// L'utente ha confermato di rifare da capo una copia che non si trova
-    /// più (vedi [`BackupError::Missing`]). Non vale come subentro.
+    /// The user confirmed redoing from scratch a backup that can no longer be
+    /// found (see [`BackupError::Missing`]). Does not count as a take-over.
     pub restart: bool,
-    /// L'utente ha confermato le eliminazioni sospese (troppe in un giro).
+    /// The user confirmed the held deletions (too many in one round).
     pub confirm_deletes: bool,
 }
 
@@ -144,30 +145,30 @@ pub struct Progress {
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Report {
     pub uploaded: u64,
-    /// Originali trovati già identici sulla destinazione (non ricaricati).
+    /// Originals found already identical on the destination (not re-uploaded).
     pub adopted: u64,
     pub bytes: u64,
-    /// Originali rovinati o illeggibili nella libreria: non copiati.
+    /// Damaged or unreadable originals in the library: not copied.
     pub damaged: Vec<String>,
-    /// Originali ancora da copiare (giro interrotto o saltati).
+    /// Originals still to copy (round interrupted or skipped).
     pub remaining: u64,
-    /// File non copiati per un errore locale (lettura, nome non valido):
-    /// si riprovano al prossimo giro.
+    /// Files not copied because of a local error (read, invalid name): they
+    /// are retried on the next round.
     pub failed: u64,
-    /// Oggetti eliminati dalla copia in questo giro.
+    /// Objects deleted from the backup in this round.
     pub deleted: u64,
-    /// Originali spariti dalla libreria in attesa di conferma (troppi).
+    /// Originals gone from the library awaiting confirmation (too many).
     pub held_deletes: u64,
-    /// Giro breve: catalogo non cambiato, niente da copiare.
+    /// Short round: catalog unchanged, nothing to copy.
     pub quick: bool,
-    /// `remaining` è stato contato (il giro è arrivato agli originali, o
-    /// non c'era niente da copiare).
+    /// `remaining` was counted (the round reached the originals, or there
+    /// was nothing to copy).
     #[serde(skip)]
     pub counted: bool,
 }
 
 impl Report {
-    /// Tutto copiato e verificato.
+    /// Everything copied and verified.
     pub fn is_complete(&self) -> bool {
         self.remaining == 0 && self.failed == 0 && self.damaged.is_empty()
     }
@@ -176,51 +177,52 @@ impl Report {
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum Outcome {
-    /// Arrivato in fondo: vedi [`Report::is_complete`].
+    /// Reached the end: see [`Report::is_complete`].
     Complete(Report),
     Cancelled(Report),
-    /// Un'altra installazione (o una copia della libreria) scrive qui.
+    /// Another installation (or a copy of the library) writes here.
     NeedsTakeOver {
         updated_at: i64,
     },
 }
 
-/// Errori che l'interfaccia spiega a parte: il codice (vedi [`BackupError::code`])
-/// è quello che finisce in `last_error` e che l'interfaccia traduce.
+/// Errors the UI explains separately: the code (see [`BackupError::code`])
+/// is what ends up in `last_error` and what the UI translates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackupError {
-    /// Cartella non vuota e senza marcatore: non è una copia di PhotoApp.
+    /// Folder not empty and without a marker: not a PhotoApp backup.
     NotEmpty,
-    /// Marcatore di un'altra libreria.
+    /// Marker of another library.
     OtherLibrary,
-    /// Formato della copia più nuovo di questa versione.
+    /// Backup format newer than this version.
     TooNew,
-    /// Marcatore illeggibile o troppo grande.
+    /// Marker unreadable or too large.
     BadMarker,
-    /// La copia c'era e non si trova più (disco diverso, cartella vuota al
-    /// posto del disco non collegato, copia cancellata): serve conferma.
+    /// The backup was there and can no longer be found (different disk,
+    /// empty folder in place of the unplugged disk, backup deleted):
+    /// confirmation needed.
     Missing,
-    /// La copia è stata aperta come libreria e da allora è a sé.
+    /// The backup was opened as a library and is on its own since then.
     Detached,
-    /// La destinazione non è raggiungibile (disco non collegato, rete).
+    /// The destination is unreachable (disk unplugged, network).
     Unreachable,
-    /// L'identificativo della libreria è cambiato durante il giro.
+    /// The library id changed during the round.
     LibraryChanged,
-    /// La destinazione dichiara una chiave (o l'assenza di cifratura)
-    /// diversa da quella fissata alla configurazione: non si scrive.
+    /// The destination declares a key (or no encryption) different from the
+    /// one pinned in the configuration: nothing is written.
     KeyChanged,
-    /// Destinazione cifrata vuota (svuotata o mai preparata): va
-    /// configurata di nuovo, con la password.
+    /// Empty encrypted destination (emptied or never set up): it must be
+    /// configured again, with the password.
     NeedsSetup,
-    /// Un segreto della destinazione non è nel portachiavi (cancellato, o
-    /// portachiavi non disponibile).
+    /// A destination secret is not in the keychain (deleted, or keychain not
+    /// available).
     SecretMissing,
-    /// Password della copia cifrata sbagliata.
+    /// Wrong password for the encrypted backup.
     WrongPassword,
-    /// Spazio insufficiente nella cartella del ripristino.
+    /// Not enough space in the restore folder.
     NoSpace,
-    /// La copia sulla destinazione non è cifrata, ma lo si aspettava
-    /// (cifratura richiesta, o chiave fissata in locale).
+    /// The backup on the destination is not encrypted, but it was expected
+    /// to be (encryption requested, or key pinned locally).
     NotEncrypted,
 }
 
@@ -252,14 +254,17 @@ impl std::fmt::Display for BackupError {
 }
 impl std::error::Error for BackupError {}
 
-/// L'errore dice che la destinazione non risponde più (disco scollegato,
-/// rete caduta).
+/// The error says the destination no longer responds (disk unplugged,
+/// network down).
 pub fn is_unreachable(e: &anyhow::Error) -> bool {
-    matches!(e.downcast_ref::<BackupError>(), Some(BackupError::Unreachable))
+    matches!(
+        e.downcast_ref::<BackupError>(),
+        Some(BackupError::Unreachable)
+    )
 }
 
-/// Codice per l'interfaccia di un errore del giro: quello di
-/// [`BackupError`] se c'è, altrimenti il testo dell'errore.
+/// UI code for a round error: the [`BackupError`] one if present, otherwise
+/// the error text.
 pub fn error_code(e: &anyhow::Error) -> String {
     match e.downcast_ref::<BackupError>() {
         Some(b) => b.code().to_string(),
@@ -267,32 +272,32 @@ pub fn error_code(e: &anyhow::Error) -> String {
     }
 }
 
-/// Nome nello specchio dell'originale (vedi [`Layout::blob_name`]).
+/// Name of the original in the mirror (see [`Layout::blob_name`]).
 #[cfg(test)]
 fn original_name(hash: &str) -> String {
     format!("originals/{}/{hash}", &hash[..2])
 }
 
-/// Hash dell'originale dal suo nome nella copia.
+/// Hash of the original from its name in the backup.
 fn original_hash(name: &str) -> Option<&str> {
     let h = name.strip_prefix("originals/")?.get(3..)?;
     is_valid_hash(h).then_some(h)
 }
 
-/// Stampo di un originale: se cambia (ricompressione, riparazione) va
-/// ricopiato anche se l'hash è lo stesso.
+/// Stamp of an original: if it changes (recompression, repair) it must be
+/// copied again even if the hash is the same.
 fn original_stamp(codec: &str, stored: u64) -> String {
     format!("{codec}:{stored}")
 }
 
-/// Originale da copiare, dalla copia del catalogo fatta all'inizio del giro.
+/// Original to copy, from the catalog snapshot taken at the start of the round.
 struct Blob {
     hash: String,
     codec: String,
     stored_size: u64,
 }
 
-/// Originali nella copia del catalogo, dai più recenti.
+/// Originals in the catalog snapshot, newest first.
 fn snapshot_blobs(snapshot: &Path) -> Result<Vec<Blob>> {
     let c = rusqlite::Connection::open_with_flags(
         snapshot,
@@ -315,7 +320,7 @@ fn snapshot_blobs(snapshot: &Path) -> Result<Vec<Blob>> {
     let v: Vec<Blob> = v.into_iter().filter(|b| is_valid_hash(&b.hash)).collect();
     if v.len() < all {
         log::warn!(
-            "copia di sicurezza: {} originali con hash non valido nel catalogo, saltati",
+            "backup: {} originals with an invalid hash in the catalog, skipped",
             all - v.len()
         );
     }
@@ -342,8 +347,7 @@ pub(crate) fn read_marker(remote: &dyn Remote) -> Result<Option<Marker>> {
     }
     let mut buf = Vec::new();
     remote.get(MARKER, &mut buf)?;
-    let m: serde_json::Value =
-        serde_json::from_slice(&buf).map_err(|_| BackupError::BadMarker)?;
+    let m: serde_json::Value = serde_json::from_slice(&buf).map_err(|_| BackupError::BadMarker)?;
     if m.get("format").and_then(|f| f.as_u64()).unwrap_or(0) > FORMAT as u64 {
         return Err(BackupError::TooNew.into());
     }
@@ -354,11 +358,13 @@ pub(crate) fn read_marker(remote: &dyn Remote) -> Result<Option<Marker>> {
     Ok(Some(m))
 }
 
-/// Una copia aperta come libreria (marcatore "staccata", anche accanto a
-/// quello vecchio non rinominato) non si tocca più.
+/// A backup opened as a library ("detached" marker, even next to the old
+/// not renamed one) is no longer touched.
 pub(crate) fn ensure_not_detached(remote: &dyn Remote) -> Result<()> {
-    if remote.stat(MARKER_DETACHED)?.is_some() {
-        return Err(BackupError::Detached.into());
+    for m in photocore::library::BACKUP_MARKERS_DETACHED {
+        if remote.stat(m)?.is_some() {
+            return Err(BackupError::Detached.into());
+        }
     }
     Ok(())
 }
@@ -372,16 +378,16 @@ pub(crate) fn write_marker(remote: &dyn Remote, m: &Marker) -> Result<()> {
     Ok(())
 }
 
-/// Sorgente locale di una copia: si ferma se il giro viene annullato (anche
-/// a metà di un file grande) e ricorda se l'errore è suo, cioè della
-/// lettura locale e non della destinazione.
+/// Local source of a copy: stops if the round is cancelled (even halfway
+/// through a large file) and remembers whether the error is its own, i.e.
+/// from the local read and not from the destination.
 struct Source<'a, R> {
     inner: R,
     cancel: &'a AtomicBool,
     failed: bool,
-    /// Byte letti e loro BLAKE3: servono quando sulla destinazione va
-    /// altro (contenuto cifrato) e l'impronta di ciò che si invia non dice
-    /// più se si è letto l'originale giusto.
+    /// Bytes read and their BLAKE3: needed when something else goes to the
+    /// destination (encrypted content) and the hash of what is sent no
+    /// longer tells whether the right original was read.
     read: u64,
     hasher: Option<blake3::Hasher>,
 }
@@ -402,7 +408,7 @@ impl<'a, R: Read> Source<'a, R> {
         self
     }
 
-    /// Byte letti e loro BLAKE3 (solo con [`Source::hashing`]).
+    /// Bytes read and their BLAKE3 (only with [`Source::hashing`]).
     fn plain(&self) -> Option<(u64, String)> {
         let h = self.hasher.as_ref()?;
         Some((self.read, h.finalize().to_hex().to_string()))
@@ -412,7 +418,7 @@ impl<'a, R: Read> Source<'a, R> {
 impl<R: Read> Read for Source<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         if self.cancel.load(Ordering::SeqCst) {
-            return Err(std::io::Error::other("copia annullata"));
+            return Err(std::io::Error::other("backup cancelled"));
         }
         let n = self.inner.read(buf).inspect_err(|_| self.failed = true)?;
         self.read += n as u64;
@@ -423,7 +429,7 @@ impl<R: Read> Read for Source<'_, R> {
     }
 }
 
-/// Copia un file locale sulla destinazione (durevole) e la rilegge.
+/// Copies a local file to the destination (durably) and reads it back.
 fn put_verified(
     remote: &dyn Remote,
     name: &str,
@@ -433,8 +439,8 @@ fn put_verified(
     put_verified_as(remote, &Layout::Mirror, name, src, false, cancel)
 }
 
-/// Come [`put_verified`], con i byte del formato della destinazione
-/// (cifrati se serve, compressi con zstd se `compress`).
+/// Like [`put_verified`], with the bytes in the destination format
+/// (encrypted if needed, zstd-compressed if `compress`).
 fn put_verified_as(
     remote: &dyn Remote,
     layout: &Layout,
@@ -457,18 +463,18 @@ fn put_verified_as(
     Ok((n, sent))
 }
 
-/// Rilegge dalla destinazione ciò che si è appena scritto (o se lo fa
-/// confermare, vedi [`Remote::verify`]).
+/// Reads back from the destination what was just written (or has it
+/// confirmed, see [`Remote::verify`]).
 fn verify_written(remote: &dyn Remote, name: &str, n: u64, sent: &str) -> Result<()> {
     if !remote.verify(name, n, sent)? {
-        // Una copia sbagliata non deve restare al posto di nulla.
+        // A wrong copy must not stay in place of anything.
         let _ = remote.delete(name);
         bail!("{}: {name}", photocore::tr!(BackupVerifyFailed));
     }
     Ok(())
 }
 
-/// Nome dei cataloghi in `backups/` nella copia.
+/// Name of the catalogs in `backups/` in the backup.
 #[cfg(test)]
 fn snapshot_name(t: chrono::DateTime<chrono::Utc>) -> String {
     snapshot_name_as(t, ".db")
@@ -478,15 +484,15 @@ fn snapshot_name_as(t: chrono::DateTime<chrono::Utc>, suffix: &str) -> String {
     format!("library-{}{suffix}", t.format("%Y%m%dT%H%M%SZ"))
 }
 
-/// Data di un catalogo conservato dal suo nome, anche quando iCloud Drive lo
-/// ha tolto dal disco e resta solo il segnaposto `.library-….db.icloud`, e
-/// per i duplicati creati dai conflitti di sincronizzazione (`… 2.db`).
+/// Date of a kept catalog from its name, also when iCloud Drive evicted it
+/// from the disk and only the `.library-….db.icloud` placeholder is left,
+/// and for duplicates created by sync conflicts (`… 2.db`).
 #[cfg(test)]
 fn parse_snapshot_name(n: &str) -> Option<i64> {
     parse_snapshot_as(n, ".db")
 }
 
-/// Come [`parse_snapshot_name`], per l'estensione del formato (vedi
+/// Like [`parse_snapshot_name`], for the format's extension (see
 /// [`Layout::snapshot_suffix`]).
 fn parse_snapshot_as(n: &str, suffix: &str) -> Option<i64> {
     let n = n
@@ -494,7 +500,7 @@ fn parse_snapshot_as(n: &str, suffix: &str) -> Option<i64> {
         .and_then(|p| p.strip_suffix(".icloud"))
         .unwrap_or(n);
     let s = n.strip_prefix("library-")?.strip_suffix(suffix)?;
-    // Duplicato di un conflitto di sincronizzazione (`… 2.db`): stesso giorno.
+    // Duplicate from a sync conflict (`… 2.db`): same day.
     let s = match s.rsplit_once(' ') {
         Some((d, k)) if !k.is_empty() && k.bytes().all(|c| c.is_ascii_digit()) => d,
         _ => s,
@@ -504,8 +510,8 @@ fn parse_snapshot_as(n: &str, suffix: &str) -> Option<i64> {
         .map(|d| d.and_utc().timestamp())
 }
 
-/// Cataloghi da eliminare: si tiene il più recente, uno al giorno per 7
-/// giorni e uno a settimana per 6 settimane (il più recente di ciascuno).
+/// Catalogs to delete: keep the latest, one a day for 7 days and one a week
+/// for 6 weeks (the latest of each).
 #[cfg(test)]
 fn snapshots_to_prune(names: &[String], now: i64) -> Vec<String> {
     snapshots_to_prune_as(names, now, ".db")
@@ -528,7 +534,7 @@ fn snapshots_to_prune_as(names: &[String], now: i64, suffix: &str) -> Vec<String
         } else {
             None
         };
-        // Il più recente si tiene sempre (e occupa il posto del suo giorno).
+        // The latest is always kept (and takes its day's slot).
         let fresh = bucket.is_some_and(|b| buckets.insert(b));
         if i == 0 || fresh {
             keep.insert(*n);
@@ -541,25 +547,27 @@ fn snapshots_to_prune_as(names: &[String], now: i64, suffix: &str) -> Vec<String
         .collect()
 }
 
-/// Nome che ogni file system accetta, anche exFAT, NTFS e le condivisioni
-/// SMB: niente `< > " | ? *`, nessuna parte che finisce con punto o spazio,
-/// nessun nome riservato di Windows (CON, PRN, AUX, NUL, COM1-9, LPT1-9,
-/// anche con estensione).
+/// Name every file system accepts, including exFAT, NTFS and SMB shares: no
+/// `< > " | ? *`, no part ending with a dot or space, no Windows reserved
+/// name (CON, PRN, AUX, NUL, COM1-9, LPT1-9, even with an extension).
 pub(crate) fn portable_name(name: &str) -> bool {
     name.split('/').all(|p| {
-        let base = p.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+        let base = p
+            .split('.')
+            .next()
+            .unwrap_or("")
+            .trim_end()
+            .to_ascii_uppercase();
         let reserved = matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL")
             || (base.len() == 4
                 && (base.starts_with("COM") || base.starts_with("LPT"))
                 && base.as_bytes()[3].is_ascii_digit());
-        !p.contains(['<', '>', '"', '|', '?', '*'])
-            && !p.ends_with(['.', ' '])
-            && !reserved
+        !p.contains(['<', '>', '"', '|', '?', '*']) && !p.ends_with(['.', ' ']) && !reserved
     })
 }
 
-/// L'errore dice che la destinazione rifiuta il nome (e non disco pieno,
-/// permessi o altro, che restano errori veri).
+/// The error says the destination refuses the name (and not disk full,
+/// permissions or other, which stay real errors).
 pub(crate) fn is_name_refused(e: &anyhow::Error) -> bool {
     e.chain()
         .filter_map(|c| c.downcast_ref::<std::io::Error>())
@@ -580,18 +588,18 @@ pub(crate) fn is_name_refused(e: &anyhow::Error) -> bool {
         })
 }
 
-/// Copie di lavoro degli editor esterni.
+/// Working copies of external editors.
 struct Edits {
-    /// (nome nella copia, percorso, stampo).
+    /// (name in the backup, path, stamp).
     files: Vec<(String, PathBuf, String)>,
-    /// File che non si possono copiare (nome non UTF-8 o con caratteri che
-    /// la copia non accetta, come `:`, o rifiutato dalla destinazione: vedi
-    /// [`portable_name`]). Non rendono la copia incompleta: un
-    /// nome così resterebbe tale per sempre, e il giro non risulterebbe mai
-    /// aggiornato. Restano nel registro e proteggono le eliminazioni.
+    /// Files that cannot be copied (non-UTF-8 name or with characters the
+    /// backup does not accept, like `:`, or refused by the destination: see
+    /// [`portable_name`]). They do not make the backup incomplete: such a
+    /// name would stay so forever, and the round would never be up to date.
+    /// They stay in the registry and protect against deletions.
     skipped: u64,
-    /// Cartelle o file non letti: l'elenco può essere incompleto, e quel
-    /// che manca non va trattato come eliminato.
+    /// Folders or files not read: the list may be incomplete, and what is
+    /// missing must not be treated as deleted.
     partial: bool,
 }
 
@@ -620,10 +628,13 @@ fn edit_files(lib: &Library) -> Edits {
             continue;
         }
         let name = format!("edits/{}", parts.join("/"));
-        // Un nome che la copia non può rappresentare non si accorcia (due
-        // file finirebbero sullo stesso nome): si salta e lo si conta.
+        // A name the backup cannot represent is not shortened (two files
+        // would end up with the same name): skip it and count it.
         if !utf8 || parts.is_empty() || crate::remote::check_rel(&name).is_err() {
-            log::warn!("copia di lavoro con un nome non copiabile: {}", e.display());
+            log::warn!(
+                "working copy with a name that cannot be copied: {}",
+                e.display()
+            );
             out.skipped += 1;
             continue;
         }
@@ -631,18 +642,13 @@ fn edit_files(lib: &Library) -> Edits {
             out.partial = true;
             continue;
         };
-        let mtime = md
-            .modified()
-            .ok()
-            .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
+        let mtime = photocore::mtime_nanos(&md);
         out.files.push((name, e, format!("{}:{mtime}", md.len())));
     }
     out
 }
 
-/// File sotto `root` e se qualche cartella non si è potuta leggere.
+/// Files under `root` and whether some folder could not be read.
 fn walkdir(root: &Path) -> (Vec<PathBuf>, bool) {
     let mut out = Vec::new();
     let mut partial = false;
@@ -672,8 +678,8 @@ fn walkdir(root: &Path) -> (Vec<PathBuf>, bool) {
     (out, partial)
 }
 
-/// Copia temporanea del catalogo per il giro, tolta alla fine in ogni caso
-/// (con gli eventuali file accanto di SQLite).
+/// Temporary catalog snapshot for the round, removed at the end in any case
+/// (with any SQLite side files).
 struct TempSnapshot(PathBuf);
 impl Drop for TempSnapshot {
     fn drop(&mut self) {
@@ -686,8 +692,8 @@ impl Drop for TempSnapshot {
     }
 }
 
-/// Toglie le copie temporanee del catalogo lasciate da un giro interrotto
-/// (app chiusa a forza, corrente mancata) per questa destinazione.
+/// Removes the temporary catalog snapshots left by an interrupted round
+/// (app force-quit, power loss) for this destination.
 fn clean_temp_snapshots(tmp_dir: &Path, dest_id: &str) {
     let Ok(rd) = std::fs::read_dir(tmp_dir) else {
         return;
@@ -696,14 +702,14 @@ fn clean_temp_snapshots(tmp_dir: &Path, dest_id: &str) {
     for e in rd.flatten() {
         if e.file_name().to_string_lossy().starts_with(&prefix) {
             if let Err(err) = std::fs::remove_file(e.path()) {
-                log::warn!("temporaneo della copia non tolto: {err}");
+                log::warn!("backup temporary file not removed: {err}");
             }
         }
     }
 }
 
-/// Originali copiati ma non ancora registrati: diventano "copiati" nello
-/// stato solo dopo la barriera di durabilità della destinazione.
+/// Originals copied but not yet recorded: they become "copied" in the state
+/// only after the destination's durability barrier.
 #[derive(Default)]
 struct Batch {
     items: Vec<Done>,
@@ -732,17 +738,17 @@ impl Batch {
     }
 }
 
-/// Segnaposto di iCloud Drive per un file tolto dal disco:
+/// iCloud Drive placeholder for a file evicted from the disk:
 /// `originals/ab/hash` → `originals/ab/.hash.icloud`.
 fn icloud_placeholder(name: &str) -> Option<String> {
     let (dir, file) = name.rsplit_once('/')?;
     Some(format!("{dir}/.{file}.icloud"))
 }
 
-/// Controllo dei file sulla destinazione: gli originali creduti copiati che
-/// non ci sono più (o hanno un'altra dimensione) si dimenticano, così il
-/// giro li ricopia. Toglie anche i temporanei rimasti da scritture
-/// interrotte. Restituisce quanti originali vanno ricopiati.
+/// Check of the files on the destination: originals believed copied that
+/// are no longer there (or have another size) are forgotten, so the round
+/// copies them again. Also removes temporaries left by interrupted writes.
+/// Returns how many originals must be copied again.
 fn check_destination(
     state: &State,
     dest: &Destination,
@@ -754,25 +760,25 @@ fn check_destination(
     let mut present: HashMap<String, u64> = HashMap::new();
     for i in 0..=255u8 {
         if cancel.load(Ordering::SeqCst) {
-            bail!("copia annullata");
+            bail!("backup cancelled");
         }
         let dir = format!("{}/{i:02x}", layout.blob_root());
         for (n, size) in remote.list(&dir)? {
             let name = format!("{dir}/{n}");
-            if n.starts_with(TEMP_PREFIX) && n.ends_with(".tmp") {
-                // Un nome che la destinazione accetta ma noi no (caratteri
-                // non validi) non deve fermare il controllo.
+            if is_temp_name(&n) {
+                // A name the destination accepts but we do not (invalid
+                // characters) must not stop the check.
                 if let Err(e) = remote.delete(&name) {
-                    log::warn!("file temporaneo non eliminato ({name}): {e:#}");
+                    log::warn!("temporary file not deleted ({name}): {e:#}");
                 }
                 continue;
             }
             present.insert(name, size);
         }
     }
-    // iCloud Drive con "Ottimizza spazio" (macOS fino al 13) sostituisce i
-    // file tolti dal disco con un segnaposto `.<nome>.icloud`: il file è
-    // ancora nel cloud, non va ricaricato.
+    // iCloud Drive with "Optimize storage" (macOS up to 13) replaces files
+    // evicted from the disk with a `.<name>.icloud` placeholder: the file is
+    // still in the cloud, it must not be uploaded again.
     if dest.cloud {
         let held: Vec<(String, u64)> = done
             .iter()
@@ -783,21 +789,22 @@ fn check_destination(
             .collect();
         present.extend(held);
     }
-    // Copie di lavoro: poche, si controllano una per una.
+    // Working copies: few, checked one by one.
     for (n, o) in done.iter().filter(|(n, _)| n.starts_with("edits/")) {
         if cancel.load(Ordering::SeqCst) {
-            bail!("copia annullata");
+            bail!("backup cancelled");
         }
         if let Some(size) = remote.stat(n)? {
             present.insert(n.clone(), size);
         } else if o.missing_since.is_some() {
-            // Già tolta dalla libreria e in attesa di eliminazione: non si
-            // ricopia.
+            // Already removed from the library and awaiting deletion: not
+            // copied again.
             present.insert(n.clone(), o.size);
         }
     }
-    // Un volume di rete staccato a metà elenco fa sembrare vuote le cartelle
-    // rimaste: prima di dimenticare qualcosa, la copia dev'essere ancora lì.
+    // A network volume detached halfway through the listing makes the
+    // remaining folders look empty: before forgetting anything, the backup
+    // must still be there.
     if layout.read_head(remote)?.is_none() {
         return Err(BackupError::Unreachable.into());
     }
@@ -811,7 +818,7 @@ fn check_destination(
         .collect();
     if !gone.is_empty() {
         log::warn!(
-            "copia di sicurezza {}: {} originali non più sulla destinazione, si ricopiano",
+            "backup {}: {} originals no longer on the destination, copying them again",
             dest.name,
             gone.len()
         );
@@ -820,7 +827,7 @@ fn check_destination(
     Ok(gone.len())
 }
 
-/// Esegue un giro di copia verso uno specchio (vedi [`run_with`]).
+/// Runs a backup round to a mirror (see [`run_with`]).
 pub fn run(
     lib: &Library,
     state: &State,
@@ -833,8 +840,8 @@ pub fn run(
     run_with(lib, state, dest, &Layout::Mirror, remote, opts, cancel, on)
 }
 
-/// Esegue un giro di copia nel formato `layout`. L'esito è registrato nello
-/// stato della destinazione (vedi [`RunEnd`]) oltre che restituito.
+/// Runs a backup round in the `layout` format. The outcome is recorded in
+/// the destination state (see [`RunEnd`]) as well as returned.
 #[allow(clippy::too_many_arguments)]
 pub fn run_with(
     lib: &Library,
@@ -846,18 +853,18 @@ pub fn run_with(
     cancel: &AtomicBool,
     on: &mut dyn FnMut(&Progress),
 ) -> Result<Outcome> {
-    // Lo stato più recente della destinazione (chi chiama può averne uno
-    // vecchio): decide il giro breve e il controllo della copia sparita.
+    // The latest destination state (the caller may have an old one): it
+    // decides the short round and the missing-backup check.
     let fresh = state.destination(&dest.id)?;
     let dest = fresh.as_ref().unwrap_or(dest);
     let run_id = state.run_started(&dest.id)?;
     let mut rep = Report::default();
     let res = run_inner(lib, state, dest, layout, remote, opts, cancel, on, &mut rep);
-    // Un errore dovuto all'annullamento (anche a metà di un file) è un
-    // annullamento.
+    // An error caused by cancellation (even halfway through a file) is a
+    // cancellation.
     let res = match res {
         Err(e) if cancel.load(Ordering::SeqCst) => {
-            log::info!("copia di sicurezza {}: annullata ({e:#})", dest.name);
+            log::info!("backup {}: cancelled ({e:#})", dest.name);
             Ok(Outcome::Cancelled(rep.clone()))
         }
         r => r,
@@ -883,7 +890,7 @@ pub fn run_with(
         rep.counted.then_some(rep.remaining),
         end,
     ) {
-        log::warn!("stato della copia non aggiornato: {e:#}");
+        log::warn!("backup state not updated: {e:#}");
     }
     res
 }
@@ -904,20 +911,19 @@ fn run_inner(
     remote.probe()?;
     let writer = state.writer()?;
     let library_id = lib.reader().library_id()?;
-    // Prima di ogni copia: una modifica successiva fa rifare il catalogo
-    // al prossimo giro.
+    // Before any copy: a later change makes the next round redo the
+    // catalog.
     let mark = lib.catalog_mark();
 
-    // 1. La destinazione è nostra? Una copia aperta come libreria (marcatore
-    // "staccata", anche accanto a quello vecchio non rinominato) non si
-    // tocca più.
+    // 1. Is the destination ours? A backup opened as a library ("detached"
+    // marker, even next to the old not renamed one) is no longer touched.
     layout.ensure_not_detached(remote)?;
     let marker = layout.read_head(remote)?;
-    // Nostra: stesso `writer`, stessa destinazione, e numero del marcatore
-    // uguale all'ultimo scritto da qui (o a quello prima, se l'ultima
-    // scrittura non è riuscita). Più avanti: ci ha scritto una copia della
-    // libreria, che ha lo stesso `writer`. Senza numeri (versioni
-    // precedenti) vale solo il resto.
+    // Ours: same `writer`, same destination, and marker number equal to the
+    // last one written from here (or the one before, if the last write
+    // failed). Further ahead: a copy of the library, which has the same
+    // `writer`, wrote to it. Without numbers (earlier versions) only the
+    // rest applies.
     let state_seq = state.marker_seq(&dest.id)?;
     let is_ours = |m: &Marker| {
         m.writer == writer
@@ -929,13 +935,13 @@ fn run_inner(
     };
     match &marker {
         None => {
-            // Mai scrivere in una cartella che semplicemente esiste.
+            // Never write into a folder that merely exists.
             if !remote.is_empty()? {
                 return Err(BackupError::NotEmpty.into());
             }
-            // Una copia che c'era e ora manca: forse è un disco non
-            // collegato, con al suo posto una cartella vuota (punto di
-            // montaggio). Ricopiare tutto lì riempirebbe il disco sbagliato.
+            // A backup that was there and is now missing: maybe an unplugged
+            // disk, with an empty folder in its place (mount point). Copying
+            // everything there again would fill the wrong disk.
             let had_copy = dest.last_ok.is_some() || state.object_count(&dest.id)? > 0;
             if had_copy && !opts.restart {
                 return Err(BackupError::Missing.into());
@@ -949,9 +955,9 @@ fn run_inner(
             });
         }
         Some(m) if !is_ours(m) => {
-            // Subentro confermato: lo stato locale non vale per questa copia.
+            // Take-over confirmed: the local state does not apply to this backup.
             log::info!(
-                "copia di sicurezza: subentro a {} ({})",
+                "backup: taking over from {} ({})",
                 m.writer,
                 m.destination_id
             );
@@ -965,16 +971,20 @@ fn run_inner(
     let tmp_dir = lib.root.join("backup").join("tmp");
     clean_temp_snapshots(&tmp_dir, &dest.id);
 
-    // 2. Una volta al giorno: i file creduti copiati ci sono ancora? Anche
-    // per una copia non completa (un originale rovinato la lascia tale per
-    // sempre): i file persi altrove non devono restare inosservati.
+    // 2. Once a day: are the files believed copied still there? Also for an
+    // incomplete backup (a damaged original leaves it so forever): files
+    // lost elsewhere must not go unnoticed.
     let mut drifted = 0;
-    if ours && dest.checked_at.is_none_or(|t| now() - t >= CHECK_EVERY_SECS) {
+    if ours
+        && dest
+            .checked_at
+            .is_none_or(|t| now() - t >= CHECK_EVERY_SECS)
+    {
         drifted = check_destination(state, dest, layout, remote, cancel)?;
         state.set_checked(&dest.id, now())?;
     }
 
-    // 3. Giro breve: catalogo uguale a quello già copiato, copia completa.
+    // 3. Short round: catalog equal to the one already copied, backup complete.
     let quick = drifted == 0
         && ours_and_complete
         && !opts.take_over
@@ -983,12 +993,12 @@ fn run_inner(
         && dest.pending_deletes == 0
         && dest.remaining == Some(0)
         && dest.catalog_mark.as_deref() == Some(mark.as_str())
-        // Senza catalogo la copia non si apre: se manca si rifà.
+        // Without a catalog the backup does not open: if missing, redo it.
         && layout.catalog_present(remote, marker.as_ref())?;
     rep.quick = quick;
 
-    // Nel repository il catalogo e l'indice dell'ultimo giro restano
-    // validi finché un giro non ne scrive di nuovi.
+    // In the repository the last round's catalog and index stay valid until
+    // a round writes new ones.
     let prev = |f: fn(&Marker) -> &Option<String>| marker.as_ref().and_then(|m| f(m).clone());
     let mut marker = Marker {
         format: FORMAT,
@@ -1006,13 +1016,13 @@ fn run_inner(
         index_hash: prev(|m| &m.index_hash),
         mac: None,
     };
-    // Il numero si registra prima di scrivere il marcatore: se la scrittura
-    // non riesce, il marcatore resta indietro di uno (vedi `is_ours`).
+    // The number is recorded before writing the marker: if the write fails,
+    // the marker stays one behind (see `is_ours`).
     let write_marker = |m: &mut Marker| -> Result<()> {
-        // La copia può essere stata aperta come libreria durante il giro:
-        // da quel momento non si tocca più.
+        // The backup may have been opened as a library during the round:
+        // from then on it is no longer touched.
         layout.ensure_not_detached(remote)?;
-        m.seq = m.seq.checked_add(1).context("numero del marcatore")?;
+        m.seq = m.seq.checked_add(1).context("marker number")?;
         state.set_marker_seq(&dest.id, m.seq)?;
         layout.write_head(remote, m)
     };
@@ -1028,7 +1038,7 @@ fn run_inner(
     } else {
         write_marker(&mut marker)?;
 
-        // 4. Copia coerente del catalogo, con controllo di integrità.
+        // 4. Consistent catalog snapshot, with integrity check.
         on(&Progress {
             phase: Phase::Snapshot,
             done: 0,
@@ -1037,20 +1047,17 @@ fn run_inner(
         });
         std::fs::create_dir_all(&tmp_dir)?;
         let started = chrono::Utc::now();
-        let s = TempSnapshot(tmp_dir.join(format!(
-            "{}-{}.db",
-            dest.id,
-            started.timestamp_millis()
-        )));
+        let s =
+            TempSnapshot(tmp_dir.join(format!("{}-{}.db", dest.id, started.timestamp_millis())));
         lib.snapshot_catalog(&s.0)?;
         if library_id_of(&s.0)? != library_id {
             return Err(BackupError::LibraryChanged.into());
         }
 
-        // Gli originali citati da questo catalogo non sono spariti: il segno
-        // si toglie prima che il catalogo arrivi in `backups/`, così nessun
-        // catalogo conservato cita un originale ancora segnato da prima
-        // (anche se il giro poi si interrompe).
+        // The originals named by this catalog are not gone: the mark is
+        // cleared before the catalog reaches `backups/`, so no kept catalog
+        // names an original still marked from before (even if the round is
+        // then interrupted).
         blobs = snapshot_blobs(&s.0)?;
         done = state.objects(&dest.id)?;
         let back: Vec<String> = blobs
@@ -1060,9 +1067,10 @@ fn run_inner(
             .collect();
         state.set_missing(&dest.id, &back, None)?;
 
-        // 5. Un catalogo al giorno in `backups/`, subito sulla destinazione.
-        // Nel repository il catalogo di ogni giro (compresso, cifrato se
-        // serve) va in `catalog/`: è l'unico, non c'è un `library.db`.
+        // 5. One catalog a day in `backups/`, straight to the destination.
+        // In the repository every round's catalog (compressed, encrypted if
+        // needed) goes into `catalog/`: it is the only one, there is no
+        // `library.db`.
         let dir = layout.snapshot_dir();
         let suffix = layout.snapshot_suffix();
         let newest = if layout.is_mirror() {
@@ -1070,9 +1078,8 @@ fn run_inner(
                 .list(dir)?
                 .iter()
                 .filter_map(|(n, _)| parse_snapshot_as(n, suffix))
-                // Un nome con una data futura (orologio sbagliato, file
-                // messo a mano) non deve fermare per sempre i cataloghi
-                // giornalieri.
+                // A name with a future date (wrong clock, file put there by
+                // hand) must not stop the daily catalogs forever.
                 .filter(|&t| t <= started.timestamp())
                 .max()
         } else {
@@ -1089,7 +1096,7 @@ fn run_inner(
             wrote_snapshot = true;
         }
 
-        // 6. Originali da copiare.
+        // 6. Originals to copy.
         snap = Some(s);
         let todo: Vec<&Blob> = blobs
             .iter()
@@ -1117,11 +1124,11 @@ fn run_inner(
             let copied = match copy_original(lib, layout, remote, b, dest.cloud, cancel) {
                 Ok(c) => c,
                 Err(e) => {
-                    // Errore della destinazione: quel che è già scritto si
-                    // registra se la barriera riesce, il resto si adotta
-                    // al prossimo giro.
+                    // Destination error: what is already written is recorded
+                    // if the barrier succeeds, the rest is adopted on the
+                    // next round.
                     if let Err(f) = batch.flush(state, dest, remote) {
-                        log::warn!("barriera dopo un errore non riuscita: {f:#}");
+                        log::warn!("barrier after an error failed: {f:#}");
                     }
                     return Err(e);
                 }
@@ -1151,7 +1158,7 @@ fn run_inner(
                     damaged.push((b.hash.clone(), d));
                 }
                 Copied::Failed(msg) => {
-                    log::warn!("originale non copiato {}: {msg}", b.hash);
+                    log::warn!("original not copied {}: {msg}", b.hash);
                     rep.failed += 1;
                 }
             }
@@ -1161,20 +1168,20 @@ fn run_inner(
         }
         batch.flush(state, dest, remote)?;
         if !damaged.is_empty() {
-            // Come la verifica della libreria: l'interfaccia li mostra.
+            // Like the library verification: the UI shows them.
             if let Err(e) = lib.db().record_verify(&damaged, &[], now()) {
-                log::warn!("originali rovinati non registrati: {e:#}");
+                log::warn!("damaged originals not recorded: {e:#}");
             }
         }
     }
 
-    // 7. Copie di lavoro degli editor esterni.
+    // 7. Working copies of external editors.
     let mut edits = edit_files(lib);
-    // Copie di lavoro non tutte leggibili: la copia non è completa.
+    // Not all working copies readable: the backup is not complete.
     if edits.partial {
         rep.failed += 1;
     }
-    // (percorso nella libreria `edits/…`, nome sulla destinazione, file, stampo)
+    // (path in the library `edits/…`, name on the destination, file, stamp)
     let edit_names: Vec<(&String, String, &PathBuf, &String)> = edits
         .files
         .iter()
@@ -1182,14 +1189,16 @@ fn run_inner(
         .collect();
     let todo_edits: Vec<_> = edit_names
         .iter()
-        .filter(|(_, n, _, stamp)| done.get(n).and_then(|o| o.stamp.as_deref()) != Some(stamp.as_str()))
+        .filter(|(_, n, _, stamp)| {
+            done.get(n).and_then(|o| o.stamp.as_deref()) != Some(stamp.as_str())
+        })
         .collect();
     let mut refused_names = 0;
     let mut edits_written = 0u64;
-    // Giro breve nel repository: le copie di lavoro segnate come fatte
-    // devono arrivare anche nell'indice. Se il giro si ferma prima, il
-    // segno del catalogo tolto fa sì che il prossimo giro sia completo (e
-    // scriva indice e manifesto); si rimette dopo il manifesto.
+    // Short round in the repository: working copies marked as done must
+    // also reach the index. If the round stops earlier, the cleared catalog
+    // mark makes the next round complete (and write index and manifest);
+    // it is set again after the manifest.
     let had_edits = !todo_edits.is_empty();
     if quick && !layout.is_mirror() && had_edits {
         state.set_catalog_mark(&dest.id, None)?;
@@ -1211,22 +1220,22 @@ fn run_inner(
                 edits_written += 1;
             }
             Err(e) if cancelled() => return Err(e),
-            // Una copia di lavoro può sparire mentre si copia (l'editor la
-            // riscrive): si riprova al prossimo giro senza contarla.
-            Err(e) if !path.exists() => log::info!("copia di lavoro sparita: {e:#}"),
-            // Destinazione sparita: il giro si ferma.
+            // A working copy may disappear while being copied (the editor
+            // rewrites it): retry on the next round without counting it.
+            Err(e) if !path.exists() => log::info!("working copy disappeared: {e:#}"),
+            // Destination gone: the round stops.
             Err(e) if remote.probe().is_err() => return Err(e),
-            // Nome che questa destinazione non accetta (exFAT, NTFS, SMB:
-            // `? * " < > |`, punto o spazio finale, CON, NUL…): resterebbe
-            // tale per sempre, come i nomi non copiabili (vedi `Edits`).
+            // Name this destination does not accept (exFAT, NTFS, SMB:
+            // `? * " < > |`, trailing dot or space, CON, NUL…): it would stay
+            // so forever, like names that cannot be copied (see `Edits`).
             Err(e) if !portable_name(rel) && is_name_refused(&e) => {
-                log::warn!("copia di lavoro con un nome rifiutato dalla destinazione {name}: {e:#}");
+                log::warn!("working copy with a name refused by the destination {name}: {e:#}");
                 refused_names += 1;
             }
-            // Errore su questo file soltanto (bloccato da un editor): gli
-            // altri vanno avanti.
+            // Error on this file only (locked by an editor): the others go
+            // on.
             Err(e) => {
-                log::warn!("copia di lavoro non copiata {name}: {e:#}");
+                log::warn!("working copy not copied {name}: {e:#}");
                 rep.failed += 1;
             }
         }
@@ -1234,8 +1243,8 @@ fn run_inner(
     edits.skipped += refused_names;
     let live_edits: Vec<String> = edit_names.into_iter().map(|(_, n, _, _)| n).collect();
 
-    // 8. Chiusura: catalogo e marcatore per ultimi (solo se il catalogo è
-    // stato copiato in questo giro).
+    // 8. Closing: catalog and marker last (only if the catalog was
+    // snapshotted in this round).
     let closed = snap.is_some();
     let deleted_before = rep.deleted;
     if let Some(s) = &snap {
@@ -1256,12 +1265,12 @@ fn run_inner(
         marker.complete = rep.is_complete();
         marker.updated_at = now();
         write_marker(&mut marker)?;
-        // Solo una copia completa permette il giro breve la prossima volta.
+        // Only a complete backup allows the short round next time.
         state.set_catalog_mark(&dest.id, marker.complete.then_some(mark.as_str()))?;
     }
     drop(snap);
 
-    // 9. Eliminazioni (mai con originali rovinati in questo giro).
+    // 9. Deletions (never with damaged originals in this round).
     on(&Progress {
         phase: Phase::Cleanup,
         done: 0,
@@ -1273,8 +1282,8 @@ fn run_inner(
         drop(blobs);
         live.extend(live_edits);
         if edits.partial || edits.skipped > 0 {
-            // Elenco delle copie di lavoro incompleto: nessuna si considera
-            // eliminata in questo giro.
+            // Incomplete list of working copies: none is considered deleted
+            // in this round.
             live.extend(done.keys().filter(|n| n.starts_with("edits/")).cloned());
         }
         let known = if quick {
@@ -1285,20 +1294,20 @@ fn run_inner(
         if let Err(e) = apply_deletes(
             lib, state, dest, layout, remote, &done, &live, known, quick, opts, rep,
         ) {
-            // Il giro breve guarda solo gli originali già segnati: senza
-            // questo, quelli spariti in questo giro non verrebbero mai
-            // segnati finché il catalogo non cambia.
+            // The short round only looks at originals already marked:
+            // without this, those gone in this round would never be marked
+            // until the catalog changes.
             if let Err(e2) = state.set_catalog_mark(&dest.id, None) {
-                log::warn!("segno del catalogo non azzerato: {e2:#}");
+                log::warn!("catalog mark not cleared: {e2:#}");
             }
             return Err(e);
         }
     }
 
-    // Nel repository l'indice dice al ripristino dove sono le copie di
-    // lavoro, che si riscrivono sempre con lo stesso nome: un giro breve che
-    // ne ha copiate, o che ha eliminato qualcosa, scrive indice e manifesto
-    // nuovi (altrimenti l'indice avrebbe impronte vecchie).
+    // In the repository the index tells restore where the working copies
+    // are, which are always rewritten under the same name: a short round
+    // that copied some, or deleted something, writes a new index and
+    // manifest (otherwise the index would have old hashes).
     if !closed && !layout.is_mirror() && (edits_written > 0 || rep.deleted > deleted_before) {
         let res = (|| -> Result<()> {
             let (name, sent) = write_index(state, dest, layout, remote, cancel)?;
@@ -1309,9 +1318,9 @@ fn run_inner(
             write_marker(&mut marker)
         })();
         if let Err(e) = res {
-            // Il prossimo giro è completo e riscrive l'indice.
+            // The next round is complete and rewrites the index.
             if let Err(e2) = state.set_catalog_mark(&dest.id, None) {
-                log::warn!("segno del catalogo non azzerato: {e2:#}");
+                log::warn!("catalog mark not cleared: {e2:#}");
             }
             return Err(e);
         }
@@ -1320,26 +1329,25 @@ fn run_inner(
         state.set_catalog_mark(&dest.id, Some(mark.as_str()))?;
     }
 
-    // 10. Conservazione dei cataloghi nella copia.
+    // 10. Retention of the catalogs in the backup.
     if wrote_snapshot {
         let dir = layout.snapshot_dir();
-        let names: Vec<String> = remote
-            .list(dir)?
-            .into_iter()
-            .map(|(n, _)| n)
-            .collect();
-        // Mai il catalogo a cui rimanda il manifesto appena scritto (un
-        // catalogo con una data più avanti nello stesso giorno, per
-        // l'orologio spostato o un altro computer, lo farebbe scegliere).
-        let current = marker.catalog.as_deref().and_then(|c| c.strip_prefix(&format!("{dir}/")));
+        let names: Vec<String> = remote.list(dir)?.into_iter().map(|(n, _)| n).collect();
+        // Never the catalog the just-written manifest points to (a catalog
+        // with a later date on the same day, because of a moved clock or
+        // another computer, would get it picked).
+        let current = marker
+            .catalog
+            .as_deref()
+            .and_then(|c| c.strip_prefix(&format!("{dir}/")));
         for n in snapshots_to_prune_as(&names, now(), layout.snapshot_suffix())
             .into_iter()
             .filter(|n| Some(n.as_str()) != current)
         {
-            // La copia è già completa: un catalogo vecchio rimasto non la
-            // rende fallita, ci si riprova al prossimo catalogo.
+            // The backup is already complete: a leftover old catalog does not
+            // make it fail, retry at the next catalog.
             if let Err(e) = remote.delete(&format!("{dir}/{n}")) {
-                log::warn!("catalogo vecchio non eliminato ({n}): {e:#}");
+                log::warn!("old catalog not deleted ({n}): {e:#}");
             }
         }
     }
@@ -1349,31 +1357,31 @@ fn run_inner(
     Ok(Outcome::Complete(rep.clone()))
 }
 
-/// Oggetto nell'indice di un repository.
+/// Object in a repository's index.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct IndexEntry {
-    /// Nome sulla destinazione.
+    /// Name on the destination.
     pub name: String,
-    /// Hash dell'originale o percorso della copia di lavoro (`edits/…`).
+    /// Hash of the original or path of the working copy (`edits/…`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plain: Option<String>,
-    /// Byte sulla destinazione e loro BLAKE3.
+    /// Bytes on the destination and their BLAKE3.
     pub size: u64,
     pub hash: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub missing_since: Option<i64>,
 }
 
-/// Indice di un repository: cosa c'è sulla destinazione, per il ripristino
-/// delle copie di lavoro (i cui nomi non dicono il percorso).
+/// Index of a repository: what is on the destination, for restoring the
+/// working copies (whose names do not reveal the path).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Index {
     pub format: u32,
     pub objects: Vec<IndexEntry>,
 }
 
-/// Scrive l'indice degli oggetti copiati: compresso, cifrato se serve, con
-/// un nome nuovo (niente si sovrascrive). Restituisce nome e impronta.
+/// Writes the index of the copied objects: compressed, encrypted if needed,
+/// under a new name (nothing is overwritten). Returns name and hash.
 fn write_index(
     state: &State,
     dest: &Destination,
@@ -1411,8 +1419,8 @@ fn write_index(
     Ok((name, sent))
 }
 
-/// Toglie gli indici vecchi (tenendo i più recenti e quello del manifesto).
-/// Un indice che non si elimina resta, senza danni.
+/// Removes old indexes (keeping the latest ones and the manifest's).
+/// An index that cannot be deleted stays, harmlessly.
 fn prune_indexes(layout: &Layout, remote: &dyn Remote, current: Option<&str>) {
     let suffix = layout.index_suffix();
     let mut names: Vec<String> = match remote.list("index") {
@@ -1422,7 +1430,7 @@ fn prune_indexes(layout: &Layout, remote: &dyn Remote, current: Option<&str>) {
             .filter(|n| n.ends_with(suffix))
             .collect(),
         Err(e) => {
-            log::info!("indici della copia non elencati: {e:#}");
+            log::info!("backup indexes not listed: {e:#}");
             return;
         }
     };
@@ -1433,30 +1441,30 @@ fn prune_indexes(layout: &Layout, remote: &dyn Remote, current: Option<&str>) {
             continue;
         }
         if let Err(e) = remote.delete(&path) {
-            log::info!("indice vecchio non eliminato ({n}): {e:#}");
+            log::info!("old index not deleted ({n}): {e:#}");
         }
     }
 }
 
 enum Copied {
     Done(u64, String),
-    /// Era già sulla destinazione, identico.
+    /// Was already on the destination, identical.
     Adopted(u64, String),
-    /// Non più nella libreria, o cambiato dopo la copia del catalogo: si
-    /// riprende al prossimo giro.
+    /// No longer in the library, or changed after the catalog snapshot:
+    /// picked up again on the next round.
     Skipped,
     Damaged(Damage),
-    /// Errore locale su questo originale soltanto: si riprova al prossimo giro.
+    /// Local error on this original only: retried on the next round.
     Failed(String),
 }
 
-/// L'originale è ancora nel catalogo con lo stesso codec e dimensione?
+/// Is the original still in the catalog with the same codec and size?
 fn still_live(lib: &Library, b: &Blob, codec: Codec) -> Result<bool> {
     Ok(lib.reader().blob_live(&b.hash)? == Some((codec, b.stored_size)))
 }
 
-/// Copia un originale. Gli errori della destinazione si restituiscono come
-/// errore (il giro si ferma); quelli di questo solo file come `Failed`.
+/// Copies an original. Destination errors are returned as errors (the round
+/// stops); errors of this file only as `Failed`.
 fn copy_original(
     lib: &Library,
     layout: &Layout,
@@ -1471,17 +1479,17 @@ fn copy_original(
         Err(e) => return fail(&e),
     };
     let path = lib.store.path_for(&b.hash);
-    // Controlli e apertura con il blocco dello store: nessuna eliminazione
-    // definitiva in mezzo. Poi il blocco si lascia: copiare un video su un
-    // NAS lento può durare minuti, e svuotare il cestino o importare non
-    // devono aspettarlo. Il file aperto resta leggibile anche se nel
-    // frattempo viene eliminato (Unix; su Windows la libreria standard lo
-    // apre permettendo l'eliminazione, che avviene alla chiusura).
+    // Checks and opening under the store lock: no permanent deletion in
+    // between. Then the lock is released: copying a video to a slow NAS may
+    // take minutes, and emptying the trash or importing must not wait for
+    // it. The open file stays readable even if it is deleted meanwhile
+    // (Unix; on Windows the standard library opens it allowing deletion,
+    // which happens on close).
     let mut file = {
         let _gate = lib.store_read_guard();
         match still_live(lib, b, codec) {
             Ok(true) => {}
-            // Eliminato o cambiato dopo la copia del catalogo.
+            // Deleted or changed after the catalog snapshot.
             Ok(false) => return Ok(Copied::Skipped),
             Err(e) => return fail(&format!("{e:#}")),
         }
@@ -1494,35 +1502,35 @@ fn copy_original(
         }
     };
     match file.metadata() {
-        // Il catalogo dice un'altra dimensione: originale troncato o rovinato.
+        // The catalog says another size: original truncated or damaged.
         Ok(m) if m.len() != b.stored_size => return Ok(Copied::Damaged(Damage::Corrupt)),
         Ok(_) => {}
         Err(e) => return fail(&e),
     }
-    // Un originale rovinato non si copia. Per i file non compressi l'hash
-    // dei byte è l'hash dell'originale: lo si controlla durante la copia
-    // (una lettura in meno). Gli altri si decodificano prima.
+    // A damaged original is not copied. For uncompressed files the hash of
+    // the bytes is the original's hash: it is checked during the copy (one
+    // read less). The others are decoded first.
     if codec != Codec::Raw {
         match lib.store.verify(&b.hash, codec) {
             Ok(true) => {}
             _ if !still_live(lib, b, codec).unwrap_or(true) => return Ok(Copied::Skipped),
             Ok(false) => return Ok(Copied::Damaged(Damage::Corrupt)),
             Err(e) => {
-                log::warn!("originale illeggibile {}: {e:#}", b.hash);
+                log::warn!("unreadable original {}: {e:#}", b.hash);
                 return Ok(Copied::Damaged(Damage::Unreadable));
             }
         }
     }
     let name = layout.blob_name(&b.hash);
-    // Già sulla destinazione (copia adottata dopo un subentro o dopo aver
-    // perso lo stato locale): si tiene se è identica, senza ricaricarla.
+    // Already on the destination (copy adopted after a take-over or after
+    // losing the local state): kept if identical, without uploading it again.
     let existing = remote.stat(&name)?;
     if layout.encrypted() {
-        // Cifrata: il contenuto non si confronta senza la password. Il nome
-        // viene dalla chiave locale (è proprio questo originale) e la
-        // dimensione di un file age dipende quasi solo da quella in chiaro; i byte
-        // si controllano con la verifica completa e nel ripristino, dove
-        // age e BLAKE3 scoprono qualsiasi alterazione.
+        // Encrypted: the content cannot be compared without the password.
+        // The name comes from the local key (it is exactly this original)
+        // and the size of an age file depends almost only on the plaintext
+        // one; the bytes are checked by the full verification and on
+        // restore, where age and BLAKE3 detect any tampering.
         if let Some(e) = existing.filter(|&e| layout.plausible_sent_len(b.stored_size, e)) {
             let (n, h) = remote.read_back(&name)?;
             if n == e {
@@ -1536,14 +1544,14 @@ fn copy_original(
             let mut s = Source::new(std::io::BufReader::with_capacity(CHUNK, &file), cancel);
             match crate::remote::pump(&mut s, &mut std::io::sink()) {
                 Ok((_, h)) => h,
-                Err(_) if cancel.load(Ordering::SeqCst) => bail!("copia annullata"),
+                Err(_) if cancel.load(Ordering::SeqCst) => bail!("backup cancelled"),
                 Err(e) => return fail(&format!("{e:#}")),
             }
         };
-        // In una cartella sincronizzata dal cloud rileggere riscaricherebbe
-        // il file (tutta la libreria, dopo un subentro): basta la
-        // dimensione. Rischio accettato: i nomi sono hash del contenuto e li
-        // scrive solo PhotoApp, verificandoli subito dopo la scrittura.
+        // In a cloud-synced folder reading back would download the file
+        // again (the whole library, after a take-over): the size is enough.
+        // Accepted risk: names are content hashes and only PhotoApp writes
+        // them, verifying them right after writing.
         if cloud || remote.read_back(&name)? == (b.stored_size, local.clone()) {
             return Ok(Copied::Adopted(b.stored_size, local));
         }
@@ -1551,16 +1559,16 @@ fn copy_original(
     if let Err(e) = file.rewind() {
         return fail(&e);
     }
-    // Un file con questo nome c'è già ma non coincide. Per i file non
-    // compressi l'originale si controlla durante la copia, cioè dopo aver
-    // sostituito quello che c'era: qui invece prima, perché un originale
-    // rovinato non vada a coprire una copia forse buona.
+    // A file with this name is already there but does not match. For
+    // uncompressed files the original is checked during the copy, i.e. after
+    // replacing what was there: here instead before, so that a damaged
+    // original does not overwrite a possibly good copy.
     if codec == Codec::Raw && existing.is_some() {
         let mut s = Source::new(std::io::BufReader::with_capacity(CHUNK, &file), cancel);
         match crate::remote::pump(&mut s, &mut std::io::sink()) {
             Ok((_, h)) if h == b.hash => {}
             Ok(_) => return Ok(Copied::Damaged(Damage::Corrupt)),
-            Err(_) if cancel.load(Ordering::SeqCst) => bail!("copia annullata"),
+            Err(_) if cancel.load(Ordering::SeqCst) => bail!("backup cancelled"),
             Err(_) if s.failed => return Ok(Copied::Damaged(Damage::Unreadable)),
             Err(e) => return fail(&format!("{e:#}")),
         }
@@ -1581,26 +1589,26 @@ fn copy_original(
         Err(e) => return Err(e),
     };
     verify_written(remote, &name, n, &sent)?;
-    // Quel che si è letto dall'originale: i byte inviati, o quelli in
-    // chiaro se sulla destinazione va il contenuto cifrato.
+    // What was read from the original: the bytes sent, or the plaintext
+    // ones if the encrypted content goes to the destination.
     let (plain_n, plain_h) = src.plain().unwrap_or((n, sent.clone()));
     if plain_n != b.stored_size || (codec == Codec::Raw && plain_h != b.hash) {
-        // Letto qualcosa di diverso dall'originale registrato: la copia non
-        // vale e si toglie.
+        // Read something different from the recorded original: the copy is
+        // invalid and is removed.
         remote.delete(&name)?;
         return Ok(Copied::Damaged(Damage::Corrupt));
     }
     Ok(Copied::Done(n, sent))
 }
 
-/// Originale che c'è ancora sul disco locale (anche se il catalogo non lo
-/// cita più, per esempio dopo il ripristino di un catalogo più vecchio): la
-/// sua copia non si cancella. Nel repository il nome non dice quale
-/// originale è: lo dice lo stato (`plain`), e senza si tiene per prudenza.
+/// Original still on the local disk (even if the catalog no longer names
+/// it, e.g. after restoring an older catalog): its copy is not deleted. In
+/// the repository the name does not tell which original it is: the state
+/// does (`plain`), and without it the copy is kept to be safe.
 fn still_on_disk(lib: &Library, layout: &Layout, name: &str, o: &crate::state::Object) -> bool {
     let hash = match o.plain.as_deref() {
         Some(p) if is_valid_hash(p) => p,
-        // Copia di lavoro.
+        // Working copy.
         Some(_) => return false,
         None if layout.is_mirror() => match original_hash(name) {
             Some(h) => h,
@@ -1626,17 +1634,16 @@ fn apply_deletes(
     rep: &mut Report,
 ) -> Result<()> {
     let t = now();
-    let is_live = |n: &str| {
-        live.contains(n) || done.get(n).is_none_or(|o| still_on_disk(lib, layout, n, o))
-    };
+    let is_live =
+        |n: &str| live.contains(n) || done.get(n).is_none_or(|o| still_on_disk(lib, layout, n, o));
     let back: Vec<String> = done
         .iter()
         .filter(|(n, o)| o.missing_since.is_some() && is_live(n))
         .map(|(n, _)| n.clone())
         .collect();
     state.set_missing(&dest.id, &back, None)?;
-    // Nel giro breve gli originali non segnati non sono nell'elenco (il
-    // catalogo non è cambiato): si guardano solo le copie di lavoro.
+    // In the short round unmarked originals are not in the list (the
+    // catalog did not change): only working copies are looked at.
     let blobs = format!("{}/", layout.blob_root());
     let newly: Vec<String> = done
         .iter()
@@ -1648,10 +1655,10 @@ fn apply_deletes(
     let has_expired = done
         .iter()
         .any(|(n, o)| o.missing_since.is_some_and(expired) && !is_live(n));
-    // I cataloghi conservati in `backups/` possono citare file spariti dopo
-    // di loro: un ripristino di quel catalogo li cercherebbe. Si elencano
-    // solo quando servono (file da segnare o da eliminare); un elenco che non
-    // si legge ferma il giro, come al passo 5.
+    // Catalogs kept in `backups/` may name files that disappeared after
+    // them: restoring that catalog would look for them. They are listed only
+    // when needed (files to mark or delete); a listing that cannot be read
+    // stops the round, as in step 5.
     let snapshots: Vec<i64> = if newly.is_empty() && !has_expired {
         Vec::new()
     } else {
@@ -1661,15 +1668,15 @@ fn apply_deletes(
             .filter_map(|(n, _)| parse_snapshot_as(n, layout.snapshot_suffix()))
             .collect()
     };
-    let limit = ((known as f64 * MASS_DELETE_FRACTION) as usize)
-        .clamp(MASS_DELETE_MIN, MASS_DELETE_MAX);
+    let limit =
+        ((known as f64 * MASS_DELETE_FRACTION) as usize).clamp(MASS_DELETE_MIN, MASS_DELETE_MAX);
     if newly.len() > limit && !opts.confirm_deletes {
         rep.held_deletes = newly.len() as u64;
         state.set_pending_deletes(&dest.id, newly.len() as u64)?;
     } else {
-        // Il segno non è mai prima di un catalogo già presente, anche con
-        // l'orologio spostato o cataloghi scritti da un altro computer: ogni
-        // catalogo che può citare il file ha una data non successiva al segno.
+        // The mark is never before an existing catalog, even with a moved
+        // clock or catalogs written by another computer: every catalog that
+        // may name the file has a date not later than the mark.
         let mark = snapshots.iter().copied().fold(t, i64::max);
         state.set_missing(&dest.id, &newly, Some(mark))?;
         state.set_pending_deletes(&dest.id, 0)?;
@@ -1677,37 +1684,36 @@ fn apply_deletes(
     if !has_expired {
         return Ok(());
     }
-    // Si elimina solo ciò che è sparito prima del catalogo conservato più
-    // vecchio, che quindi non lo cita. Prudente anche sul catalogo di questo
-    // stesso giro, che ha la data d'inizio del giro: l'attesa è di almeno 30
-    // giorni e finisce solo quando un catalogo più nuovo è stato scritto e
-    // quelli precedenti sono usciti dalla conservazione (di solito 5-7
-    // settimane; con la libreria ferma le copie restano). Il passo 5
-    // lascia sempre almeno un catalogo: se non ce n'è nessuno valido la
-    // destinazione è stata toccata da fuori, e non si elimina nulla.
+    // Delete only what disappeared before the oldest kept catalog, which
+    // therefore does not name it. Safe also with respect to this round's own
+    // catalog, which has the round's start date: the wait is at least 30
+    // days and ends only when a newer catalog has been written and the
+    // earlier ones have left retention (usually 5-7 weeks; with an idle
+    // library the copies stay). Step 5 always leaves at least one catalog:
+    // if there is no valid one the destination was touched from outside,
+    // and nothing is deleted.
     let Some(oldest_snapshot) = snapshots.iter().copied().min() else {
-        log::warn!("nessun catalogo valido in backups/: eliminazioni rimandate");
+        log::warn!("no valid catalog in backups/: deletions postponed");
         return Ok(());
     };
     for (n, o) in done {
         if is_live(n) {
             continue;
         }
-        if o
-            .missing_since
+        if o.missing_since
             .is_some_and(|s| expired(s) && oldest_snapshot > s)
         {
-            // Un file che non si toglie (sola lettura, tenuto aperto da un
-            // antivirus) non ferma il giro né lo rende fallito: le copie ci
-            // sono tutte. Resta registrato e si riprova al prossimo giro.
+            // A file that cannot be removed (read-only, held open by an
+            // antivirus) neither stops the round nor makes it fail: all the
+            // copies are there. It stays recorded and is retried next round.
             match remote.delete(n) {
                 Ok(()) => {
                     state.forget(&dest.id, n)?;
                     rep.deleted += 1;
                 }
-                // Destinazione sparita: il giro si ferma.
+                // Destination gone: the round stops.
                 Err(e) if remote.probe().is_err() => return Err(e),
-                Err(e) => log::warn!("copia scaduta non eliminata ({n}): {e:#}"),
+                Err(e) => log::warn!("expired copy not deleted ({n}): {e:#}"),
             }
         }
     }
@@ -1748,7 +1754,7 @@ mod tests {
         import::import_folder(&lib, &src, &AtomicBool::new(false), &mut |_| {}).unwrap();
         let state = State::open(&lib.root).unwrap();
         let dest = state
-            .add_destination("folder", "Prova", &serde_json::json!({}), false)
+            .add_destination("folder", "Test", &serde_json::json!({}), false)
             .unwrap();
         Fixture {
             _dir: dir,
@@ -1774,22 +1780,22 @@ mod tests {
     fn complete(o: Outcome) -> Report {
         match o {
             Outcome::Complete(r) => r,
-            o => panic!("giro non completo: {o:?}"),
+            o => panic!("round not complete: {o:?}"),
         }
     }
 
     #[test]
     fn mirror_is_an_openable_library_that_verifies() {
         let f = fixture(3);
-        let out = f._dir.path().join("Disco");
+        let out = f._dir.path().join("Disk");
         std::fs::create_dir_all(&out).unwrap();
         let r = FsRemote::new(out.join("L.photoapp"));
         let rep = complete(go(&f, &r, Options::default()).unwrap());
         assert_eq!(rep.uploaded, 3);
-        // Un secondo giro non ricopia nulla.
+        // A second round copies nothing again.
         let rep = complete(go(&f, &r, Options::default()).unwrap());
         assert_eq!((rep.uploaded, rep.remaining), (0, 0));
-        // La copia si apre come libreria (staccandosi) e i suoi originali sono integri.
+        // The backup opens as a library (detaching) and its originals are intact.
         let copy = Library::open(out.join("L.photoapp")).unwrap();
         assert_eq!(
             copy.reader()
@@ -1808,7 +1814,7 @@ mod tests {
             f.lib.reader().library_id().unwrap()
         );
         drop(copy);
-        // Staccata: l'originale non ci scrive più sopra, e lo dice.
+        // Detached: the original no longer writes over it, and says so.
         let err = go(&f, &r, Options::default()).unwrap_err();
         assert!(
             matches!(err.downcast_ref(), Some(BackupError::Detached)),
@@ -1823,13 +1829,13 @@ mod tests {
         r.files
             .lock()
             .unwrap()
-            .insert("altro.txt".into(), b"x".to_vec());
+            .insert("other.txt".into(), b"x".to_vec());
         let err = go(&f, &r, Options::default()).unwrap_err();
         assert!(matches!(err.downcast_ref(), Some(BackupError::NotEmpty)));
         assert_eq!(r.names("").len(), 1);
-        // Marcatore di un'altra libreria.
+        // Marker of another library.
         let r = FakeRemote::default();
-        let mut m = serde_json::json!({"format": 1, "kind": "mirror", "library_id": "altra",
+        let mut m = serde_json::json!({"format": 1, "kind": "mirror", "library_id": "other",
             "destination_id": "d", "writer": "w", "complete": true, "updated_at": 1, "app_version": "x"});
         r.files
             .lock()
@@ -1840,7 +1846,7 @@ mod tests {
             err.downcast_ref(),
             Some(BackupError::OtherLibrary)
         ));
-        // Formato più nuovo.
+        // Newer format.
         m["format"] = 99.into();
         r.files
             .lock()
@@ -1852,14 +1858,32 @@ mod tests {
 
     #[test]
     fn portable_names() {
-        for ok in ["edits/12/IMG 1.tif", "edits/3/console.psd", "edits/1/COM10.tif", "edits/1/a.b.c", "edits/1/COM0x"] {
+        for ok in [
+            "edits/12/IMG 1.tif",
+            "edits/3/console.psd",
+            "edits/1/COM10.tif",
+            "edits/1/a.b.c",
+            "edits/1/COM0x",
+        ] {
             assert!(portable_name(ok), "{ok}");
         }
-        for bad in ["edits/1/a?.tif", "edits/1/x\"y.tif", "edits/1/fine.", "edits/1/fine ", "edits/1/NUL.tif", "edits/1/com3", "edits/1/Lpt1.txt", "edits/1/a*b", "edits/1/CON.tar.gz", "edits/1/NUL.", "edits/1/AUX .tif"] {
+        for bad in [
+            "edits/1/a?.tif",
+            "edits/1/x\"y.tif",
+            "edits/1/fine.",
+            "edits/1/fine ",
+            "edits/1/NUL.tif",
+            "edits/1/com3",
+            "edits/1/Lpt1.txt",
+            "edits/1/a*b",
+            "edits/1/CON.tar.gz",
+            "edits/1/NUL.",
+            "edits/1/AUX .tif",
+        ] {
             assert!(!portable_name(bad), "{bad}");
         }
-        // Solo un nome rifiutato vale come "non copiabile": disco pieno o
-        // permessi negati restano errori.
+        // Only a refused name counts as "cannot be copied": disk full or
+        // permission denied stay errors.
         let io = |k| anyhow::Error::from(std::io::Error::from(k)).context("put");
         assert!(is_name_refused(&io(std::io::ErrorKind::InvalidFilename)));
         assert!(is_name_refused(&io(std::io::ErrorKind::InvalidInput)));
@@ -1871,7 +1895,7 @@ mod tests {
     fn a_copy_opened_as_library_mid_run_is_left_alone() {
         let f = fixture(3);
         let r = FakeRemote::default();
-        // Staccata subito dopo la prima scrittura (il marcatore iniziale).
+        // Detached right after the first write (the initial marker).
         r.detach_after_puts.store(1, Ordering::SeqCst);
         let err = go(&f, &r, Options::default()).unwrap_err();
         assert!(matches!(
@@ -1879,9 +1903,9 @@ mod tests {
             Some(BackupError::Detached)
         ));
         let files = r.files.lock().unwrap();
-        assert!(!files.contains_key("library.db"), "catalogo non scritto");
+        assert!(!files.contains_key("library.db"), "catalog not written");
         let m: Marker = serde_json::from_slice(&files[MARKER]).unwrap();
-        assert!(!m.complete, "marcatore finale non scritto");
+        assert!(!m.complete, "final marker not written");
     }
 
     #[test]
@@ -1899,11 +1923,11 @@ mod tests {
         complete(go(&f, &r, Options::default()).unwrap());
         let seq = f.state.marker_seq(&f.dest.id).unwrap();
         assert!(seq >= 2);
-        // L'ultima scrittura del marcatore non è riuscita: resta nostra.
+        // The last marker write failed: it stays ours.
         f.state.set_marker_seq(&f.dest.id, seq + 1).unwrap();
         complete(go(&f, &r, Options::default()).unwrap());
-        // Una copia della cartella della libreria (stesso `writer`) ha
-        // scritto dopo: lo stato di qui è rimasto indietro.
+        // A copy of the library folder (same `writer`) wrote afterwards: the
+        // state here fell behind.
         let seq = f.state.marker_seq(&f.dest.id).unwrap();
         f.state.set_marker_seq(&f.dest.id, seq - 2).unwrap();
         let puts = r.puts.load(Ordering::SeqCst);
@@ -1919,9 +1943,9 @@ mod tests {
         let f = fixture(2);
         let r = FakeRemote::default();
         complete(go(&f, &r, Options::default()).unwrap());
-        // Un'altra installazione scrive sulla stessa copia.
+        // Another installation writes to the same backup.
         let mut m: Marker = serde_json::from_slice(&r.files.lock().unwrap()[MARKER]).unwrap();
-        m.writer = "altro".into();
+        m.writer = "other".into();
         r.files
             .lock()
             .unwrap()
@@ -1934,7 +1958,7 @@ mod tests {
         assert_eq!(
             r.puts.load(Ordering::SeqCst),
             puts,
-            "nessuna scrittura senza conferma"
+            "no write without confirmation"
         );
         let rep = complete(
             go(
@@ -1947,7 +1971,7 @@ mod tests {
             )
             .unwrap(),
         );
-        // Dopo il subentro si ricontrolla tutto, senza ricaricare ciò che è già lì.
+        // After the take-over everything is checked again, without uploading what is already there.
         assert_eq!((rep.uploaded, rep.adopted), (0, 2));
     }
 
@@ -1956,8 +1980,8 @@ mod tests {
         let f = fixture(3);
         let r = FakeRemote::default();
         complete(go(&f, &r, Options::default()).unwrap());
-        // Stato locale perso; una copia sulla destinazione rovinata (stessa
-        // dimensione, contenuto diverso).
+        // Local state lost; one copy on the destination damaged (same size,
+        // different content).
         f.state.forget_all(&f.dest.id).unwrap();
         let bad = r.names("originals/")[0].clone();
         r.files.lock().unwrap().get_mut(&bad).unwrap()[0] ^= 0xff;
@@ -1973,7 +1997,7 @@ mod tests {
     fn interrupted_run_resumes_where_it_stopped() {
         let f = fixture(4);
         let r = FakeRemote::default();
-        // marcatore + catalogo del giro + 2 originali, poi la scrittura si rompe.
+        // marker + round catalog + 2 originals, then writing breaks.
         r.fail_after_puts.store(4, Ordering::SeqCst);
         assert!(go(&f, &r, Options::default()).is_err());
         let d = f.state.destination(&f.dest.id).unwrap().unwrap();
@@ -1994,27 +2018,23 @@ mod tests {
         let f = fixture(2);
         let r = FakeRemote::default();
         complete(go(&f, &r, Options::default()).unwrap());
-        photo(&f.src, "nuova.png", 200);
+        photo(&f.src, "new.png", 200);
         import::import_folder(&f.lib, &f.src, &AtomicBool::new(false), &mut |_| {}).unwrap();
         let before = r.names("originals/");
-        // Nel giro: marcatore (il catalogo del giorno c'è già), poi
-        // l'originale nuovo, che arriva rovinato sulla destinazione.
+        // In the round: marker (the day's catalog is already there), then the
+        // new original, which arrives damaged on the destination.
         let p = r.puts.load(Ordering::SeqCst);
         r.corrupt_put_at.store(p + 2, Ordering::SeqCst);
         assert!(go(&f, &r, Options::default()).is_err());
-        assert_eq!(
-            r.names("originals/"),
-            before,
-            "nessun originale sbagliato resta"
-        );
+        assert_eq!(r.names("originals/"), before, "no wrong original stays");
         let rep = complete(go(&f, &r, Options::default()).unwrap());
         assert_eq!(rep.uploaded, 1);
     }
 
-    /// Un originale segnato come sparito e tornato nel catalogo perde il
-    /// segno prima che il nuovo catalogo arrivi in `backups/`, anche se il
-    /// giro poi si ferma: altrimenti un catalogo conservato lo citerebbe
-    /// mentre il vecchio segno ne permette l'eliminazione.
+    /// An original marked as gone and back in the catalog loses the mark
+    /// before the new catalog reaches `backups/`, even if the round then
+    /// stops: otherwise a kept catalog would name it while the old mark
+    /// allows its deletion.
     #[test]
     fn returned_original_loses_its_mark_even_if_the_run_stops() {
         let f = fixture(3);
@@ -2030,8 +2050,8 @@ mod tests {
         f.state
             .set_missing(&f.dest.id, std::slice::from_ref(&name), Some(1))
             .unwrap();
-        // Catalogo cambiato (giro completo); dopo il marcatore ogni scrittura
-        // fallisce, quindi il giro si ferma prima delle eliminazioni.
+        // Catalog changed (full round); after the marker every write fails,
+        // so the round stops before the deletions.
         let ids = f.lib.reader().library_ids().unwrap();
         f.lib.db().trash(&ids[..1], Some(now())).unwrap();
         r.fail_after_puts
@@ -2049,14 +2069,16 @@ mod tests {
             Some(t)
         );
         assert_eq!(parse_snapshot_name(".library-20261214T101500Z.db"), None);
-        assert_eq!(parse_snapshot_name("library-20261214T101500Z 2.db"), Some(t));
+        assert_eq!(
+            parse_snapshot_name("library-20261214T101500Z 2.db"),
+            Some(t)
+        );
         assert_eq!(parse_snapshot_name("library-20261214T101500Z x.db"), None);
-        assert_eq!(parse_snapshot_name("library-rotto.db"), None);
+        assert_eq!(parse_snapshot_name("library-broken.db"), None);
     }
 
-    /// Un catalogo con una data successiva all'orologio (orologio spostato,
-    /// catalogo di un altro computer) può citare il file: il segno di
-    /// sparizione non è mai prima di lui.
+    /// A catalog dated after the clock (moved clock, catalog from another
+    /// computer) may name the file: the missing mark is never before it.
     #[test]
     fn missing_mark_is_never_before_an_existing_catalog() {
         let f = fixture(3);
@@ -2067,7 +2089,7 @@ mod tests {
             "backups/{}",
             snapshot_name(chrono::DateTime::from_timestamp(ahead, 0).unwrap())
         );
-        r.put(&name, &mut &b"catalogo"[..]).unwrap();
+        r.put(&name, &mut &b"catalog"[..]).unwrap();
         let ids = f.lib.reader().library_ids().unwrap();
         purge(&f, &ids[..1]);
         complete(go(&f, &r, Options::default()).unwrap());
@@ -2081,7 +2103,7 @@ mod tests {
         assert_eq!(marks, vec![ahead]);
     }
 
-    /// Elimina definitivamente (passando dal cestino, come nell'app).
+    /// Deletes permanently (going through the trash, as in the app).
     fn purge(f: &Fixture, ids: &[i64]) {
         f.lib.db().trash(ids, Some(now())).unwrap();
         assert_eq!(f.lib.purge(ids).unwrap().0, ids.len());
@@ -2093,13 +2115,13 @@ mod tests {
         let r = FakeRemote::default();
         complete(go(&f, &r, Options::default()).unwrap());
         assert_eq!(r.names("originals/").len(), 30);
-        // Una foto eliminata definitivamente: segnata, non cancellata.
+        // A permanently deleted photo: marked, not deleted.
         let ids = f.lib.reader().library_ids().unwrap();
         purge(&f, &ids[..1]);
         let rep = complete(go(&f, &r, Options::default()).unwrap());
         assert_eq!((rep.deleted, rep.held_deletes), (0, 0));
         assert_eq!(r.names("originals/").len(), 30);
-        // Dopo 30 giorni sparisce anche dalla copia.
+        // After 30 days it also disappears from the backup.
         let objs = f.state.objects(&f.dest.id).unwrap();
         let gone: Vec<String> = objs
             .iter()
@@ -2111,9 +2133,10 @@ mod tests {
         f.state
             .set_missing(&f.dest.id, &gone, Some(missing))
             .unwrap();
-        // Una copia scaduta che non si toglie non fa fallire il giro: resta
-        // registrata e si riprova.
-        r.fail_deletes.store(true, std::sync::atomic::Ordering::SeqCst);
+        // An expired copy that cannot be removed does not fail the round: it
+        // stays recorded and is retried.
+        r.fail_deletes
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         let rep = complete(go(&f, &r, Options::default()).unwrap());
         assert_eq!(rep.deleted, 0);
         assert_eq!(r.names("originals/").len(), 30);
@@ -2124,45 +2147,47 @@ mod tests {
             .unwrap()
             .get(&gone[0])
             .is_some_and(|o| o.missing_since.is_some()));
-        r.fail_deletes.store(false, std::sync::atomic::Ordering::SeqCst);
-        // Un catalogo conservato di prima della sparizione la cita ancora:
-        // finché resta, la copia non si elimina.
+        r.fail_deletes
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        // A kept catalog from before the disappearance still names it: as
+        // long as it stays, the copy is not deleted.
         let old = format!(
             "backups/{}",
             snapshot_name(chrono::DateTime::from_timestamp(missing - 86_400, 0).unwrap())
         );
-        r.put(&old, &mut &b"catalogo"[..]).unwrap();
+        r.put(&old, &mut &b"catalog"[..]).unwrap();
         let rep = complete(go(&f, &r, Options::default()).unwrap());
         assert_eq!(rep.deleted, 0);
         assert_eq!(r.names("originals/").len(), 30);
         r.delete(&old).unwrap();
-        // Nessun catalogo valido in `backups/` (destinazione toccata da
-        // fuori): le eliminazioni si rimandano.
+        // No valid catalog in `backups/` (destination touched from outside):
+        // deletions are postponed.
         let kept = r.names("backups/");
         for n in &kept {
             r.delete(n).unwrap();
         }
-        r.put("backups/library-rotto.db", &mut &b"x"[..]).unwrap();
+        r.put("backups/library-broken.db", &mut &b"x"[..]).unwrap();
         let rep = complete(go(&f, &r, Options::default()).unwrap());
-        assert!(rep.quick, "catalogo invariato: giro breve, senza passo 5");
+        assert!(rep.quick, "catalog unchanged: short round, without step 5");
         assert_eq!(rep.deleted, 0);
         assert_eq!(r.names("originals/").len(), 30);
-        r.delete("backups/library-rotto.db").unwrap();
+        r.delete("backups/library-broken.db").unwrap();
         let fresh = format!("backups/{}", snapshot_name(chrono::Utc::now()));
-        r.put(&fresh, &mut &b"catalogo"[..]).unwrap();
-        // Elenco dei cataloghi illeggibile: il giro si ferma e niente si
-        // elimina; il successivo è completo (quello breve non segnerebbe
-        // gli originali spariti) e, con un catalogo conservato più recente
-        // della sparizione, elimina.
+        r.put(&fresh, &mut &b"catalog"[..]).unwrap();
+        // Catalog listing unreadable: the round stops and nothing is
+        // deleted; the next one is full (the short one would not mark the
+        // gone originals) and, with a kept catalog newer than the
+        // disappearance, deletes.
         r.fail_list.store(true, std::sync::atomic::Ordering::SeqCst);
         assert!(go(&f, &r, Options::default()).is_err());
-        r.fail_list.store(false, std::sync::atomic::Ordering::SeqCst);
+        r.fail_list
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         assert_eq!(r.names("originals/").len(), 30);
         let rep = complete(go(&f, &r, Options::default()).unwrap());
         assert!(!rep.quick);
         assert_eq!(rep.deleted, 1);
         assert_eq!(r.names("originals/").len(), 29);
-        // Tante eliminazioni in un giro: niente senza conferma.
+        // Many deletions in one round: nothing without confirmation.
         let ids = f.lib.reader().library_ids().unwrap();
         purge(&f, &ids[..21]);
         let rep = complete(go(&f, &r, Options::default()).unwrap());
@@ -2201,18 +2226,14 @@ mod tests {
                 .pending_deletes,
             0
         );
-        assert_eq!(
-            r.names("originals/").len(),
-            29,
-            "segnati, non ancora cancellati"
-        );
+        assert_eq!(r.names("originals/").len(), 29, "marked, not deleted yet");
     }
 
     #[test]
     fn damaged_originals_are_not_copied_and_block_deletions() {
         let f = fixture(3);
         let r = FakeRemote::default();
-        // Un originale rovinato sul disco della libreria.
+        // A damaged original on the library disk.
         let (h, _) = f.lib.reader().blobs().unwrap()[0].clone();
         let p = f.lib.store.path_for(&h);
         let mut b = std::fs::read(&p).unwrap();
@@ -2233,14 +2254,17 @@ mod tests {
         let r = FakeRemote::default();
         let (h, _) = f.lib.reader().blobs().unwrap()[0].clone();
         let p = f.lib.store.path_for(&h);
-        // Troncato: la dimensione non è più quella del catalogo.
+        // Truncated: the size no longer matches the catalog.
         let b = std::fs::read(&p).unwrap();
         std::fs::write(&p, &b[..b.len() / 2]).unwrap();
         let rep = complete(go(&f, &r, Options::default()).unwrap());
         assert_eq!(rep.damaged, vec![h]);
         assert!(!rep.is_complete());
         let d = f.state.destination(&f.dest.id).unwrap().unwrap();
-        assert_eq!((d.last_ok, d.last_error.as_deref(), d.failures), (None, Some("damaged"), 0));
+        assert_eq!(
+            (d.last_ok, d.last_error.as_deref(), d.failures),
+            (None, Some("damaged"), 0)
+        );
         let m: Marker = serde_json::from_slice(&r.files.lock().unwrap()[MARKER]).unwrap();
         assert!(!m.complete);
     }
@@ -2250,20 +2274,26 @@ mod tests {
         let f = fixture(2);
         let r = FakeRemote::default();
         complete(go(&f, &r, Options::default()).unwrap());
-        // Al posto della copia, una cartella vuota (disco non collegato e
-        // punto di montaggio rimasto).
+        // In place of the backup, an empty folder (disk unplugged and mount
+        // point left behind).
         r.files.lock().unwrap().clear();
         let puts = r.puts.load(Ordering::SeqCst);
         let err = go(&f, &r, Options::default()).unwrap_err();
-        assert!(matches!(err.downcast_ref(), Some(BackupError::Missing)), "{err:#}");
-        assert_eq!(r.puts.load(Ordering::SeqCst), puts, "niente scritto");
-        // Il subentro non vale come "rifai da capo".
+        assert!(
+            matches!(err.downcast_ref(), Some(BackupError::Missing)),
+            "{err:#}"
+        );
+        assert_eq!(r.puts.load(Ordering::SeqCst), puts, "nothing written");
+        // A take-over does not count as "redo from scratch".
         let opts = Options {
             take_over: true,
             ..Default::default()
         };
         let err = go(&f, &r, opts).unwrap_err();
-        assert!(matches!(err.downcast_ref(), Some(BackupError::Missing)), "{err:#}");
+        assert!(
+            matches!(err.downcast_ref(), Some(BackupError::Missing)),
+            "{err:#}"
+        );
         let opts = Options {
             restart: true,
             ..Default::default()
@@ -2278,10 +2308,14 @@ mod tests {
         f.state.set_cloud(&f.dest.id, true).unwrap();
         let r = FakeRemote::default();
         complete(go(&f, &r, Options::default()).unwrap());
-        // Un originale tolto dal disco da iCloud: resta il segnaposto.
+        // An original evicted from the disk by iCloud: the placeholder stays.
         let name = {
             let files = r.files.lock().unwrap();
-            files.keys().find(|n| n.starts_with("originals/")).unwrap().clone()
+            files
+                .keys()
+                .find(|n| n.starts_with("originals/"))
+                .unwrap()
+                .clone()
         };
         {
             let mut files = r.files.lock().unwrap();
@@ -2291,25 +2325,34 @@ mod tests {
         f.state.set_checked(&f.dest.id, 0).unwrap();
         let puts = r.puts.load(Ordering::SeqCst);
         complete(go(&f, &r, Options::default()).unwrap());
-        assert!(!r.has(&name), "non ricaricato");
-        assert!(r.puts.load(Ordering::SeqCst) - puts <= 2, "solo catalogo e marcatore");
+        assert!(!r.has(&name), "not uploaded again");
+        assert!(
+            r.puts.load(Ordering::SeqCst) - puts <= 2,
+            "only catalog and marker"
+        );
     }
 
     #[test]
     fn a_detached_copy_is_left_alone_even_with_the_old_marker() {
-        let f = fixture(1);
-        let r = FakeRemote::default();
-        complete(go(&f, &r, Options::default()).unwrap());
-        // Copia aperta come libreria: marcatore non rinominato, "staccata"
-        // scritto accanto.
-        r.files
-            .lock()
-            .unwrap()
-            .insert(MARKER_DETACHED.to_string(), b"{}".to_vec());
-        let puts = r.puts.load(Ordering::SeqCst);
-        let err = go(&f, &r, Options::default()).unwrap_err();
-        assert!(matches!(err.downcast_ref(), Some(BackupError::Detached)), "{err:#}");
-        assert_eq!(r.puts.load(Ordering::SeqCst), puts, "niente scritto");
+        // Current name, and the one written up to 0.1.9.
+        for detached in photocore::library::BACKUP_MARKERS_DETACHED {
+            let f = fixture(1);
+            let r = FakeRemote::default();
+            complete(go(&f, &r, Options::default()).unwrap());
+            // Backup opened as a library: marker not renamed, "detached"
+            // written next to it.
+            r.files
+                .lock()
+                .unwrap()
+                .insert(detached.to_string(), b"{}".to_vec());
+            let puts = r.puts.load(Ordering::SeqCst);
+            let err = go(&f, &r, Options::default()).unwrap_err();
+            assert!(
+                matches!(err.downcast_ref(), Some(BackupError::Detached)),
+                "{detached}: {err:#}"
+            );
+            assert_eq!(r.puts.load(Ordering::SeqCst), puts, "nothing written");
+        }
     }
 
     #[test]
@@ -2332,15 +2375,25 @@ mod tests {
         let puts = r.puts.load(Ordering::SeqCst);
         let rep = complete(go(&f, &r, Options::default()).unwrap());
         assert!(rep.quick && rep.is_complete());
-        assert_eq!(r.puts.load(Ordering::SeqCst), puts, "niente ricaricato");
-        assert!(f.state.destination(&f.dest.id).unwrap().unwrap().last_ok.is_some());
-        // Una foto nuova: giro completo, con il solo originale nuovo.
-        photo(&f.src, "nuova.png", 90);
+        assert_eq!(
+            r.puts.load(Ordering::SeqCst),
+            puts,
+            "nothing uploaded again"
+        );
+        assert!(f
+            .state
+            .destination(&f.dest.id)
+            .unwrap()
+            .unwrap()
+            .last_ok
+            .is_some());
+        // A new photo: full round, with only the new original.
+        photo(&f.src, "new.png", 90);
         import::import_folder(&f.lib, &f.src, &AtomicBool::new(false), &mut |_| {}).unwrap();
         let rep = complete(go(&f, &r, Options::default()).unwrap());
         assert!(!rep.quick);
         assert_eq!(rep.uploaded, 1);
-        // Copie fatte in blocchi, con la barriera prima di registrarle.
+        // Copies made in batches, with the barrier before recording them.
         assert!(r.barriers.load(Ordering::SeqCst) >= 2);
     }
 
@@ -2351,8 +2404,10 @@ mod tests {
         complete(go(&f, &r, Options::default()).unwrap());
         let lost = r.names("originals/")[0].clone();
         r.files.lock().unwrap().remove(&lost);
-        // Il controllo si fa una volta al giorno.
-        f.state.set_checked(&f.dest.id, now() - CHECK_EVERY_SECS - 1).unwrap();
+        // The check is done once a day.
+        f.state
+            .set_checked(&f.dest.id, now() - CHECK_EVERY_SECS - 1)
+            .unwrap();
         let rep = complete(go(&f, &r, Options::default()).unwrap());
         assert!(!rep.quick);
         assert_eq!(rep.uploaded, 1);
@@ -2364,14 +2419,12 @@ mod tests {
         let f = fixture(2);
         let r = FakeRemote::default();
         complete(go(&f, &r, Options::default()).unwrap());
-        // Il catalogo non cita più un originale (ripristino di un catalogo
-        // più vecchio), ma il file è ancora sul disco.
+        // The catalog no longer names an original (restore of an older
+        // catalog), but the file is still on the disk.
         let (h, _) = f.lib.reader().blobs().unwrap()[0].clone();
         f.lib
             .db()
-            .execute_raw(&format!(
-                "DELETE FROM assets WHERE hash='{h}'; "
-            ))
+            .execute_raw(&format!("DELETE FROM assets WHERE hash='{h}'; "))
             .unwrap();
         f.lib
             .db()
@@ -2386,7 +2439,7 @@ mod tests {
     #[test]
     fn an_unfinished_mirror_does_not_open_as_a_library() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("Copia.photoapp");
+        let root = dir.path().join("Copy.photoapp");
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join(MARKER), b"{}").unwrap();
         assert!(Library::open(&root).is_err());
@@ -2418,7 +2471,7 @@ mod tests {
         .unwrap();
         assert!(matches!(out, Outcome::Cancelled(_)));
         assert!(!r.has("library.db"));
-        // Annullare non è un errore della destinazione.
+        // Cancelling is not a destination error.
         assert_eq!(
             f.state.destination(&f.dest.id).unwrap().unwrap().failures,
             0
@@ -2431,28 +2484,28 @@ mod tests {
         let now = 100 * day;
         let mk = |t: i64| snapshot_name(chrono::DateTime::from_timestamp(t, 0).unwrap());
         let mut names = vec![];
-        // Due al giorno per 60 giorni.
+        // Two a day for 60 days.
         for d in 0..60 {
             names.push(mk(now - d * day));
             names.push(mk(now - d * day - 3600));
         }
-        names.push("altro.txt".into());
+        names.push("other.txt".into());
         let pruned = snapshots_to_prune(&names, now);
         let kept: Vec<_> = names
             .iter()
             .filter(|n| !pruned.contains(n) && n.ends_with(".db"))
             .collect();
-        // Il più recente, uno al giorno per 7 giorni, uno a settimana fino a 6 settimane.
+        // The latest, one a day for 7 days, one a week up to 6 weeks.
         assert!(kept.contains(&&mk(now)));
         assert!(kept.len() >= 7 && kept.len() <= 7 + 7 + 1, "{}", kept.len());
-        assert!(!pruned.contains(&"altro.txt".to_string()));
+        assert!(!pruned.contains(&"other.txt".to_string()));
         assert!(pruned.contains(&mk(now - 59 * day)));
-        // Due nello stesso giorno: resta solo il più recente.
+        // Two on the same day: only the latest stays.
         let same = vec![mk(now - 3600), mk(now - 3660)];
         assert_eq!(snapshots_to_prune(&same, now), vec![mk(now - 3660)]);
     }
 
-    // --- Formato repository (S3, cartella cifrata) ---
+    // --- Repository format (S3, encrypted folder) ---
 
     fn go_as(f: &Fixture, l: &Layout, r: &dyn Remote, opts: Options) -> Result<Outcome> {
         run_with(
@@ -2467,7 +2520,7 @@ mod tests {
         )
     }
 
-    /// Hash degli originali della libreria di prova.
+    /// Hashes of the test library's originals.
     fn hashes(f: &Fixture) -> Vec<String> {
         let db = f.lib.reader();
         db.library_ids()
@@ -2477,18 +2530,18 @@ mod tests {
             .collect()
     }
 
-    /// Repository cifrato con la sua identità (la chiave di recupero).
+    /// Encrypted repository with its identity (the recovery key).
     fn encrypted() -> (Layout, age::x25519::Identity) {
         let (k, id) = crate::crypto::Keys::generate();
         (Layout::Repository(Some(k)), id)
     }
 
-    /// Prepara la destinazione cifrata come fa la configurazione.
+    /// Sets up the encrypted destination as the configuration does.
     fn init(f: &Fixture, l: &Layout, id: &age::x25519::Identity, r: &dyn Remote) {
         let Layout::Repository(Some(k)) = l else {
-            panic!("non cifrato")
+            panic!("not encrypted")
         };
-        let pw = age::secrecy::SecretString::from("una password lunga".to_string());
+        let pw = age::secrecy::SecretString::from("a long password".to_string());
         let protected = crate::crypto::protect_identity(id, &pw).unwrap();
         crate::layout::init_repository(
             r,
@@ -2522,8 +2575,8 @@ mod tests {
         assert_eq!(r.names("originals/").len(), 0);
         let blobs = r.names("blobs/");
         assert_eq!(blobs.len(), 3);
-        // Ogni originale si ritrova dal suo hash (con la chiave), il nome non
-        // lo dice, e i byte decifrati sono quelli memorizzati.
+        // Every original is found from its hash (with the key), the name does
+        // not reveal it, and the decrypted bytes are the stored ones.
         for h in hashes(&f) {
             let name = l.blob_name(&h);
             assert!(!name.contains(&h));
@@ -2533,13 +2586,16 @@ mod tests {
                 std::fs::read(f.lib.store.path_for(&h)).unwrap()
             );
         }
-        // Manifesto autenticato che rimanda a catalogo e indice, con le loro
-        // impronte.
+        // Authenticated manifest pointing to catalog and index, with their
+        // hashes.
         let head = l.read_head(&r).unwrap().unwrap();
         assert!(head.complete && head.mac.is_some());
         let cat = head.catalog.clone().unwrap();
         let cat_bytes = r.files.lock().unwrap()[&cat].clone();
-        assert_eq!(head.catalog_hash.as_deref(), Some(blake3::hash(&cat_bytes).to_hex().as_str()));
+        assert_eq!(
+            head.catalog_hash.as_deref(),
+            Some(blake3::hash(&cat_bytes).to_hex().as_str())
+        );
         let db = zstd::decode_all(&decrypt_all(&cat_bytes, &id)[..]).unwrap();
         assert!(db.starts_with(b"SQLite format 3"));
         let idx = head.index.clone().unwrap();
@@ -2548,8 +2604,11 @@ mod tests {
             serde_json::from_slice(&zstd::decode_all(&decrypt_all(&idx_bytes, &id)[..]).unwrap())
                 .unwrap();
         assert_eq!(index.objects.len(), 3);
-        assert!(index.objects.iter().all(|o| o.plain.as_deref().is_some_and(is_valid_hash)));
-        // Un altro giro senza cambiamenti è breve e non scrive nulla.
+        assert!(index
+            .objects
+            .iter()
+            .all(|o| o.plain.as_deref().is_some_and(is_valid_hash)));
+        // Another round without changes is short and writes nothing.
         let puts = r.puts.load(Ordering::SeqCst);
         let rep = complete(go_as(&f, &l, &r, Options::default()).unwrap());
         assert!(rep.quick);
@@ -2563,7 +2622,7 @@ mod tests {
         let (l, _) = encrypted();
         let err = go_as(&f, &l, &r, Options::default()).unwrap_err();
         assert_eq!(error_code(&err), "needs_setup");
-        assert!(r.names("").is_empty(), "niente scritto");
+        assert!(r.names("").is_empty(), "nothing written");
     }
 
     #[test]
@@ -2573,17 +2632,19 @@ mod tests {
         let (l, id) = encrypted();
         init(&f, &l, &id, &r);
         complete(go_as(&f, &l, &r, Options::default()).unwrap());
-        // Chi scrive sulla destinazione senza la chiave non può far passare
-        // un manifesto suo.
+        // Whoever writes to the destination without the key cannot pass off a
+        // manifest of their own.
         let m = r.names("manifest/").pop().unwrap();
         let mut data = r.files.lock().unwrap()[&m].clone();
-        let text = String::from_utf8(data.clone()).unwrap().replace("\"complete\": true", "\"complete\": false");
+        let text = String::from_utf8(data.clone())
+            .unwrap()
+            .replace("\"complete\": true", "\"complete\": false");
         assert_ne!(text.as_bytes(), &data[..]);
         data = text.into_bytes();
         r.files.lock().unwrap().insert(m.clone(), data);
         let err = go_as(&f, &l, &r, Options::default()).unwrap_err();
         assert_eq!(error_code(&err), "bad_marker");
-        // Un'altra chiave (o nessuna) per la stessa destinazione: non si scrive.
+        // Another key (or none) for the same destination: nothing is written.
         let (other, _) = encrypted();
         let puts = r.puts.load(Ordering::SeqCst);
         for l2 in [other, Layout::Repository(None)] {
@@ -2600,14 +2661,14 @@ mod tests {
         let (l, id) = encrypted();
         init(&f, &l, &id, &r);
         complete(go_as(&f, &l, &r, Options::default()).unwrap());
-        // Stato locale perso: il manifesto è ancora nostro, gli oggetti si
-        // riconoscono dal nome (che viene dalla chiave locale).
+        // Local state lost: the manifest is still ours, objects are
+        // recognized by name (which comes from the local key).
         f.state.forget_all(&f.dest.id).unwrap();
         let blobs_before = r.names("blobs/");
         let rep = complete(go_as(&f, &l, &r, Options::default()).unwrap());
         assert_eq!((rep.uploaded, rep.adopted), (0, 3));
         assert_eq!(r.names("blobs/"), blobs_before);
-        // Un oggetto troncato non si adotta: si ricarica.
+        // A truncated object is not adopted: it is uploaded again.
         f.state.forget_all(&f.dest.id).unwrap();
         let bad = blobs_before[0].clone();
         r.files.lock().unwrap().get_mut(&bad).unwrap().truncate(10);
@@ -2636,8 +2697,8 @@ mod tests {
             .map(|(n, _)| n)
             .collect();
         assert_eq!(gone.len(), 1);
-        // Scaduto, ma un catalogo conservato più vecchio del segno può
-        // citarlo: resta.
+        // Expired, but a kept catalog older than the mark may name it: it
+        // stays.
         let old = now() - DELETE_AFTER_SECS - 1;
         f.state.set_missing(&f.dest.id, &gone, Some(old)).unwrap();
         let older = format!(
@@ -2651,7 +2712,7 @@ mod tests {
         let rep = complete(go_as(&f, &l, &r, Options::default()).unwrap());
         assert_eq!(rep.deleted, 0);
         assert_eq!(r.names("blobs/").len(), 6);
-        // Tolto quel catalogo, tutti sono successivi al segno: si elimina.
+        // With that catalog removed, all are after the mark: it is deleted.
         r.files.lock().unwrap().remove(&older);
         let rep = complete(go_as(&f, &l, &r, Options::default()).unwrap());
         assert_eq!(rep.deleted, 1);
@@ -2661,15 +2722,18 @@ mod tests {
     #[test]
     fn repository_on_disk_and_unencrypted_repository() {
         let f = fixture(2);
-        let out = f._dir.path().join("Disco");
+        let out = f._dir.path().join("Disk");
         std::fs::create_dir_all(&out).unwrap();
-        // Cartella cifrata.
-        let r = FsRemote::new(out.join("cifrata"));
+        // Encrypted folder.
+        let r = FsRemote::new(out.join("encrypted"));
         let (l, id) = encrypted();
         init(&f, &l, &id, &r);
         complete(go_as(&f, &l, &r, Options::default()).unwrap());
-        assert!(out.join("cifrata").join(crate::layout::REPOSITORY).is_file());
-        // Non cifrato (scelta esplicita): i blob sono i byte memorizzati.
+        assert!(out
+            .join("encrypted")
+            .join(crate::layout::REPOSITORY)
+            .is_file());
+        // Not encrypted (explicit choice): the blobs are the stored bytes.
         let f2 = fixture(2);
         let r2 = FakeRemote::default();
         let plain = Layout::Repository(None);
@@ -2686,8 +2750,8 @@ mod tests {
 
     #[test]
     fn encrypted_repository_on_s3() {
-        let Some(r) = crate::s3::test_remote("motore") else {
-            eprintln!("S3 di prova non configurato: test saltato");
+        let Some(r) = crate::s3::test_remote("engine") else {
+            eprintln!("test S3 not configured: test skipped");
             return;
         };
         let f = fixture(4);
@@ -2705,36 +2769,43 @@ mod tests {
         }
         let rep = complete(go_as(&f, &l, &r, Options::default()).unwrap());
         assert!(rep.quick);
-        // Stato perso: tutto si riconosce senza ricaricare.
+        // State lost: everything is recognized without uploading again.
         f.state.forget_all(&f.dest.id).unwrap();
         let rep = complete(go_as(&f, &l, &r, Options::default()).unwrap());
         assert_eq!((rep.uploaded, rep.adopted), (0, 4));
-        // Ripristino da S3 in una cartella nuova.
-        let target = f._dir.path().join("Ripristino");
+        // Restore from S3 into a new folder.
+        let target = f._dir.path().join("Restore");
         let rep = restore_into(&r, &password(), &target);
         assert_eq!((rep.originals, rep.failed.len()), (4, 0));
         assert_restored(&f, &target);
     }
 
-    // --- Ripristino ---
+    // --- Restore ---
 
     fn password() -> crate::restore::Credential {
         crate::restore::Credential::Password(age::secrecy::SecretString::from(
-            "una password lunga".to_string(),
+            "a long password".to_string(),
         ))
     }
 
-    fn restore_into(r: &dyn Remote, c: &crate::restore::Credential, target: &Path) -> crate::restore::Report {
+    fn restore_into(
+        r: &dyn Remote,
+        c: &crate::restore::Credential,
+        target: &Path,
+    ) -> crate::restore::Report {
         let src = crate::restore::open(r, Some(c), None).unwrap();
         crate::restore::restore(r, &src, target, &AtomicBool::new(false), &mut |_| {}).unwrap()
     }
 
-    /// La cartella ripristinata è una libreria con gli stessi originali, byte
-    /// per byte, e lo stesso identificativo.
+    /// The restored folder is a library with the same originals, byte for
+    /// byte, and the same id.
     fn assert_restored(f: &Fixture, target: &Path) {
         assert!(!target.join(crate::restore::WORK_DIR).exists());
         let lib = Library::open(target).unwrap();
-        assert_eq!(lib.reader().library_id().unwrap(), f.lib.reader().library_id().unwrap());
+        assert_eq!(
+            lib.reader().library_id().unwrap(),
+            f.lib.reader().library_id().unwrap()
+        );
         let mut a = hashes(f);
         let mut b: Vec<String> = {
             let db = lib.reader();
@@ -2762,36 +2833,52 @@ mod tests {
         let (l, id) = encrypted();
         init(&f, &l, &id, &r);
         complete(go_as(&f, &l, &r, Options::default()).unwrap());
-        // Password o chiave sbagliate: niente.
+        // Wrong password or key: nothing.
         let wrong = crate::restore::Credential::Password(age::secrecy::SecretString::from(
-            "un'altra password".to_string(),
+            "another password".to_string(),
         ));
-        assert_eq!(error_code(&crate::restore::open(&r, Some(&wrong), None).err().unwrap()), "wrong_password");
-        assert_eq!(error_code(&crate::restore::open(&r, None, None).err().unwrap()), "wrong_password");
+        assert_eq!(
+            error_code(&crate::restore::open(&r, Some(&wrong), None).err().unwrap()),
+            "wrong_password"
+        );
+        assert_eq!(
+            error_code(&crate::restore::open(&r, None, None).err().unwrap()),
+            "wrong_password"
+        );
         let (_, other) = crate::crypto::Keys::generate();
         let other = crate::connect::recovery_file(&other, "x");
         let other = crate::restore::Credential::RecoveryKey(other);
-        assert_eq!(error_code(&crate::restore::open(&r, Some(&other), None).err().unwrap()), "wrong_password");
-        // Destinazione configurata: la copia deve dichiarare la chiave fissata.
+        assert_eq!(
+            error_code(&crate::restore::open(&r, Some(&other), None).err().unwrap()),
+            "wrong_password"
+        );
+        // Configured destination: the backup must declare the pinned key.
         let (stranger, _) = crate::crypto::Keys::generate();
         assert_eq!(
-            error_code(&crate::restore::open(&r, Some(&password()), Some(&stranger.recipient())).err().unwrap()),
+            error_code(
+                &crate::restore::open(&r, Some(&password()), Some(&stranger.recipient()))
+                    .err()
+                    .unwrap()
+            ),
             "key_changed"
         );
-        let Layout::Repository(Some(k)) = &l else { unreachable!() };
+        let Layout::Repository(Some(k)) = &l else {
+            unreachable!()
+        };
         assert!(crate::restore::open(&r, Some(&password()), Some(&k.recipient())).is_ok());
-        // Con la password.
+        // With the password.
         let t1 = f._dir.path().join("R1");
         let rep = restore_into(&r, &password(), &t1);
         assert_eq!((rep.originals, rep.missing, rep.failed.len()), (3, 0, 0));
         assert!(rep.bytes > 0 && !rep.cancelled);
         assert_restored(&f, &t1);
-        // Con il file della chiave di recupero, così come è stato salvato.
+        // With the recovery key file, as it was saved.
         let t2 = f._dir.path().join("R2");
-        let key = crate::restore::Credential::RecoveryKey(crate::connect::recovery_file(&id, "Prova"));
+        let key =
+            crate::restore::Credential::RecoveryKey(crate::connect::recovery_file(&id, "Test"));
         restore_into(&r, &key, &t2);
         assert_restored(&f, &t2);
-        // Mai dentro una cartella con altri file, né sopra una libreria.
+        // Never into a folder with other files, nor over a library.
         let err = crate::restore::restore(
             &r,
             &crate::restore::open(&r, Some(&password()), None).unwrap(),
@@ -2812,7 +2899,7 @@ mod tests {
         complete(go_as(&f, &l, &r, Options::default()).unwrap());
         let src = crate::restore::open(&r, Some(&password()), None).unwrap();
         let target = f._dir.path().join("R");
-        // Annullato dopo il primo originale.
+        // Cancelled after the first original.
         let cancel = AtomicBool::new(false);
         let rep = crate::restore::restore(&r, &src, &target, &cancel, &mut |p| {
             if p.phase == crate::restore::Phase::Originals && p.done == 1 {
@@ -2822,19 +2909,21 @@ mod tests {
         .unwrap();
         assert!(rep.cancelled);
         assert!(target.join(crate::restore::WORK_DIR).exists());
-        // Un originale alterato sulla destinazione: non si scrive, gli altri sì.
+        // A tampered original on the destination: not written, the others are.
         let bad = l.blob_name(&hashes(&f)[3]);
         r.files.lock().unwrap().get_mut(&bad).unwrap()[200] ^= 1;
         let puts = r.puts.load(Ordering::SeqCst);
-        let rep = crate::restore::restore(&r, &src, &target, &AtomicBool::new(false), &mut |_| {}).unwrap();
+        let rep = crate::restore::restore(&r, &src, &target, &AtomicBool::new(false), &mut |_| {})
+            .unwrap();
         assert_eq!(rep.failed, vec![hashes(&f)[3].clone()]);
         assert_eq!(rep.originals, 3);
-        // Il ripristino non scrive mai sulla destinazione.
+        // Restore never writes to the destination.
         assert_eq!(r.puts.load(Ordering::SeqCst), puts);
-        // Resta da riprendere; con la copia sistemata si finisce.
+        // Still to resume; with the backup fixed it finishes.
         assert!(target.join(crate::restore::WORK_DIR).exists());
         r.files.lock().unwrap().get_mut(&bad).unwrap()[200] ^= 1;
-        let rep = crate::restore::restore(&r, &src, &target, &AtomicBool::new(false), &mut |_| {}).unwrap();
+        let rep = crate::restore::restore(&r, &src, &target, &AtomicBool::new(false), &mut |_| {})
+            .unwrap();
         assert_eq!((rep.originals, rep.failed.len()), (4, 0));
         assert_restored(&f, &target);
     }
@@ -2851,7 +2940,10 @@ mod tests {
         r.files.lock().unwrap().get_mut(&cat).unwrap()[300] ^= 1;
         let src = crate::restore::open(&r, Some(&password()), None).unwrap();
         let target = f._dir.path().join("R");
-        assert!(crate::restore::restore(&r, &src, &target, &AtomicBool::new(false), &mut |_| {}).is_err());
+        assert!(
+            crate::restore::restore(&r, &src, &target, &AtomicBool::new(false), &mut |_| {})
+                .is_err()
+        );
         assert!(!target.join("library.db").exists());
         let idx = head.index.unwrap();
         r.files.lock().unwrap().get_mut(&idx).unwrap()[100] ^= 1;
@@ -2866,21 +2958,27 @@ mod tests {
         init(&f, &l, &id, &r);
         let edits = f.lib.root.join("edits");
         std::fs::create_dir_all(&edits).unwrap();
-        std::fs::write(edits.join("a.tif"), b"prima versione").unwrap();
+        std::fs::write(edits.join("a.tif"), b"first version").unwrap();
         complete(go_as(&f, &l, &r, Options::default()).unwrap());
-        // L'editor riscrive la copia di lavoro: il catalogo non cambia, il
-        // giro è breve.
+        // The editor rewrites the working copy: the catalog does not change,
+        // the round is short.
         std::thread::sleep(std::time::Duration::from_millis(20));
-        std::fs::write(edits.join("a.tif"), b"seconda versione, piu lunga").unwrap();
-        std::fs::write(edits.join("b.tif"), b"nuova").unwrap();
+        std::fs::write(edits.join("a.tif"), b"second version, a bit longer").unwrap();
+        std::fs::write(edits.join("b.tif"), b"new").unwrap();
         let rep = complete(go_as(&f, &l, &r, Options::default()).unwrap());
         assert!(rep.quick);
         let target = f._dir.path().join("R");
         let rep = restore_into(&r, &password(), &target);
         assert!(rep.failed.is_empty(), "{:?}", rep.failed);
         assert_eq!(rep.edits, 2);
-        assert_eq!(std::fs::read(target.join("edits").join("a.tif")).unwrap(), b"seconda versione, piu lunga");
-        assert_eq!(std::fs::read(target.join("edits").join("b.tif")).unwrap(), b"nuova");
+        assert_eq!(
+            std::fs::read(target.join("edits").join("a.tif")).unwrap(),
+            b"second version, a bit longer"
+        );
+        assert_eq!(
+            std::fs::read(target.join("edits").join("b.tif")).unwrap(),
+            b"new"
+        );
     }
 
     #[test]
@@ -2892,20 +2990,24 @@ mod tests {
         init(&f, &l, &id, &r);
         let edits = f.lib.root.join("edits");
         std::fs::create_dir_all(&edits).unwrap();
-        std::fs::write(edits.join("a.tif"), b"prima").unwrap();
+        std::fs::write(edits.join("a.tif"), b"first").unwrap();
         complete(go_as(&f, &l, &r, Options::default()).unwrap());
         std::thread::sleep(std::time::Duration::from_millis(20));
-        std::fs::write(edits.join("a.tif"), b"seconda versione").unwrap();
-        // La copia di lavoro arriva, l'indice no.
-        r.fail_after_puts.store(r.puts.load(Ordering::SeqCst) + 1, Ordering::SeqCst);
+        std::fs::write(edits.join("a.tif"), b"second version").unwrap();
+        // The working copy arrives, the index does not.
+        r.fail_after_puts
+            .store(r.puts.load(Ordering::SeqCst) + 1, Ordering::SeqCst);
         assert!(go_as(&f, &l, &r, Options::default()).is_err());
         r.fail_after_puts.store(0, Ordering::SeqCst);
         let rep = complete(go_as(&f, &l, &r, Options::default()).unwrap());
-        assert!(!rep.quick, "dopo un indice non scritto il giro è completo");
+        assert!(!rep.quick, "after an unwritten index the round is full");
         let target = f._dir.path().join("R");
         let rep = restore_into(&r, &password(), &target);
         assert!(rep.failed.is_empty(), "{:?}", rep.failed);
-        assert_eq!(std::fs::read(target.join("edits").join("a.tif")).unwrap(), b"seconda versione");
+        assert_eq!(
+            std::fs::read(target.join("edits").join("a.tif")).unwrap(),
+            b"second version"
+        );
     }
 
     #[cfg(unix)]
@@ -2919,8 +3021,8 @@ mod tests {
         complete(go_as(&f, &l, &r, Options::default()).unwrap());
         let target = f._dir.path().join("R");
         let src = crate::restore::open(&r, Some(&password()), None).unwrap();
-        // Primo tentativo annullato dopo il catalogo e gli originali: la
-        // ripresa trova i file al loro posto e li verifica.
+        // First attempt cancelled after the catalog and the originals: the
+        // resume finds the files in place and verifies them.
         let cancel = AtomicBool::new(false);
         let rep = crate::restore::restore(&r, &src, &target, &cancel, &mut |p| {
             if p.phase == crate::restore::Phase::Verify {
@@ -2933,19 +3035,26 @@ mod tests {
         let path = target.join("originals").join(&h[..2]).join(&h);
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
         if std::fs::read(&path).is_ok() {
-            // Eseguito come root: i permessi non fermano la lettura.
+            // Running as root: permissions do not stop reading.
             return;
         }
-        let rep = crate::restore::restore(&r, &src, &target, &AtomicBool::new(false), &mut |_| {}).unwrap();
+        let rep = crate::restore::restore(&r, &src, &target, &AtomicBool::new(false), &mut |_| {})
+            .unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert_eq!(rep.failed, vec![h.clone()]);
-        assert!(path.exists(), "un file illeggibile non si cancella");
-        // Byte sbagliati invece sì: al tentativo dopo si riscarica.
-        std::fs::write(&path, vec![0u8; std::fs::metadata(&path).unwrap().len() as usize]).unwrap();
-        let rep = crate::restore::restore(&r, &src, &target, &AtomicBool::new(false), &mut |_| {}).unwrap();
+        assert!(path.exists(), "an unreadable file is not deleted");
+        // Wrong bytes instead are: the next attempt downloads it again.
+        std::fs::write(
+            &path,
+            vec![0u8; std::fs::metadata(&path).unwrap().len() as usize],
+        )
+        .unwrap();
+        let rep = crate::restore::restore(&r, &src, &target, &AtomicBool::new(false), &mut |_| {})
+            .unwrap();
         assert_eq!(rep.failed, vec![h.clone()]);
         assert!(!path.exists());
-        let rep = crate::restore::restore(&r, &src, &target, &AtomicBool::new(false), &mut |_| {}).unwrap();
+        let rep = crate::restore::restore(&r, &src, &target, &AtomicBool::new(false), &mut |_| {})
+            .unwrap();
         assert!(rep.failed.is_empty());
         assert_restored(&f, &target);
     }
@@ -2960,8 +3069,8 @@ mod tests {
         complete(go_as(&f, &l, &r, Options::default()).unwrap());
         let src = crate::restore::open(&r, Some(&password()), None).unwrap();
         let target = f._dir.path().join("R");
-        // La destinazione sparisce dopo il catalogo: il ripristino si ferma
-        // invece di far fallire gli originali uno a uno.
+        // The destination disappears after the catalog: restore stops
+        // instead of failing the originals one by one.
         let err = crate::restore::restore(&r, &src, &target, &AtomicBool::new(false), &mut |p| {
             if p.phase == crate::restore::Phase::Originals {
                 r.offline.store(true, Ordering::SeqCst);
@@ -2969,9 +3078,10 @@ mod tests {
         })
         .unwrap_err();
         assert_eq!(error_code(&err), "unreachable");
-        // Tornata, si riprende nella stessa cartella.
+        // Once back, it resumes in the same folder.
         r.offline.store(false, Ordering::SeqCst);
-        let rep = crate::restore::restore(&r, &src, &target, &AtomicBool::new(false), &mut |_| {}).unwrap();
+        let rep = crate::restore::restore(&r, &src, &target, &AtomicBool::new(false), &mut |_| {})
+            .unwrap();
         assert!(rep.failed.is_empty());
         assert_restored(&f, &target);
     }
@@ -2990,11 +3100,25 @@ mod tests {
         )
         .unwrap();
         complete(go_as(&f, &l, &r, Options::default()).unwrap());
-        // Con una password, o con una chiave fissata in locale, una copia
-        // non cifrata si rifiuta (qualcuno può aver tolto la chiave).
-        assert_eq!(error_code(&crate::restore::open(&r, Some(&password()), None).err().unwrap()), "not_encrypted");
+        // With a password, or with a locally pinned key, an unencrypted
+        // backup is refused (someone may have removed the key).
+        assert_eq!(
+            error_code(
+                &crate::restore::open(&r, Some(&password()), None)
+                    .err()
+                    .unwrap()
+            ),
+            "not_encrypted"
+        );
         let (k, _) = crate::crypto::Keys::generate();
-        assert_eq!(error_code(&crate::restore::open(&r, None, Some(&k.recipient())).err().unwrap()), "not_encrypted");
+        assert_eq!(
+            error_code(
+                &crate::restore::open(&r, None, Some(&k.recipient()))
+                    .err()
+                    .unwrap()
+            ),
+            "not_encrypted"
+        );
         let src = crate::restore::open(&r, None, None).unwrap();
         assert!(!src.summary().encrypted);
         let target = f._dir.path().join("R");

@@ -1,9 +1,10 @@
-//! Riconoscimento volti (opzionale): download dei modelli, analisi in
-//! background e comandi per le persone.
+//! Face recognition (optional): model download, background analysis and
+//! commands for people.
 
 use crate::{blocking, e, grid_response, now, with_db, with_reader, AppState, R};
 use photocore::db::{FaceInfo, Person};
 use photocore::faces::{self, FaceModels};
+use photocore::sync::MutexExt;
 use photocore::tr;
 use photocore::Library;
 use serde::Serialize;
@@ -12,9 +13,9 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, State};
 
-/// Chiave nel catalogo: la scelta vale per la libreria.
+/// Key in the catalog: the choice applies to the library.
 const ENABLED_KEY: &str = "faces_enabled";
-/// Persone senza nome mostrate solo se compaiono in almeno tante foto.
+/// Unnamed people shown only if they appear in at least this many photos.
 const MIN_PHOTOS_UNNAMED: i64 = 3;
 
 fn models_dir(app: &AppHandle) -> R<PathBuf> {
@@ -63,9 +64,9 @@ pub async fn faces_status(app: AppHandle, state: State<'_, AppState>) -> R<Faces
     .await
 }
 
-/// Attiva o disattiva il riconoscimento. Attivandolo si scaricano i modelli
-/// (se mancano) e parte l'analisi; disattivandolo l'analisi si ferma (i
-/// volti già trovati restano).
+/// Turns recognition on or off. Turning it on downloads the models (if
+/// missing) and starts the analysis; turning it off stops the analysis (faces
+/// already found stay).
 #[tauri::command]
 pub async fn faces_enable(app: AppHandle, state: State<'_, AppState>, enabled: bool) -> R<()> {
     let lib = state.lib()?;
@@ -87,8 +88,8 @@ pub async fn faces_enable(app: AppHandle, state: State<'_, AppState>, enabled: b
     Ok(())
 }
 
-/// Dimensione massima di un modello scaricato: i modelli veri sono di pochi
-/// MB; un server che manda di più (errore o attacco) non riempie la memoria.
+/// Maximum size of a downloaded model: the real models are a few MB; a
+/// server sending more (error or attack) does not fill memory.
 const MODEL_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
 async fn download_models(app: &AppHandle, dir: &std::path::Path) -> R<()> {
@@ -175,9 +176,9 @@ async fn download_models(app: &AppHandle, dir: &std::path::Path) -> R<()> {
     Ok(())
 }
 
-/// Avvia l'analisi in background se il riconoscimento è attivo e non è già in corso.
-/// Mai su una libreria in chiusura (ripristino, cambio di libreria): la
-/// terrebbe occupata e la chiusura aspetterebbe la fine dell'analisi.
+/// Starts the background analysis if recognition is on and not already running.
+/// Never on a library being closed (restore, library switch): it would keep it
+/// busy and the close would wait for the analysis to end.
 pub fn start_scan(app: &AppHandle, lib: Arc<Library>) {
     let state = app.state::<AppState>();
     if lib.is_closed() || !enabled(&lib) || state.faces_running.swap(true, Ordering::SeqCst) {
@@ -191,7 +192,7 @@ pub fn start_scan(app: &AppHandle, lib: Arc<Library>) {
             let dir = app.path().app_data_dir()?.join("models");
             anyhow::ensure!(faces::models_ready(&dir), tr!(FaceModelsMissing));
             let models = {
-                let mut slot = state.faces_models.lock().unwrap_or_else(|p| p.into_inner());
+                let mut slot = state.faces_models.lock_ok();
                 match slot.as_ref() {
                     Some(m) => m.clone(),
                     None => {
@@ -201,10 +202,11 @@ pub fn start_scan(app: &AppHandle, lib: Arc<Library>) {
                     }
                 }
             };
-            let mut last = std::time::Instant::now() - std::time::Duration::from_secs(1);
+            // The first event goes out at once.
+            let mut throttle =
+                photocore::sync::Throttle::new(std::time::Duration::from_millis(500));
             lib.scan_faces(&models, &state.faces_cancel, &mut |done, total| {
-                if last.elapsed().as_millis() >= 500 {
-                    last = std::time::Instant::now();
+                if throttle.ready() {
                     let _ = app.emit(
                         "faces-progress",
                         FacesProgress {
@@ -229,11 +231,11 @@ pub fn start_scan(app: &AppHandle, lib: Arc<Library>) {
                 message: msg,
             },
         );
-        // Nel frattempo è stata aperta un'altra libreria (l'analisi di questa
-        // non si era fermata in tempo, e la nuova non è potuta partire):
-        // si riparte su quella.
-        // Non durante un cambio di libreria o un ripristino: ci pensa chi
-        // apre la libreria nuova, e ripartire qui terrebbe occupata la chiusura.
+        // Meanwhile another library was opened (this one's analysis did not
+        // stop in time, and the new one could not start): restart on that one.
+        // Not during a library switch or a restore: whoever opens the new
+        // library takes care of it, and restarting here would keep the close
+        // busy.
         if let Some(cur) = state.lib_opt() {
             if !Arc::ptr_eq(&cur, &lib) && !state.switching.load(Ordering::SeqCst) {
                 start_scan(&app, cur);
@@ -247,7 +249,7 @@ pub async fn persons(state: State<'_, AppState>) -> R<Vec<Person>> {
     with_reader(&state, |db| db.persons(MIN_PHOTOS_UNNAMED)).await
 }
 
-/// Foto di una persona, nella stessa forma binaria della griglia.
+/// Photos of a person, in the same binary form as the grid.
 #[tauri::command]
 pub async fn person_grid(state: State<'_, AppState>, id: i64) -> R<tauri::ipc::Response> {
     with_reader(&state, move |db| {
@@ -256,8 +258,8 @@ pub async fn person_grid(state: State<'_, AppState>, id: i64) -> R<tauri::ipc::R
     .await
 }
 
-/// Dà un nome; se esiste già una persona con quel nome le unisce.
-/// Restituisce l'id della persona risultante.
+/// Gives a name; if a person with that name already exists, merges them.
+/// Returns the id of the resulting person.
 #[tauri::command]
 pub async fn name_person(state: State<'_, AppState>, id: i64, name: Option<String>) -> R<i64> {
     with_db(&state, move |db| db.name_person(id, name.as_deref())).await
@@ -273,7 +275,7 @@ pub async fn hide_person(state: State<'_, AppState>, id: i64, hidden: bool) -> R
     with_db(&state, move |db| db.set_person_hidden(id, hidden)).await
 }
 
-/// "Non è questa persona" per più foto insieme.
+/// "Not this person" for several photos at once.
 #[tauri::command]
 pub async fn remove_from_person(
     state: State<'_, AppState>,
@@ -291,8 +293,8 @@ pub async fn asset_faces(state: State<'_, AppState>, id: i64) -> R<Vec<FaceInfo>
     with_reader(&state, move |db| db.asset_faces(id)).await
 }
 
-/// Corregge un volto: lo assegna a una persona (per id o per nome, creandola)
-/// oppure lo toglie dalla sua persona (entrambi assenti).
+/// Corrects a face: assigns it to a person (by id or by name, creating it)
+/// or removes it from its person (both absent).
 #[tauri::command]
 pub async fn set_face_person(
     state: State<'_, AppState>,

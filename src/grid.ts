@@ -1,6 +1,6 @@
-// Griglia virtualizzata con intestazioni per mese: nel DOM esistono solo le
-// celle visibili, quindi resta fluida anche con centinaia di migliaia di foto.
-// I dati restano in array tipizzati (GridData): nessun oggetto per elemento.
+// Virtualized grid with month headers: only the visible cells exist in the
+// DOM, so it stays smooth even with hundreds of thousands of photos.
+// Data stays in typed arrays (GridData): no object per item.
 import { GridData, media, fmtMonth, h, keyCode } from "./api";
 import { icon } from "./icons";
 import { t } from "./i18n";
@@ -8,44 +8,44 @@ import { beginDrag, dropTarget } from "./dnd";
 
 interface Row { y: number; h: number; header?: string; start: number; end: number }
 
-/** Una cella nel DOM (riciclata quando esce dallo schermo). */
+/** A cell in the DOM (recycled when it leaves the screen). */
 interface Cell {
   el: HTMLDivElement;
   img: HTMLImageElement;
   id: number;
   ver: number;
   flags: number;
-  /** Variante della miniatura assegnata (piccola da 256 px o grande). */
+  /** Variant of the assigned thumbnail (small 256 px or large). */
   small: boolean;
   hasSrc: boolean;
-  /** `media.epoch` della miniatura assegnata (cambia con la cache del backend). */
+  /** `media.epoch` of the assigned thumbnail (changes with the backend cache). */
   epoch: number;
-  /** Miniatura nuova in caricamento mentre resta visibile quella vecchia. */
+  /** New thumbnail loading while the old one stays visible. */
   pending: string;
   tries: number;
   timer: number;
   gen: number;
-  /** Ultima posizione e dimensione scritte nello stile (evita di rileggerlo). */
+  /** Last position and size written to the style (avoids reading it back). */
   tf: string;
   sz: string;
 }
 
 const HEADER_H = 52;
 const GAP = 2;
-const OVERSCAN = 600;          // px renderizzati oltre l'area visibile
-/** Pausa dopo l'ultimo scroll/zoom oltre la quale si caricano le miniature. */
+const OVERSCAN = 600;          // px rendered beyond the visible area
+/** Pause after the last scroll/zoom after which thumbnails are loaded. */
 const SETTLE_MS = 90;
-/** Oltre questa velocità (schermate al secondo) non si chiedono miniature. */
+/** Above this speed (screens per second) no thumbnails are requested. */
 const FAST_SCREENS_PER_S = 3;
-/** Nuovi tentativi per le miniature non arrivate (il server può essere occupato). */
+/** Retries for thumbnails that did not arrive (the server may be busy). */
 const RETRY_MS = [500, 2000, 5000];
 const POOL_MAX = 300;
 export const MIN_THUMB = 70;
 export const MAX_THUMB = 480;
 
-/** Mese (anno × 12 + mese) di un istante in secondi, senza creare Date. */
+/** Month (year × 12 + month) of an instant in seconds, without creating a Date. */
 function monthKey(ts: number): number {
-  // Algoritmo "civil from days" (H. Hinnant), calendario gregoriano.
+  // "Civil from days" algorithm (H. Hinnant), Gregorian calendar.
   const z = Math.floor(ts / 86400) + 719468;
   const era = Math.floor(z / 146097);
   const doe = z - era * 146097;
@@ -57,7 +57,7 @@ function monthKey(ts: number): number {
   return y * 12 + (m - 1);
 }
 
-/** Nomi dei mesi già formattati (chiave: anno × 12 + mese). */
+/** Already formatted month names (key: year × 12 + month). */
 const monthLabels = new Map<number, string>();
 function monthLabel(key: number, ts: number): string {
   let s = monthLabels.get(key);
@@ -65,7 +65,7 @@ function monthLabel(key: number, ts: number): string {
   return s;
 }
 
-// Elementi decorativi delle celle: creati una volta e clonati.
+// Decorative elements of the cells: created once and cloned.
 let TPL: { video: HTMLElement; raw: HTMLElement; live: HTMLElement; fav: HTMLElement } | null = null;
 const tpl = () => (TPL ??= {
   video: h("span", { class: "badge bl" }, icon("play", 15, true)),
@@ -95,37 +95,37 @@ export class Grid {
   private lastWidth = -1;
   private zoomRaf = 0;
   private zoomFactor = 1;
-  /** Variante delle miniature per le celle nuove: cambia solo a zoom fermo. */
+  /** Thumbnail variant for new cells: changes only when zoom has stopped. */
   private small = false;
   private zooming = false;
   private fast = false;
   private lastScrollTop = 0;
   private lastScrollT = 0;
   private settleTimer = 0;
-  /** Unico cuore "vuoto" mostrato sulla cella sotto il mouse. */
+  /** Single "empty" heart shown on the cell under the mouse. */
   private hoverHeart = h("button", { class: "fav-btn", title: t("fav.add") }, icon("heart", 17, true));
   targetSize = 180;
   selection = new Set<number>();
   onOpen: (index: number) => void = () => {};
   onSelect: () => void = () => {};
   onContext: (ev: MouseEvent, index: number) => void = () => {};
-  /** Clic sul cuore di una miniatura (il cuore è già aggiornato). */
+  /** Click on a thumbnail's heart (the heart is already updated). */
   onFavorite: (id: number, value: boolean) => void = () => {};
-  /** Se impostato (album in ordine personalizzato), le foto si riordinano trascinandole. */
+  /** If set (album in custom order), photos are reordered by dragging them. */
   onReorder: ((ids: number[], before: number | null) => void) | null = null;
 
   constructor() {
     this.inner = h("div", { class: "grid-inner" });
     this.el = h("div", { class: "grid", tabindex: "0" }, this.inner);
     this.el.addEventListener("scroll", () => this.onScroll(), { passive: true });
-    // Ricalcola l'impaginazione solo se cambia la larghezza.
+    // Recompute the layout only if the width changes.
     new ResizeObserver(() => {
       if (this.el.clientWidth !== this.lastWidth) this.layout();
       this.render();
     }).observe(this.el);
     this.el.addEventListener("keydown", (e) => this.onKey(e));
-    // Pinch/ctrl+rotella per cambiare la dimensione delle miniature.
-    // Gli eventi si accumulano e si applicano una volta per fotogramma.
+    // Pinch/ctrl+wheel to change the thumbnail size.
+    // Events accumulate and are applied once per frame.
     this.el.addEventListener("wheel", (e) => {
       if (!e.ctrlKey) return;
       e.preventDefault();
@@ -143,10 +143,10 @@ export class Grid {
   }
 
   get length() { return this.data.n; }
-  /** Id in ordine di visualizzazione. Non va modificato: chi lo cambia ne fa una copia. */
+  /** Ids in display order. Must not be modified: whoever changes it makes a copy. */
   ids(): readonly number[] { return (this.idList ??= this.data.ids()); }
   selectedIds() { return [...this.selection]; }
-  /** Vero mentre l'utente scorre o cambia lo zoom (meglio non ricaricare la vista). */
+  /** True while the user scrolls or zooms (better not to reload the view). */
   get busy() { return this.zooming || performance.now() - this.lastScrollT < 400; }
 
   indexOf(id: number): number {
@@ -158,18 +158,18 @@ export class Grid {
     return this.indexById.get(id) ?? -1;
   }
 
-  /** Data e versione di un elemento (per il segnaposto del visualizzatore). */
+  /** Date and version of an item (for the viewer placeholder). */
   peek(id: number): { takenAt: number; ver: number } | null {
     const i = this.indexOf(id);
     return i < 0 ? null : { takenAt: this.data.takenAt(i), ver: this.data.ver(i) };
   }
 
-  /** Id dell'ultimo elemento cliccato (ancora della selezione con Maiusc). */
+  /** Id of the last clicked item (anchor of the Shift selection). */
   private lastId(): number | undefined {
     return this.lastClicked >= 0 && this.lastClicked < this.data.n ? this.data.id(this.lastClicked) : undefined;
   }
 
-  /** Seleziona solo `id`, se non era già selezionato (clic destro, trascinamento). */
+  /** Selects only `id`, if it was not already selected (right click, drag). */
   private ensureSelected(id: number) {
     if (this.selection.has(id)) return;
     this.selection.clear();
@@ -184,9 +184,9 @@ export class Grid {
     this.setData(data);
     this.headers = opts.headers ?? true;
     for (const id of [...this.selection]) if (this.indexOf(id) < 0) this.selection.delete(id);
-    // Indice dell'ultimo elemento cliccato nella nuova lista (o nessuno).
+    // Index of the last clicked item in the new list (or none).
     this.lastClicked = opts.keepScroll && lastId !== undefined ? this.indexOf(lastId) : -1;
-    // Le celle esistenti vengono riusate da render() (chiave: id).
+    // Existing cells are reused by render() (key: id).
     this.layout();
     this.el.scrollTop = opts.keepScroll ? prev : 0;
     this.render();
@@ -202,7 +202,7 @@ export class Grid {
     this.months = months;
   }
 
-  /** Aggiorna il preferito sul posto, senza ricaricare la vista. */
+  /** Updates the favorite in place, without reloading the view. */
   patch(ids: number[], change: { fav: boolean }) {
     for (const id of ids) {
       const i = this.indexOf(id);
@@ -213,7 +213,7 @@ export class Grid {
     }
   }
 
-  /** Sostituisce i dati di alcuni elementi (es. nuova versione dopo una modifica). */
+  /** Replaces the data of some items (e.g. new version after an edit). */
   update(fresh: GridData) {
     for (let j = 0; j < fresh.n; j++) {
       const i = this.indexOf(fresh.id(j));
@@ -222,7 +222,7 @@ export class Grid {
     this.render();
   }
 
-  /** Toglie elementi dalla vista (cestino, nascosti, tolti dall'album…). */
+  /** Removes items from the view (trash, hidden, removed from the album…). */
   remove(ids: number[]) {
     if (!ids.length) return;
     const gone = new Set(ids);
@@ -241,8 +241,8 @@ export class Grid {
   setSize(px: number) {
     const anchor = this.firstVisibleIndex();
     this.targetSize = Math.max(MIN_THUMB, Math.min(MAX_THUMB, px));
-    // Durante lo zoom niente nuove richieste né cambi di variante: si
-    // caricano quando il gesto si ferma.
+    // During zoom no new requests and no variant changes: they are
+    // loaded when the gesture stops.
     this.zooming = true;
     this.settleSoon();
     this.layout();
@@ -253,7 +253,7 @@ export class Grid {
   private layout() {
     this.lastWidth = this.el.clientWidth;
     const width = this.el.clientWidth - 24;
-    // Griglia non visibile (es. mappa aperta): niente righe vecchie in giro.
+    // Grid not visible (e.g. map open): no stale rows left around.
     if (width <= 0) { this.rows = []; return; }
     this.cols = Math.max(1, Math.round(width / this.targetSize));
     this.cell = (width - GAP * (this.cols - 1)) / this.cols;
@@ -274,7 +274,7 @@ export class Grid {
       }
       let end = Math.min(n, i + this.cols);
       if (this.headers) {
-        // La riga si interrompe al cambio di mese.
+        // The row breaks at a month change.
         for (let j = i + 1; j < end; j++) if (this.months[j] !== month) { end = j; break; }
       }
       rows.push({ y, h: this.cell + GAP, start: i, end });
@@ -285,7 +285,7 @@ export class Grid {
     this.inner.style.height = `${y + 40}px`;
   }
 
-  /** Celle piccole: miniatura da 256 px (riempie la cella sul lato corto). */
+  /** Small cells: 256 px thumbnail (fills the cell on the short side). */
   private wantSmall() { return this.cell * devicePixelRatio <= 170; }
 
   private onScroll() {
@@ -308,7 +308,7 @@ export class Grid {
     this.settleTimer = window.setTimeout(() => this.settle(), SETTLE_MS);
   }
 
-  /** Gesto finito: variante giusta e miniature per tutte le celle visibili. */
+  /** Gesture finished: right variant and thumbnails for all visible cells. */
   private settle() {
     this.settleTimer = 0;
     const wasZooming = this.zooming;
@@ -333,13 +333,13 @@ export class Grid {
   }
 
   private rowOf(index: number): number {
-    // Le righe sono ordinate per indice: ricerca binaria sull'inizio.
+    // Rows are sorted by index: binary search on the start.
     let lo = 0, hi = this.rows.length - 1;
     while (lo < hi) {
       const mid = (lo + hi + 1) >> 1;
       if (this.rows[mid].start <= index) lo = mid; else hi = mid - 1;
     }
-    // Un'intestazione ha start = end: la riga di celle è la successiva.
+    // A header has start = end: the row of cells is the next one.
     while (lo < this.rows.length && this.rows[lo].header) lo++;
     const r = this.rows[lo];
     return r && index >= r.start && index < r.end ? lo : -1;
@@ -396,8 +396,8 @@ export class Grid {
           c = this.take(id, d.ver(i), d.flags(i));
           this.nodes.set(id, c);
         }
-        // Foto modificata o cache del backend rinnovata: nuova miniatura,
-        // con quella vecchia visibile finché la nuova non è pronta.
+        // Photo edited or backend cache renewed: new thumbnail,
+        // with the old one visible until the new one is ready.
         let stale = c.hasSrc && c.small && !this.small;
         if (c.ver !== d.ver(i) || c.epoch !== epoch) {
           c.ver = d.ver(i);
@@ -406,8 +406,8 @@ export class Grid {
         }
         if (c.flags !== d.flags(i)) this.decorate(c, d.flags(i));
         c.gen = gen;
-        // Miniatura: subito se si scorre piano, altrimenti a gesto finito.
-        // Le celle piccole passano alla variante grande solo a zoom fermo.
+        // Thumbnail: right away when scrolling slowly, otherwise when the gesture ends.
+        // Small cells switch to the large variant only when zoom has stopped.
         if (!defer && (!c.hasSrc || stale)) this.setSrc(c, stale);
         const col = i - r.start;
         const tf = `translate(${col * (this.cell + GAP)}px, ${r.y}px)`;
@@ -421,7 +421,7 @@ export class Grid {
     for (const [k, n] of this.headerNodes) if (!keepHeaders.has(k)) { n.remove(); this.headerNodes.delete(k); }
   }
 
-  /** Cella per un elemento: dal deposito di quelle uscite dallo schermo, o nuova. */
+  /** Cell for an item: from the pool of those that left the screen, or new. */
   private take(id: number, ver: number, flags: number): Cell {
     let c = this.pool.pop();
     if (!c) {
@@ -451,8 +451,8 @@ export class Grid {
   private recycle(c: Cell) {
     clearTimeout(c.timer);
     c.timer = 0;
-    // Interrompe il download: la cella non serve più.
-    // (rimuovere l'attributo non genera eventi "error", a differenza di src="")
+    // Stops the download: the cell is no longer needed.
+    // (removing the attribute fires no "error" event, unlike src="")
     if (c.hasSrc) c.img.removeAttribute("src");
     c.hasSrc = false;
     c.pending = "";
@@ -462,7 +462,7 @@ export class Grid {
     if (this.pool.length < POOL_MAX) this.pool.push(c);
   }
 
-  /** Icone della cella (tipo, Live, preferito) secondo i flag. */
+  /** Cell icons (type, Live, favorite) according to the flags. */
   private decorate(c: Cell, flags: number) {
     if (c.flags === flags) return;
     c.flags = flags;
@@ -477,9 +477,9 @@ export class Grid {
   }
 
   /**
-   * Assegna la miniatura. `keep`: la cella ne mostra già una (variante
-   * piccola, versione precedente): resta visibile finché la nuova non è
-   * decodificata, poi si scambia senza dissolvenza.
+   * Assigns the thumbnail. `keep`: the cell already shows one (small
+   * variant, previous version): it stays visible until the new one is
+   * decoded, then they swap without a fade.
    */
   private setSrc(c: Cell, keep = false) {
     c.small = this.small;
@@ -492,10 +492,10 @@ export class Grid {
       pre.decoding = "async";
       pre.src = url;
       const swap = (ok: boolean) => {
-        if (c.pending !== url) return; // cella riciclata o altra miniatura richiesta
+        if (c.pending !== url) return; // cell recycled or another thumbnail requested
         c.pending = "";
         if (ok) { c.img.classList.add("instant"); c.img.src = url; }
-        else this.setSrc(c); // errore: percorso normale, con i nuovi tentativi
+        else this.setSrc(c); // error: normal path, with the retries
       };
       pre.decode().then(() => swap(true), () => swap(false));
       return;
@@ -503,7 +503,7 @@ export class Grid {
     c.pending = "";
     c.img.classList.remove("loaded", "instant", "broken");
     c.img.src = url;
-    // Già in memoria: nessuna dissolvenza.
+    // Already in memory: no fade.
     if (c.img.complete && c.img.naturalWidth) c.img.classList.add("loaded", "instant");
   }
 
@@ -520,7 +520,7 @@ export class Grid {
     }, delay);
   }
 
-  // ---------- Eventi (delegati alla radice) ----------
+  // ---------- Events (delegated to the root) ----------
 
   private cellAt(target: EventTarget | null): Cell | undefined {
     const el = (target as Element | null)?.closest?.(".cell");
@@ -529,7 +529,7 @@ export class Grid {
 
   private setupEvents() {
     const root = this.el;
-    // load/error non risalgono: si ascoltano in fase di cattura.
+    // load/error do not bubble: they are listened to in the capture phase.
     root.addEventListener("load", (e) => {
       const img = e.target as HTMLElement;
       if (img.tagName === "IMG") img.classList.add("loaded");
@@ -577,20 +577,20 @@ export class Grid {
       this.ensureSelected(c.id);
       this.onContext(e, i);
     });
-    // Trascinamento della selezione verso un album nella barra laterale
-    // (o, negli album in ordine personalizzato, tra le foto).
+    // Dragging the selection to an album in the sidebar
+    // (or, in albums with custom order, between photos).
     root.addEventListener("pointerdown", (e) => {
       const c = this.cellAt(e.target);
       if (!c || (e.target as Element).closest(".fav-btn") || e.shiftKey || e.metaKey || e.ctrlKey) return;
       beginDrag(e, () => {
         this.ensureSelected(c.id);
-        // In ordine di visualizzazione.
+        // In display order.
         const d = this.data, ids: number[] = [];
         for (let i = 0; i < d.n; i++) if (this.selection.has(d.id(i))) ids.push(d.id(i));
         return ids.length ? { data: { kind: "photos", ids }, label: t("common.photos", { count: ids.length }) } : null;
       });
     });
-    // Riordino: rilasciando su una foto, la selezione va prima (metà sinistra) o dopo (metà destra).
+    // Reorder: dropping on a photo, the selection goes before (left half) or after (right half).
     const side = (e: PointerEvent, c: Cell) => e.clientX - c.el.getBoundingClientRect().left < c.el.clientWidth / 2 ? "before" : "after";
     let marked: Cell | undefined;
     const unmark = () => { marked?.el.classList.remove("drop-before", "drop-after"); marked = undefined; };
@@ -620,7 +620,7 @@ export class Grid {
     });
   }
 
-  /** Stessa colonna nella riga sopra/sotto (le righe si spezzano ai cambi di mese). */
+  /** Same column in the row above/below (rows break at month changes). */
   private vertical(cur: number, dir: -1 | 1): number {
     const ri = this.rowOf(cur);
     if (ri < 0) return cur;
@@ -664,13 +664,13 @@ export class Grid {
   }
 
   private onKey(e: KeyboardEvent) {
-    // keyCode: funziona anche con tastiere non latine (es. cirillico).
+    // keyCode: works with non-Latin keyboards too (e.g. Cyrillic).
     if ((e.metaKey || e.ctrlKey) && keyCode(e) === "KeyA") { e.preventDefault(); this.selectAll(); return; }
     if (e.key === "Escape") { this.clearSelection(); return; }
     const n = this.data.n;
     const cur = this.lastClicked < n ? this.lastClicked : -1;
-    // Invio o Spazio tenuti premuti (es. dopo una voce di menu che riporta
-    // qui il fuoco) non aprono il visualizzatore.
+    // Enter or Space held down (e.g. after a menu item that brings focus
+    // back here) do not open the viewer.
     if ((e.key === " " || e.key === "Enter") && e.repeat) { e.preventDefault(); return; }
     if ((e.key === " " || e.key === "Enter") && cur >= 0) { e.preventDefault(); this.onOpen(cur); return; }
     if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(e.key) && n) {

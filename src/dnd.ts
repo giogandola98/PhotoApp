@@ -1,12 +1,12 @@
-// Trascinamento interno (foto verso un album, album in una cartella, riordino)
-// con i pointer event: il drag & drop HTML5 nei webview non è affidabile
-// (su Windows Tauri lo intercetta per i file trascinati da fuori).
+// Internal dragging (photos to an album, album into a folder, reordering)
+// with pointer events: HTML5 drag & drop is not reliable in webviews
+// (on Windows Tauri intercepts it for files dragged in from outside).
 import { h } from "./api";
 
 interface DragData { kind: "photos" | "album"; ids: number[] }
 
 interface DropTarget {
-  /** Il puntatore è sopra `hit` (dentro il bersaglio): vero se il rilascio è accettato. */
+  /** The pointer is over `hit` (inside the target): true if the drop is accepted. */
   over(d: DragData, e: PointerEvent, hit: Element): boolean;
   leave(): void;
   drop(d: DragData, e: PointerEvent, hit: Element): void;
@@ -14,21 +14,21 @@ interface DropTarget {
 
 const targets = new WeakMap<Element, DropTarget>();
 
-/** Registra un bersaglio: riceve il trascinamento quando il puntatore è sopra `el` (o dentro). */
+/** Registers a target: it receives the drag when the pointer is over `el` (or inside). */
 export function dropTarget(el: HTMLElement, t: DropTarget) {
   el.dataset.drop = "";
   targets.set(el, t);
 }
 
-/** Distanza in px oltre la quale un clic diventa un trascinamento. */
+/** Distance in px beyond which a click becomes a drag. */
 const THRESHOLD = 6;
-/** Fascia vicino ai bordi di un'area scorrevole che la fa scorrere. */
+/** Band near the edges of a scrollable area that scrolls it. */
 const EDGE = 40;
 
 /**
- * Da chiamare su pointerdown di un elemento trascinabile. Il trascinamento
- * inizia solo dopo qualche pixel di movimento; `start` dice cosa si trascina
- * (o `null` per non trascinare) e l'etichetta che segue il puntatore.
+ * To be called on pointerdown of a draggable element. The drag starts only
+ * after a few pixels of movement; `start` says what is dragged (or `null`
+ * to not drag) and the label that follows the pointer.
  */
 export function beginDrag(down: PointerEvent, start: () => { data: DragData; label: string } | null) {
   if (down.button !== 0) return;
@@ -43,7 +43,7 @@ export function beginDrag(down: PointerEvent, start: () => { data: DragData; lab
   const scrollLoop = () => {
     raf = 0;
     if (!data) return;
-    // Area scorrevole sotto il puntatore: si muove finché si resta sul bordo.
+    // Scrollable area under the pointer: it scrolls while staying on the edge.
     const hit = document.elementFromPoint(last.clientX, last.clientY);
     const area = hit?.closest<HTMLElement>(".grid, .nav-scroll");
     if (area) {
@@ -103,7 +103,7 @@ export function beginDrag(down: PointerEvent, start: () => { data: DragData; lab
     cancelAnimationFrame(raf);
     leave();
     if (data) {
-      // Il clic che segue il rilascio non deve aprire o selezionare nulla.
+      // The click that follows the drop must not open or select anything.
       const swallow = (ev: Event) => { ev.stopPropagation(); ev.preventDefault(); };
       window.addEventListener("click", swallow, { capture: true, once: true });
       setTimeout(() => window.removeEventListener("click", swallow, true), 0);

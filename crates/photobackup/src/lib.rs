@@ -1,5 +1,5 @@
-//! Copia di sicurezza incrementale e verificata di una libreria PhotoApp
-//! (vedi `docs/plan-0.1.6.md`, sezione 2).
+//! Incremental, verified backup of a PhotoApp library
+//! (see `docs/plan-0.1.6.md`, section 2).
 
 pub mod cloud;
 pub mod connect;
@@ -12,10 +12,10 @@ pub mod restore;
 pub mod s3;
 pub mod state;
 
-pub use engine::{error_code, run, run_with, BackupError, Options, Outcome, Progress, Report};
-pub use layout::Layout;
-/// Tipi dei segreti e delle chiavi, per chi chiama.
+/// Secret and key types, for callers.
 pub use age;
 pub use age::secrecy;
+pub use engine::{error_code, run, run_with, BackupError, Options, Outcome, Progress, Report};
+pub use layout::Layout;
 pub use remote::{FsRemote, Remote};
 pub use state::{Destination, RunEnd, State};

@@ -1,44 +1,49 @@
-//! Registro dei lavori in sottofondo che non hanno un flag proprio in
-//! `AppState`: oggi copia di sicurezza e ripristino (analisi e import da
-//! dispositivo previsti). Uno per tipo alla volta, ognuno con il suo
-//! annullamento.
+//! Registry of background jobs that have no flag of their own in `AppState`:
+//! today backup, restore and auto-enhance of several photos (analysis and
+//! device import planned). One per kind at a time, each with its own
+//! cancellation.
 //!
-//! Regole comuni:
-//! - un lavoro si registra con [`JobRegistry::start`] e resta registrato
-//!   finché vive il [`JobGuard`] restituito (anche se il lavoro va in panic);
-//! - prima di un cambio di libreria, di un aggiornamento o all'uscita si
-//!   annullano tutti con [`JobRegistry::cancel_all`] e si aspetta che finiscano
-//!   con [`JobRegistry::wait_idle`];
-//! - solo i lavori con `confirm_quit` chiedono conferma all'uscita: la copia
-//!   di sicurezza, per esempio, riprende da sola alla prossima apertura.
+//! Common rules:
+//! - a job registers with [`JobRegistry::start`] and stays registered while
+//!   the returned [`JobGuard`] lives (even if the job panics);
+//! - before a library switch, an update or on quit, all are cancelled with
+//!   [`JobRegistry::cancel_all`] and we wait for them to finish with
+//!   [`JobRegistry::wait_idle`];
+//! - only jobs with `confirm_quit` ask for confirmation on quit: the backup,
+//!   for example, resumes by itself at the next launch.
 
+use photocore::sync::MutexExt;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// Tipi di lavoro. Uno solo per tipo alla volta.
+/// Job kinds. Only one per kind at a time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[allow(dead_code)] // Analysis e DeviceImport: previsti, non ancora avviati
+#[allow(dead_code)] // Analysis and DeviceImport: planned, not started yet
 pub enum JobKind {
-    /// Copia di sicurezza verso una destinazione.
+    /// Backup to a destination.
     Backup,
-    /// Analisi comune delle foto (impronte per i doppioni, luoghi, ricerca).
+    /// Shared photo analysis (fingerprints for duplicates, places, search).
     Analysis,
-    /// Import diretto da iPhone o fotocamera.
+    /// Direct import from iPhone or camera.
     DeviceImport,
-    /// Ripristino da una copia di sicurezza in una cartella nuova.
+    /// Restore from a backup into a new folder.
     Restore,
+    /// Auto-enhance of several selected photos.
+    Enhance,
 }
 
 impl JobKind {
-    /// All'uscita con questo lavoro in corso si chiede conferma?
+    /// Ask for confirmation when quitting with this job running?
     fn confirm_quit(self) -> bool {
         match self {
-            // Riprendono da soli alla prossima apertura.
+            // They resume by themselves at the next launch.
             JobKind::Backup | JobKind::Analysis => false,
-            // Un import interrotto va rifatto dall'utente; un ripristino
-            // riprende, ma solo se l'utente lo rilancia.
+            // Each photo saves on its own: stopping midway leaves nothing half-done.
+            JobKind::Enhance => false,
+            // An interrupted import must be redone by the user; a restore
+            // resumes, but only if the user restarts it.
             JobKind::DeviceImport | JobKind::Restore => true,
         }
     }
@@ -51,20 +56,20 @@ pub struct JobRegistry {
     running: Running,
 }
 
-/// Lavoro registrato: finché vive, il tipo risulta in corso.
+/// Registered job: while it lives, its kind counts as running.
 pub struct JobGuard {
     kind: JobKind,
     running: Running,
     cancel: Arc<AtomicBool>,
 }
 
-#[allow(dead_code)] // `cancelled`: per i lavori previsti (vedi JobKind)
 impl JobGuard {
-    /// Flag di annullamento da passare al lavoro.
+    /// Cancellation flag to pass to the job.
     pub fn cancel_flag(&self) -> Arc<AtomicBool> {
         self.cancel.clone()
     }
 
+    #[cfg(test)]
     pub fn cancelled(&self) -> bool {
         self.cancel.load(Ordering::SeqCst)
     }
@@ -72,8 +77,8 @@ impl JobGuard {
 
 impl Drop for JobGuard {
     fn drop(&mut self) {
-        let mut map = self.running.lock().unwrap_or_else(|p| p.into_inner());
-        // Solo se è ancora questo lavoro (non uno partito dopo).
+        let mut map = self.running.lock_ok();
+        // Only if it is still this job (not one started later).
         if map
             .get(&self.kind)
             .is_some_and(|c| Arc::ptr_eq(c, &self.cancel))
@@ -85,10 +90,10 @@ impl Drop for JobGuard {
 
 impl JobRegistry {
     fn map(&self) -> std::sync::MutexGuard<'_, HashMap<JobKind, Arc<AtomicBool>>> {
-        self.running.lock().unwrap_or_else(|p| p.into_inner())
+        self.running.lock_ok()
     }
 
-    /// Registra un lavoro; `None` se ce n'è già uno dello stesso tipo.
+    /// Registers a job; `None` if one of the same kind already exists.
     pub fn start(&self, kind: JobKind) -> Option<JobGuard> {
         let mut map = self.map();
         if map.contains_key(&kind) {
@@ -107,22 +112,22 @@ impl JobRegistry {
         self.map().contains_key(&kind)
     }
 
-    /// Annulla il lavoro di quel tipo, se c'è.
+    /// Cancels the job of that kind, if any.
     pub fn cancel(&self, kind: JobKind) {
         if let Some(c) = self.map().get(&kind) {
             c.store(true, Ordering::SeqCst);
         }
     }
 
-    /// Annulla tutti i lavori in corso.
+    /// Cancels all running jobs.
     pub fn cancel_all(&self) {
         for c in self.map().values() {
             c.store(true, Ordering::SeqCst);
         }
     }
 
-    /// Aspetta che non ci siano più lavori registrati, al massimo `timeout`.
-    /// Bloccante: fuori dal runtime async. Vero se tutti hanno finito.
+    /// Waits until no jobs are registered, at most `timeout`.
+    /// Blocking: outside the async runtime. True if all have finished.
     pub fn wait_idle(&self, timeout: Duration) -> bool {
         let end = Instant::now() + timeout;
         loop {
@@ -136,8 +141,8 @@ impl JobRegistry {
         }
     }
 
-    /// Aspetta che finisca il lavoro di quel tipo, al massimo `timeout`.
-    /// Bloccante. Vero se non c'è più.
+    /// Waits for the job of that kind to finish, at most `timeout`.
+    /// Blocking. True if it is gone.
     pub fn wait_kind_idle(&self, kind: JobKind, timeout: Duration) -> bool {
         let end = Instant::now() + timeout;
         loop {
@@ -151,7 +156,7 @@ impl JobRegistry {
         }
     }
 
-    /// C'è un lavoro per cui l'uscita va confermata?
+    /// Is there a job for which quitting must be confirmed?
     pub fn needs_quit_confirm(&self) -> bool {
         self.map().keys().any(|k| k.confirm_quit())
     }
@@ -166,7 +171,7 @@ mod tests {
         let reg = JobRegistry::default();
         let g = reg.start(JobKind::Backup).unwrap();
         assert!(reg.start(JobKind::Backup).is_none());
-        // Tipi diversi convivono.
+        // Different kinds coexist.
         let a = reg.start(JobKind::Analysis).unwrap();
         assert!(reg.is_running(JobKind::Backup));
         drop(g);
@@ -204,7 +209,7 @@ mod tests {
         let r = reg.clone();
         let _ = std::thread::spawn(move || {
             let _g = r.start(JobKind::Analysis).unwrap();
-            panic!("lavoro fallito");
+            panic!("job failed");
         })
         .join();
         assert!(!reg.is_running(JobKind::Analysis));
