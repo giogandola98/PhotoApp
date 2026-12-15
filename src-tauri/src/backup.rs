@@ -1088,7 +1088,7 @@ fn pending() -> std::sync::MutexGuard<'static, PendingSlot> {
 /// public key pinned locally (the backup must declare that one).
 fn restore_remote(
     app: &AppHandle,
-    req: &RestoreFrom,
+    req: &mut RestoreFrom,
 ) -> anyhow::Result<(Arc<dyn Remote>, Option<String>)> {
     if let Some(id) = &req.dest {
         let lib = app.state::<AppState>().lib().map_err(anyhow::Error::msg)?;
@@ -1105,7 +1105,8 @@ fn restore_remote(
             None,
         )),
         Some(connect::S3) => {
-            let (_, remote, _) = s3_remote(req.s3.as_ref(), req.s3_secret.clone())?;
+            // Taken, not cloned: only the SecretString keeps the key.
+            let (_, remote, _) = s3_remote(req.s3.as_ref(), req.s3_secret.take())?;
             Ok((Arc::new(remote), None))
         }
         k => anyhow::bail!("unknown destination kind: {k:?}"),
@@ -1117,11 +1118,11 @@ fn restore_remote(
 #[tauri::command]
 pub async fn backup_restore_open(
     app: AppHandle,
-    req: RestoreFrom,
+    mut req: RestoreFrom,
 ) -> R<photobackup::restore::Summary> {
     use photobackup::restore::Credential;
     blocking(move || {
-        let (remote, pinned) = restore_remote(&app, &req)?;
+        let (remote, pinned) = restore_remote(&app, &mut req)?;
         let cred = match (
             req.recovery_file.filter(|p| !p.is_empty()),
             req.password.filter(|p| !p.is_empty()),
