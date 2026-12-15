@@ -36,7 +36,7 @@
 //! files or [`BATCH_BYTES`] bytes) instead of one by one.
 
 use crate::layout::Layout;
-use crate::remote::{Remote, LEGACY_TEMP_PREFIX, TEMP_PREFIX};
+use crate::remote::{is_temp_name, Remote};
 use crate::state::{now, Destination, Done, RunEnd, State};
 use anyhow::{bail, Context, Result};
 use photocore::store::{is_valid_hash, Codec, Damage};
@@ -770,9 +770,7 @@ fn check_destination(
         let dir = format!("{}/{i:02x}", layout.blob_root());
         for (n, size) in remote.list(&dir)? {
             let name = format!("{dir}/{n}");
-            if (n.starts_with(TEMP_PREFIX) || n.starts_with(LEGACY_TEMP_PREFIX))
-                && n.ends_with(".tmp")
-            {
+            if is_temp_name(&n) {
                 // A name the destination accepts but we do not (invalid
                 // characters) must not stop the check.
                 if let Err(e) = remote.delete(&name) {

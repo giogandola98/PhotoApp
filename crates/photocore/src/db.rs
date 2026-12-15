@@ -93,7 +93,7 @@ CREATE TABLE IF NOT EXISTS source_map (
 -- needed, rewrites them. (Tables added without changing the version: older
 -- versions ignore them.) No constraint on the values of `kind`: a future
 -- version may add some; unknown ones are read as unreadable (see
--- `Damage::parse`).
+-- `Damage::parse_or_unreadable`).
 CREATE TABLE IF NOT EXISTS damaged (
     hash     TEXT PRIMARY KEY,
     kind     TEXT NOT NULL DEFAULT 'corrupt',
@@ -516,12 +516,13 @@ const MIGRATIONS: &[&str] = &[
     // v4: indexes for slow operations on large libraries.
     r#"
     -- Permanent deletion: lookup of linked parts and of sources
-    -- (without index: ~400 ms per item, with: fractions of a millisecond).
+    -- (without an index each lookup scans the whole table).
     CREATE INDEX assets_live ON assets(live_video_id) WHERE live_video_id IS NOT NULL;
     CREATE INDEX assets_edited ON assets(edited_hash) WHERE edited_hash IS NOT NULL;
     -- Photos to scan for faces: same predicate as faces_pending/faces_progress.
-    -- (For SQLite a partial index "covers" a query only if the columns of
-    -- its filter are also among the index columns: true for all of these.)
+    -- (SQLite uses a partial index only for queries whose WHERE implies
+    -- the index WHERE; the filter columns are also index columns, so the
+    -- queries are answered from the index alone.)
     CREATE INDEX assets_faces_todo ON assets(faces_ver, taken_at DESC, kind, trashed_at, is_component, screenshot)
         WHERE kind != 'video' AND is_component = 0 AND trashed_at IS NULL AND screenshot = 0;
     -- People: list, counts and cover face without reading the vectors.
@@ -612,7 +613,7 @@ const MIGRATIONS: &[&str] = &[
 
     -- Undoable operations on the catalog (edits of several photos at once):
     -- JSON payload compressed with zstd; `undone` = 1 if undone (it can be
-    -- redone). Only a few are kept, the most recent ones.
+    -- redone). Reserved: not written yet (multi-photo editing, 0.1.13).
     -- `kind` says which operation it is, `fmt` the version of the payload
     -- format: a future version recognizes (or rejects) old ones.
     CREATE TABLE undo_log (

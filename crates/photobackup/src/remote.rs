@@ -102,12 +102,17 @@ pub struct FsRemote {
 
 /// Prefix of temporary files: it starts with ".tmp" so that whoever opens the
 /// backup as a library recognizes them as leftovers and cleans them up, and
-/// the run removes them from the originals folders (see `engine`).
+/// the run removes them from the blob folders (see `engine::check_destination`).
 pub const TEMP_PREFIX: &str = ".tmp-copy-";
 
 /// Prefix of the temporary files written up to 0.1.9: leftovers with it
 /// are cleaned up too.
-pub const LEGACY_TEMP_PREFIX: &str = ".tmp-copia-";
+const LEGACY_TEMP_PREFIX: &str = ".tmp-copia-";
+
+/// Is this a temporary file of ours (current or old name)?
+pub fn is_temp_name(n: &str) -> bool {
+    (n.starts_with(TEMP_PREFIX) || n.starts_with(LEGACY_TEMP_PREFIX)) && n.ends_with(".tmp")
+}
 
 /// Some file systems (FUSE, certain network shares) do not support syncing
 /// and answer EINVAL or ENOTSUP: there we carry on, because the read-back
@@ -501,6 +506,16 @@ pub mod fake {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn temp_names_current_and_legacy() {
+        assert!(is_temp_name(".tmp-copy-abc.tmp"));
+        assert!(is_temp_name(".tmp-copia-abc.tmp"));
+        // Only our temporary files: never a blob or another name.
+        assert!(!is_temp_name(".tmp-copia-abc"));
+        assert!(!is_temp_name("0123abcd"));
+        assert!(!is_temp_name("x.tmp-copy-a.tmp"));
+    }
     use super::*;
 
     #[test]

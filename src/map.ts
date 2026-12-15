@@ -191,14 +191,17 @@ export class PhotoMap {
         const map = this.map;
         if (!map) return;
         void (async () => {
-          let zoom: number;
-          try { zoom = await src.getClusterExpansionZoom(p.cluster_id); } catch (err) { console.warn("map cluster", err); return; }
-          const target = (f.geometry as Point).coordinates as [number, number];
-          if (zoom <= map.getMaxZoom() && map.getZoom() < CLUSTER_MAX_ZOOM) {
-            map.easeTo({ center: target, zoom: Math.min(zoom + 0.5, CLUSTER_MAX_ZOOM + 1) });
-          } else {
-            await openCluster();
-          }
+          try {
+            const zoom = await src.getClusterExpansionZoom(p.cluster_id);
+            // The map may have been replaced while waiting.
+            if (this.map !== map) return;
+            const target = (f.geometry as Point).coordinates as [number, number];
+            if (zoom <= map.getMaxZoom() && map.getZoom() < CLUSTER_MAX_ZOOM) {
+              map.easeTo({ center: target, zoom: Math.min(zoom + 0.5, CLUSTER_MAX_ZOOM + 1) });
+            } else {
+              await openCluster();
+            }
+          } catch (err) { console.warn("map cluster", err); }
         })();
       });
       el.addEventListener("dblclick", (e) => { e.stopPropagation(); void openCluster(); });

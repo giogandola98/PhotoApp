@@ -27,6 +27,8 @@ impl Throttle {
         Self { every, last: None }
     }
 
+    /// Is a call due now? A `true` starts the next interval.
+    #[must_use]
     pub fn ready(&mut self) -> bool {
         let now = Instant::now();
         match self.last {
@@ -36,5 +38,32 @@ impl Throttle {
                 true
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn throttle_fires_first_then_waits() {
+        let mut t = Throttle::new(Duration::from_secs(3600));
+        assert!(t.ready());
+        assert!(!t.ready());
+        let mut z = Throttle::new(Duration::ZERO);
+        assert!(z.ready() && z.ready());
+    }
+
+    #[test]
+    fn lock_ok_recovers_a_poisoned_mutex() {
+        let m = std::sync::Arc::new(Mutex::new(1));
+        let m2 = m.clone();
+        let _ = std::thread::spawn(move || {
+            let _g = m2.lock().unwrap();
+            panic!("poison");
+        })
+        .join();
+        assert!(m.is_poisoned());
+        assert_eq!(*m.lock_ok(), 1);
     }
 }

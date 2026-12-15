@@ -47,7 +47,8 @@ pub enum Version {
     /// or the render made in Apple Photos), the original elsewhere.
     Edited,
     /// The original and, next to it, the edited version where there is one,
-    /// as "<name> (edited).<ext>" in the app's language.
+    /// as "<name> (edited).<ext>" in the app's language. Items without
+    /// edits give only the original.
     Both,
 }
 
@@ -512,14 +513,15 @@ fn plan_one(
     // Edits that can be applied: videos only have the Apple Photos render.
     let has_edits = (adj.is_some() && !video) || apple.is_some();
     let render_ext = format_ext(render_format(o));
+    // An Apple Photos render is copied as is when no decoding is needed:
+    // a video, or original format with no app adjustment on top.
+    let apple_as_is = apple
+        .as_ref()
+        .filter(|_| video || (o.format == Format::Original && adj.is_none()));
     let (main, out_ext) = if o.version == Version::Edited && has_edits {
-        match &apple {
-            // An Apple Photos render is copied as is when no decoding is
-            // needed: original format and no app adjustment on top.
-            Some((h, e)) if video || (o.format == Format::Original && adj.is_none()) => {
-                (MainOut::EditedBlob { hash: h.clone() }, e.clone())
-            }
-            _ => (MainOut::Render { edited: true }, render_ext.into()),
+        match apple_as_is {
+            Some((h, e)) => (MainOut::EditedBlob { hash: h.clone() }, e.clone()),
+            None => (MainOut::Render { edited: true }, render_ext.into()),
         }
     } else if video || o.format == Format::Original {
         (MainOut::Original, orig_ext.clone())
@@ -537,14 +539,12 @@ fn plan_one(
     let edited = if o.version != Version::Both || !has_edits {
         None
     } else {
-        match &apple {
-            Some((h, e)) if video || (o.format == Format::Original && adj.is_none()) => {
-                Some(EditedOut::Blob {
-                    hash: h.clone(),
-                    ext: e.clone(),
-                })
-            }
-            _ => Some(EditedOut::Render),
+        match apple_as_is {
+            Some((h, e)) => Some(EditedOut::Blob {
+                hash: h.clone(),
+                ext: e.clone(),
+            }),
+            None => Some(EditedOut::Render),
         }
     };
     let mut suffixes = vec![format!(".{out_ext}")];

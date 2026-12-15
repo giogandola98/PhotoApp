@@ -49,9 +49,9 @@ input { font: inherit; }
 
 /* ---------- Buttons ---------- */
 .btn { border: 1px solid var(--line); background: var(--bg-elev); border-radius: 6px; padding: 5px 12px; cursor: pointer; white-space: nowrap; }
-.btn:hover { background: var(--hover); }
+.btn:not([aria-disabled="true"]):hover { background: var(--hover); }
 .btn.primary { background: var(--accent-fill); color: #fff; border-color: transparent; }
-.btn.primary:hover { filter: brightness(1.08); }
+.btn.primary:not([aria-disabled="true"]):hover { filter: brightness(1.08); }
 .btn:disabled, .btn[aria-disabled="true"] { opacity: 0.55; cursor: default; }
 .icon-btn { border: 0; background: transparent; padding: 5px 9px; border-radius: 6px; cursor: pointer; font-size: 15px; }
 .icon-btn:hover { background: var(--hover); }

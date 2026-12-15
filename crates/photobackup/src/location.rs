@@ -170,11 +170,16 @@ mod tests {
             mirror_dir(&dest, &lib, "x").unwrap().file_name().unwrap(),
             "Photos.photoapp"
         );
-        // Detached, with the old, not renamed marker next to it.
-        std::fs::write(copy.join(photocore::library::BACKUP_MARKER_DETACHED), b"{}").unwrap();
-        assert_eq!(
-            mirror_dir(&dest, &lib, "x").unwrap().file_name().unwrap(),
-            "Photos (2).photoapp"
-        );
+        // Detached, with the old, not renamed marker next to it: with the
+        // current name and with the one written up to 0.1.9.
+        for detached in photocore::library::BACKUP_MARKERS_DETACHED {
+            std::fs::write(copy.join(detached), b"{}").unwrap();
+            assert_eq!(
+                mirror_dir(&dest, &lib, "x").unwrap().file_name().unwrap(),
+                "Photos (2).photoapp",
+                "{detached}"
+            );
+            std::fs::remove_file(copy.join(detached)).unwrap();
+        }
     }
 }

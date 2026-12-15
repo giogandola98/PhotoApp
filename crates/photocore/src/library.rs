@@ -131,8 +131,8 @@ pub const EDIT_COPY_MAX_AGE: std::time::Duration = std::time::Duration::from_sec
 /// Temporary files older than this are leftovers of interrupted operations.
 const STALE_TEMP_SECS: u64 = 3600;
 
-/// Label of the backup made before restoring another one (name of files on
-/// disk: must not change).
+/// Label of the backup made before restoring another one (part of the file
+/// names on disk: a rename needs the old name in `db::backup_family`).
 const BACKUP_BEFORE_RESTORE: &str = "before-restore";
 
 /// How often the automatic catalog backup is made (if it has changed).
@@ -1291,9 +1291,13 @@ impl Library {
     ) -> Result<image::DynamicImage> {
         let m = self.materialize(hash, ext)?;
         if kind == Kind::Raw {
-            if let Ok(mut img) = thumbs::develop_raw(&m.path) {
-                img.apply_orientation(thumbs::orientation_from_exif(orientation));
-                return Ok(img);
+            match thumbs::develop_raw(&m.path) {
+                Ok(mut img) => {
+                    img.apply_orientation(thumbs::orientation_from_exif(orientation));
+                    return Ok(img);
+                }
+                // The embedded preview is used instead: smaller, but a photo.
+                Err(e) => log::warn!("RAW {hash} not developed, embedded preview used: {e:#}"),
             }
         }
         thumbs::render(&m.path, kind, ext, orientation, u32::MAX)
@@ -2844,8 +2848,8 @@ impl Drop for AsideCopy {
     }
 }
 
-/// Label of the raw copy of a catalog that does not open (name of files on
-/// disk: must not change).
+/// Label of the raw copy of a catalog that does not open (part of the file
+/// names on disk: a rename needs the old name in `db::backup_family`).
 const DAMAGED_LABEL: &str = "damaged";
 
 /// Lock of a library: `library.lock` with pid and computer of the process
@@ -3414,11 +3418,16 @@ fn detach_backup_mirror(root: &Path, db: &Db) -> Result<()> {
         Ok(()) => crate::store::sync_dir(root),
         Err(e) => {
             log::warn!("backup marker not renamed: {e}");
-            if !detached.exists() {
-                let res = std::fs::write(&detached, b"{\"detached\":true}\n");
-                match res {
+            // Both names: a 0.1.9 (other computer, or downgrade) knows only
+            // the old one, and must not write over this copy either.
+            for name in BACKUP_MARKERS_DETACHED {
+                let path = root.join(name);
+                if path.exists() {
+                    continue;
+                }
+                match std::fs::write(&path, b"{\"detached\":true}\n") {
                     Ok(()) => crate::store::sync_dir(root),
-                    Err(e) => log::warn!("\"detached\" marker not written: {e}"),
+                    Err(e) => log::warn!("\"detached\" marker {name} not written: {e}"),
                 }
             }
         }

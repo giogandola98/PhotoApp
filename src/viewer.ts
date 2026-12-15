@@ -33,6 +33,7 @@ export class Viewer {
   private side: HTMLDivElement;
   private favBtn: HTMLButtonElement;
   private editBtn: HTMLButtonElement;
+  private announceFrame = 0;
   private trashBtn: HTMLButtonElement;
   private shareBtn: HTMLButtonElement;
   /** Share being prepared (a RAW to develop can take seconds). */
@@ -78,7 +79,7 @@ export class Viewer {
     this.title = h("div", { class: "v-title", id: "v-title" });
     this.favBtn = h("button", { class: "icon-btn", title: t("v.favorite"), "aria-pressed": "false", onclick: () => this.toggleFav() }, icon("heart"));
     this.trashBtn = h("button", { class: "icon-btn", title: t("common.delete"), onclick: () => this.trash() }, icon("trash"));
-    this.editBtn = h("button", { class: "btn", title: t("v.editTip"), onclick: () => this.toggleEdit() }, t("v.edit"));
+    this.editBtn = h("button", { class: "btn", title: t("v.editTip"), "aria-keyshortcuts": "E", onclick: () => this.toggleEdit() }, t("v.edit"));
     this.shareBtn = h("button", { class: "icon-btn", title: t("v.share"), "aria-label": t("v.share"), onclick: () => this.share() }, icon("share"));
     const top = h("div", { class: "v-top", "data-tauri-drag-region": "" },
       h("button", { class: "icon-btn back", title: t("v.back"), onclick: () => this.close() }, icon("back"), t("nav.library")),
@@ -96,10 +97,11 @@ export class Viewer {
     // Live region that stays in the DOM (outside the side panel, which is
     // rebuilt): only a text change on an existing region is announced reliably.
     this.status = h("span", { class: "sr-only", role: "status", "aria-live": "polite" });
+    const editWhy = h("span", { class: "sr-only", id: "v-edit-why" }, t("edit.noVideo"));
     const prev = h("button", { class: "v-nav left", "aria-label": t("v.prev"), onclick: () => this.go(-1) }, icon("back", 26));
     const next = h("button", { class: "v-nav right", "aria-label": t("v.next"), onclick: () => this.go(1) }, icon("back", 26));
     // Modal window for screen readers: the name is the title (date and file).
-    this.el = h("div", { class: "viewer hidden", role: "dialog", "aria-modal": "true", "aria-labelledby": "v-title", tabindex: "-1" }, top, h("div", { class: "v-body" }, h("div", { class: "v-main" }, this.stage, prev, next), this.side), this.status);
+    this.el = h("div", { class: "viewer hidden", role: "dialog", "aria-modal": "true", "aria-labelledby": "v-title", tabindex: "-1" }, top, h("div", { class: "v-body" }, h("div", { class: "v-main" }, this.stage, prev, next), this.side), this.status, editWhy);
     // Capture phase: when the viewer is open, keys do not
     // reach the grid underneath.
     window.addEventListener("keydown", (e) => this.onKey(e), true);
@@ -407,6 +409,10 @@ export class Viewer {
   private paintEdit(video: boolean) {
     this.editBtn.setAttribute("aria-disabled", String(video));
     this.editBtn.title = video ? t("edit.noVideo") : t("v.editTip");
+    // The tooltip is not read on focus by every screen reader: the reason is
+    // also its description.
+    if (video) this.editBtn.setAttribute("aria-describedby", "v-edit-why");
+    else this.editBtn.removeAttribute("aria-describedby");
   }
 
   private setMode(m: "none" | "info" | "edit") {
@@ -845,9 +851,15 @@ export class Viewer {
     this.announce(t("edit.autoApplied"));
   }
 
-  /** Text for screen readers in the persistent live region. */
+  /**
+   * Text for screen readers in the persistent live region. The region is
+   * emptied first, so the same text repeated is announced again; a later
+   * call cancels a text still waiting to be shown.
+   */
   private announce(text: string) {
-    this.status.textContent = text;
+    cancelAnimationFrame(this.announceFrame);
+    this.status.textContent = "";
+    if (text) this.announceFrame = requestAnimationFrame(() => { this.status.textContent = text; });
   }
 
   /** Redraws panel and photo after the wand. Focus goes back to the same

@@ -642,6 +642,69 @@ fn apple_photos_fixture() {
             .unwrap();
     assert_eq!(r2.progress.imported, 0);
     assert_eq!(lib.reader().grid(Filter::All).unwrap().len(), 6);
+
+    // Export of an item edited in Photos, in every version.
+    use photocore::export::{export, ExportOptions, Format, Version};
+    let original = std::fs::read(p.join("originals/B/UUID-C.jpeg")).unwrap();
+    let rendered = std::fs::read(p.join("resources/renders/B/UUID-C_1_201_a.jpeg")).unwrap();
+    let run = |version, format| {
+        let out = tempfile::tempdir().unwrap();
+        let o = ExportOptions {
+            version,
+            format,
+            live_video: false,
+            ..Default::default()
+        };
+        let r = export(
+            &lib,
+            &[c.id],
+            out.path(),
+            &o,
+            &AtomicBool::new(false),
+            &mut |_| {},
+        )
+        .unwrap();
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        let mut names: Vec<String> = std::fs::read_dir(out.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        (out, names)
+    };
+    let edited_name = |ext: &str| format!("IMG_0003 ({}).{ext}", photocore::tr!(EditedSuffix));
+    // Original: the file as imported, never the render.
+    let (out, names) = run(Version::Original, Format::Original);
+    assert_eq!(names, ["IMG_0003.JPG"]);
+    assert_eq!(std::fs::read(out.path().join(&names[0])).unwrap(), original);
+    // Edited, original format: the render as is, with its extension.
+    let (out, names) = run(Version::Edited, Format::Original);
+    assert_eq!(names, ["IMG_0003.jpeg"]);
+    assert_eq!(std::fs::read(out.path().join(&names[0])).unwrap(), rendered);
+    // Both: the original, and the render next to it.
+    let (out, names) = run(Version::Both, Format::Original);
+    assert_eq!(names, [edited_name("jpeg"), "IMG_0003.JPG".to_string()]);
+    assert_eq!(
+        std::fs::read(out.path().join("IMG_0003.JPG")).unwrap(),
+        original
+    );
+    assert_eq!(std::fs::read(out.path().join(&names[0])).unwrap(), rendered);
+    // Converted: the original decodes as the original, the edited as the render.
+    let dims = |out: &tempfile::TempDir, n: &str| {
+        let i = image::open(out.path().join(n)).unwrap();
+        (i.width(), i.height())
+    };
+    let (out, names) = run(Version::Original, Format::Png);
+    assert_eq!(
+        (names.as_slice(), dims(&out, "IMG_0003.png")),
+        (["IMG_0003.png".to_string()].as_slice(), (120, 80))
+    );
+    let (out, _) = run(Version::Edited, Format::Png);
+    assert_eq!(dims(&out, "IMG_0003.png"), (80, 80));
+    let (out, names) = run(Version::Both, Format::Png);
+    assert_eq!(names, [edited_name("png"), "IMG_0003.png".to_string()]);
+    assert_eq!(dims(&out, "IMG_0003.png"), (120, 80));
+    assert_eq!(dims(&out, &names[0]), (80, 80));
 }
 
 /// Minimal Photos catalog with the given items: (uuid, folder, file).

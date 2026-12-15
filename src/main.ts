@@ -1217,9 +1217,11 @@ class App {
       const o = { ...def, ...saved };
       // Options saved before 0.1.10: JPEG/PNG always carried the edits,
       // "original" only with "apply edits".
-      if (!saved.version) o.version = edited_copy ? "both" : apply_edits || o.format !== "original" ? "edited" : "original";
+      // An unknown value (stale or hand-edited pref) would make the backend
+      // reject the whole export: it is mapped like an old pref.
+      if (!["original", "edited", "both"].includes(saved.version ?? "")) o.version = o.format !== "original" || (apply_edits && !edited_copy) ? "edited" : edited_copy ? "both" : "original";
       return o;
-    } catch { return def; }
+    } catch (e) { console.warn("export options reset", e); return def; }
   })();
 
   /** Dialog with the export options, then folder choice and progress. */
@@ -1245,7 +1247,9 @@ class App {
     const sizeRow = h("label", { class: "field" }, t("export.size"),
       sel(String(o.max_side ?? 0), [["0", t("export.sizeOrig")], ...["4096", "2048", "1080"].map((px): [string, string] => [px, t("export.sizeLong", { px })])], (v) => (o.max_side = +v || null)));
     const update = () => {
-      qualityRow.hidden = o.format !== "jpeg";
+      // With the original format, edited photos come out as JPEG: the
+      // quality applies to them too.
+      qualityRow.hidden = o.format === "png" || (o.format === "original" && o.version === "original");
       sizeRow.hidden = o.format === "original";
     };
     update();
@@ -1440,6 +1444,7 @@ const BEFORE_UPDATE = "before-v";
 /** The same, as written up to 0.1.9. */
 const BEFORE_UPDATE_LEGACY = "prima-della-v";
 
+/** Readable name of a catalog backup: date and reason. */
 function backupLabel(n: string): string {
   const m = n.match(/^library-(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})\d{2}-(.+)\.db$/);
   if (!m) return n;

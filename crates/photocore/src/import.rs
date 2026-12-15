@@ -152,8 +152,8 @@ pub struct Written {
     pub stored_size: u64,
 }
 
-/// Label of the catalog backup made before an import (name of the files
-/// on disk: must not change). Not made for an empty catalog nor for a small
+/// Label of the catalog backup made before an import (part of the file
+/// names on disk: a rename needs the old name in `db::backup_family`). Not made for an empty catalog nor for a small
 /// import after a recent automatic backup (see [`ImportGuard::begin`]).
 pub const BACKUP_BEFORE_IMPORT: &str = "before-import";
 
