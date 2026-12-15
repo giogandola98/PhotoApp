@@ -778,17 +778,18 @@ pub struct NewRemote {
 }
 
 /// S3 destination given in a request: its settings (required), the client
-/// and the secret key (empty if not given).
-fn s3_remote<'a>(
-    cfg: Option<&'a photobackup::s3::S3Config>,
-    secret: Option<&str>,
+/// and the secret key (empty if not given). The secret is taken by value so
+/// that no plain copy outlives the `SecretString`.
+fn s3_remote(
+    cfg: Option<&photobackup::s3::S3Config>,
+    secret: Option<String>,
 ) -> anyhow::Result<(
-    &'a photobackup::s3::S3Config,
+    &photobackup::s3::S3Config,
     photobackup::s3::S3Remote,
     SecretString,
 )> {
     let cfg = cfg.ok_or_else(|| anyhow::anyhow!(tr!(BackupS3Missing)))?;
-    let secret = SecretString::from(secret.unwrap_or_default().to_string());
+    let secret = SecretString::from(secret.unwrap_or_default());
     let remote = photobackup::s3::S3Remote::new(cfg, &secret)?;
     Ok((cfg, remote, secret))
 }
@@ -928,7 +929,7 @@ fn add_remote(
             )
         }
         connect::S3 => {
-            let (cfg, remote, secret) = s3_remote(req.s3.as_ref(), req.s3_secret.as_deref())?;
+            let (cfg, remote, secret) = s3_remote(req.s3.as_ref(), req.s3_secret)?;
             let same = |d: &Destination| {
                 connect::s3_config(d).is_ok_and(|c| {
                     (
@@ -1104,7 +1105,7 @@ fn restore_remote(
             None,
         )),
         Some(connect::S3) => {
-            let (_, remote, _) = s3_remote(req.s3.as_ref(), req.s3_secret.as_deref())?;
+            let (_, remote, _) = s3_remote(req.s3.as_ref(), req.s3_secret.clone())?;
             Ok((Arc::new(remote), None))
         }
         k => anyhow::bail!("unknown destination kind: {k:?}"),

@@ -50,7 +50,8 @@ mod tests {
     fn epoch_helpers_are_consistent() {
         let ms = super::now_millis();
         let ns = super::now_nanos();
-        assert!(ms > 0 && ns / 1_000_000 >= ms);
+        // +1 ms of slack: the wall clock may step between the two reads.
+        assert!(ms > 0 && ns / 1_000_000 + 1 >= ms);
         let d = tempfile::tempdir().unwrap();
         let md = std::fs::metadata(d.path()).unwrap();
         assert_eq!(

@@ -74,8 +74,8 @@ fn allowed_origin(req: &Request<Vec<u8>>) -> Option<header::HeaderValue> {
 }
 
 pub fn handle(app: &AppHandle, req: &Request<Vec<u8>>) -> Response<Vec<u8>> {
-    // A panic in a request (odd file, decoder) must not close the app.
-    // A panic becomes the translated "internal error", shown as-is.
+    // A panic in a request (odd file, decoder) must not close the app: it
+    // becomes the translated "internal error", shown as-is.
     let mut r = match guarded(|| handle_inner(app, req)) {
         Ok(r) => r,
         Err(err) => status(StatusCode::INTERNAL_SERVER_ERROR, &format!("{err:#}")),

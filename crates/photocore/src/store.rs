@@ -761,12 +761,6 @@ pub fn sync_dir(dir: &Path) {
     let _ = dir;
 }
 
-/// Moves the temporary file to `dest` without overwriting an existing file.
-/// The exclusive rename (`renamex_np`/`renameat2` with RENAME_EXCL) does not
-/// exist on exFAT, FAT32, NTFS via macFUSE, SMB… (error 45 "Operation not
-/// supported" on external disks): there existence is checked, then renamed.
-/// The small window between check and rename is harmless for blobs (same
-/// name = same content) and for export (names already chosen as free).
 /// Buffer size for streamed copies (originals, backup files).
 const COPY_CHUNK: usize = 1 << 20;
 
@@ -818,6 +812,12 @@ fn persist_synced(
     Ok(true)
 }
 
+/// Moves the temporary file to `dest` without overwriting an existing file.
+/// The exclusive rename (`renamex_np`/`renameat2` with RENAME_EXCL) does not
+/// exist on exFAT, FAT32, NTFS via macFUSE, SMB… (error 45 "Operation not
+/// supported" on external disks): there existence is checked, then renamed.
+/// The small window between check and rename is harmless for blobs (same
+/// name = same content) and for export (names already chosen as free).
 pub(crate) fn persist_new(tmp: tempfile::NamedTempFile, dest: &Path) -> std::io::Result<()> {
     match tmp.persist_noclobber(dest) {
         Ok(_) => Ok(()),
@@ -961,6 +961,34 @@ fn windows_on_system_drive(path: &str, system_drive: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hash_copy_counts_and_hashes_across_chunks() {
+        let data: Vec<u8> = (0..COPY_CHUNK * 2 + 17).map(|i| (i % 251) as u8).collect();
+        let mut out = Vec::new();
+        let (n, h) = hash_copy(&mut &data[..], &mut out).unwrap();
+        assert_eq!(n, data.len() as u64);
+        assert_eq!(out, data);
+        assert_eq!(h, blake3::hash(&data).to_hex().to_string());
+    }
+
+    #[test]
+    fn persist_synced_keeps_or_replaces_existing() {
+        let d = tempfile::tempdir().unwrap();
+        let dest = d.path().join("blob");
+        let write_tmp = |b: &[u8]| {
+            let mut t = tempfile::NamedTempFile::new_in(d.path()).unwrap();
+            t.write_all(b).unwrap();
+            t
+        };
+        assert!(persist_synced(write_tmp(b"one"), d.path(), &dest, false, None).unwrap());
+        // Someone else's file stays: false, content untouched.
+        assert!(!persist_synced(write_tmp(b"two"), d.path(), &dest, false, None).unwrap());
+        assert_eq!(fs::read(&dest).unwrap(), b"one");
+        // Replace overwrites.
+        assert!(persist_synced(write_tmp(b"three"), d.path(), &dest, true, None).unwrap());
+        assert_eq!(fs::read(&dest).unwrap(), b"three");
+    }
 
     #[test]
     fn windows_system_drive_from_path_text() {
